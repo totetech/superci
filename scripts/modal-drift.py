@@ -2,7 +2,7 @@
 """Says where SuperCI's Modal client has drifted from Modal's own (the Modal drift workflow runs it every week).
 
     scripts/modal-drift.py [--proto FILE] [--go-version FILE] [--pypi-version VERSION]
-                           [--client-image FILE] [--newest-image FILE]
+                           [--client-image FILE] [--newest-image FILE] [--report-newer-sdk]
 
 SuperCI calls Modal's API with messages declared by hand (crates/cli/src/modal.rs, `mod pb`), says it is Modal's Go
 SDK of a release (`LIBMODAL_VERSION`), and deploys with Modal's Python client of a release (`MODAL_CLIENT`), telling it
@@ -14,7 +14,7 @@ release and at the newest). Read from there unless given. Exits 1, saying what m
 - a message, field or method SuperCI uses is not in the API as declared (its number, its type), or an enum value it
   sends means something else;
 - the Go SDK or the Python client has a newer minor release than the one SuperCI says or installs (Modal stops
-  taking old releases, and says so first: see `heard` in modal.rs);
+  taking old releases, and says so first: see `heard` in modal.rs). With `--report-newer-sdk` these are advisory;
 - the image builder version is not one the pinned client knows, or Modal's newest client knows a newer one (new
   workspaces get it; SuperCI moves to it on purpose, with a client that knows it);
 - a release of the client is written anywhere but `MODAL_CLIENT`.
@@ -134,6 +134,7 @@ def main():
     declared, calls, streams = ours(source)
     api, enums, rpcs = theirs(proto)
     drift = []
+    newer_sdk = []
     for name, fields in declared.items():
         if name in NOT_MODALS:
             continue
@@ -165,11 +166,11 @@ def main():
     if minor(version) is None:
         drift.append(f"Go SDK: SuperCI says {said}, not modal-go/<version> as the Go SDK does (the x-modal-libmodal-version header, {MODAL_RS})")
     elif minor(version) < minor(newest_go):
-        drift.append(f"Go SDK: SuperCI says {said}, Modal's newest is {newest_go} (LIBMODAL_VERSION in {MODAL_RS})")
+        newer_sdk.append(f"Go SDK: SuperCI says {said}, Modal's newest is {newest_go} (LIBMODAL_VERSION in {MODAL_RS})")
     client = re.search(r'const MODAL_CLIENT: &str = "([^"]+)"', source).group(1)
     builder = re.search(r'const IMAGE_BUILDER: &str = "([^"]+)"', source).group(1)
     if minor(client) < minor(pypi):
-        drift.append(f"Python client: SuperCI installs modal=={client}, PyPI's newest is {pypi} (MODAL_CLIENT in {MODAL_RS})")
+        newer_sdk.append(f"Python client: SuperCI installs modal=={client}, PyPI's newest is {pypi} (MODAL_CLIENT in {MODAL_RS})")
     written = sorted(set(re.findall(r"modal==(\d[\w.]*)", source)))
     if written:
         drift.append(f"Python client: {MODAL_RS} writes modal=={', '.join(written)} where MODAL_CLIENT is meant")
@@ -182,10 +183,15 @@ def main():
 
     print(f"Messages {len(declared) - len(NOT_MODALS & declared.keys())}, methods {len(calls)}, enum values {len(ENUMS)}; "
           f"{said} (newest {newest_go}); modal=={client} (newest {pypi}), image builder {builder} (newest {newest[-1] if newest else 'unknown'}).")
+    if "--report-newer-sdk" in args:
+        for detail in newer_sdk:
+            print(f"::warning::{detail}")
+    else:
+        drift.extend(newer_sdk)
     if drift:
         print("Drifted from Modal's own:\n" + "\n".join(f"- {d}" for d in drift))
         sys.exit(1)
-    print("As Modal's own.")
+    print("Modal compatibility checks passed.")
 
 
 if __name__ == "__main__":
