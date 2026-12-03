@@ -203,7 +203,8 @@ fn event_payload(root: &Path, text: &str, e: &Event, reference: &str, sha: &str,
     let default_branch = git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).ok().and_then(|b| b.strip_prefix("origin/").map(str::to_string)).unwrap_or_else(|| "main".into());
     let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference).to_string();
     let subject = git(root, &["log", "-1", "--format=%s"]).unwrap_or_default();
-    let mut payload = json!({ "repository": { "full_name": repo, "name": name, "owner": { "login": owner }, "default_branch": default_branch }, "sender": { "login": actor } });
+    let repository = json!({ "full_name": repo, "name": name, "owner": { "login": owner }, "default_branch": default_branch });
+    let mut payload = json!({ "repository": repository, "sender": { "login": actor } });
     let mut inputs = json!({});
     match e.name.as_str() {
         "push" => { payload["ref"] = reference.into(); payload["before"] = "0".repeat(40).into(); payload["after"] = sha.into(); payload["head_commit"] = json!({ "id": sha, "message": git(root, &["log", "-1", "--format=%B"]).unwrap_or_default() }); payload["pusher"] = json!({ "name": actor }) }
@@ -211,7 +212,12 @@ fn event_payload(root: &Path, text: &str, e: &Event, reference: &str, sha: &str,
             // (Labelled: as GitHub sends a label's adding, the last one the label added.)
             payload["action"] = if e.labels.is_empty() { "synchronize" } else { "labeled" }.into();
             payload["number"] = 1.into();
-            payload["pull_request"] = json!({ "number": 1, "title": subject, "state": "open", "draft": false, "user": { "login": actor }, "head": { "ref": branch, "sha": sha }, "base": { "ref": default_branch },
+            // One of the repository's own branches into its default branch, each side with its repository as GitHub
+            // names it: a job that runs only for the repository's own pull requests (`head.repo.full_name ==
+            // github.repository`) runs. (The base's commit: origin's, when the checkout has it.)
+            let side = |branch: &str, sha: Value| json!({ "label": format!("{owner}:{branch}"), "ref": branch, "sha": sha, "user": { "login": owner }, "repo": repository });
+            let base_sha = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{default_branch}")]).ok();
+            payload["pull_request"] = json!({ "number": 1, "title": subject, "state": "open", "draft": false, "user": { "login": actor }, "head": side(&branch, sha.into()), "base": side(&default_branch, json!(base_sha)),
                 "labels": e.labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>() });
             if let Some(l) = e.labels.last() { payload["label"] = json!({ "name": l }) }
         }
@@ -230,8 +236,7 @@ fn event_payload(root: &Path, text: &str, e: &Event, reference: &str, sha: &str,
         fn over(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { over(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         over(&mut payload, given);
     }
-    let bytes = payload.to_string().len() + inputs.to_string().len();
-    if bytes > superci_core::plane::RUN_EVENT_BYTES { return Err(format!("The event's payload is {} KB; a run takes {} KB at most.", bytes.div_ceil(1024), superci_core::plane::RUN_EVENT_BYTES / 1024)) }
+    if let Some(kb) = superci_core::plane::event_over(&payload, &inputs) { return Err(format!("The event's payload is {kb} KB; a run takes {} KB at most.", superci_core::plane::RUN_EVENT_BYTES / 1024)) }
     Ok((payload, inputs))
 }
 
@@ -245,6 +250,7 @@ pub fn create(plane: &str, key: &str, workflow: &str, job: Option<&str>, event: 
     let (sha, actor) = (git(&root, &["rev-parse", "HEAD"]).unwrap_or_default(), git(&root, &["config", "user.name"]).unwrap_or_else(|_| "superci".into()));
     let (payload, inputs) = event_payload(&root, &text, event, &reference, &sha, &actor)?;
     new_enough(crate::cloudflare::health(plane).as_ref().and_then(|h| h["version"].as_str()))?;
+    steps_read(&path, &text)?;
     if how.dry_run { return dry_run(&root, &path, &text, job) }
     let http = crate::aws::Blocking::new();
     let call = |method: &str, at: &str, body: Vec<u8>| -> Result<Value> {
@@ -355,8 +361,8 @@ pub fn create(plane: &str, key: &str, workflow: &str, job: Option<&str>, event: 
         std::thread::spawn(move || -> Result<bool> {
             let http = crate::aws::Blocking::new();
             let ask = |method: &str, at: &str, body: Vec<u8>| block_on(http.send(Request::new(method, at).with_header("authorization", &format!("Bearer {key}")).with_body(body)));
-            let sent = block_on(http.send(Request::new("PUT", &link).with_body(bytes))).and_then(|r| if r.status < 300 { Ok(()) } else { Err(format!("the bucket said {} to the working tree: {}", r.status, r.body_text().trim())) })
-                .and_then(|_| ask("POST", &format!("{plane}/runs/tree?id={tree}&part=0&sent=1"), vec![]).and_then(|r| if r.status < 300 { Ok(()) } else { Err(format!("the control plane said {} to the working tree's end: {}", r.status, r.body_text().trim())) }));
+            let sent = block_on(http.send(Request::new("PUT", &link).with_body(bytes))).and_then(|r| if superci_core::io::done(r.status) { Ok(()) } else { Err(format!("the bucket said {} to the working tree: {}", r.status, r.body_text().trim())) })
+                .and_then(|_| ask("POST", &format!("{plane}/runs/tree?id={tree}&part=0&sent=1"), vec![]).and_then(|r| if superci_core::io::done(r.status) { Ok(()) } else { Err(format!("the control plane said {} to the working tree's end: {}", r.status, r.body_text().trim())) }));
             if sent.is_err() { let _ = ask("POST", &format!("{plane}/runs/{run}/cancel"), b"{}".to_vec()); }
             sent.map(|_| base)
         })
@@ -377,6 +383,19 @@ pub fn create(plane: &str, key: &str, workflow: &str, job: Option<&str>, event: 
     let followed = follow(plane, key, &run, how, std::time::Instant::now(), true, say);
     sent(sending)?;
     followed
+}
+
+/// Each job's steps, as its runner would be handed them, read before anything is sent: one that cannot be (a `wait`
+/// step with an `if`, say) refuses the run, saying where, as GitHub refuses a workflow file with such a step. (The
+/// control plane read them only as each job started: that job was never started, and the run never ended.)
+fn steps_read(path: &str, text: &str) -> Result<()> {
+    // (A file that is not YAML: the control plane says so, as it always did.)
+    let Ok(wf) = superci_core::workflow::parse(text) else { return Ok(()) };
+    for (k, j) in wf.get("jobs").map(|j| j.pairs().to_vec()).unwrap_or_default() {
+        let Some(name) = k.text().filter(|_| j.get("uses").is_none()) else { continue };
+        superci_core::workflow::job_parts(&wf, path, name, &mut String::new).map_err(|e| if e.starts_with("line ") { format!("{path}, the job {name}: {e}.") } else { format!("{}{}.", &e[..1].to_uppercase(), &e[1..]) })?;
+    }
+    Ok(())
 }
 
 /// `superci runs create --dry-run`: what would run, after what can be checked here was (the workflow, its job, the
@@ -472,11 +491,11 @@ fn follow(plane: &str, key: &str, run: &str, how: Follow, began: std::time::Inst
             // (the runner drops lines it cannot send as fast as they come).
             let fetch = |n: u64| -> Option<String> {
                 let r = Request::new("GET", &format!("{plane}/runs/{run}/log?job={i}&log={n}")).with_header("authorization", &format!("Bearer {key}"));
-                block_on(http.send(r)).ok().filter(|r| r.status < 300).map(|r| r.body_text())
+                block_on(http.send(r)).ok().filter(|r| superci_core::io::done(r.status)).map(|r| r.body_text())
             };
             let pages = |step: &str| -> Option<String> {
                 let r = Request::new("GET", &format!("{plane}/runs/{run}/log?job={i}&step={step}")).with_header("authorization", &format!("Bearer {key}"));
-                block_on(http.send(r)).ok().filter(|r| r.status < 300).map(|r| r.body_text())
+                block_on(http.send(r)).ok().filter(|r| superci_core::io::done(r.status)).map(|r| r.body_text())
             };
             for line in logs[i].take(j, give_up, &fetch, &pages) {
                 if line.starts_with("##[endgroup]") || how.quiet { continue }
@@ -520,14 +539,14 @@ fn follow(plane: &str, key: &str, run: &str, how: Follow, began: std::time::Inst
                     None if j["start"]["keeps"] == true && j["start"]["images"].is_null() => if let Some(id) = j["job_id"].as_str() { say(&format!("{}  Docker images: not said yet by its machine (`superci jobs retrieve {id}` says them once it has).", crate::commands::JOB_LINE)) },
                     None => {}
                 }
-                if let Some(first) = j["restarted"]["job_id"].as_str() { say(&format!("{}  Started again on an on-demand machine: {} (its first attempt was job {first}).", crate::commands::JOB_LINE, j["restarted"]["why"].as_str().unwrap_or("its machine ended"))) }
+                if let Some(first) = j["restarted"]["job_id"].as_str() { say(&format!("{}  Started again further down the order: {} (its first attempt was job {first}).", crate::commands::JOB_LINE, j["restarted"]["why"].as_str().unwrap_or("its machine ended"))) }
                 let mut steps: Vec<&Value> = j["steps"].as_array().into_iter().flatten().collect();
                 steps.sort_by_key(|s| s["order"].as_u64().unwrap_or(0));
                 // Each step's whole log is read for its tests (its own log, else what its machine sent of it).
                 let step_text = |s: &Value| -> String {
                     let at = match s["log"].as_u64() { Some(n) => format!("log={n}"), None => format!("step={}&lines=1", s["id"].as_str().unwrap_or_default()) };
                     let r = Request::new("GET", &format!("{plane}/runs/{run}/log?job={i}&{at}")).with_header("authorization", &format!("Bearer {key}"));
-                    block_on(http.send(r)).ok().filter(|r| r.status < 300).map(|r| r.body_text()).unwrap_or_default()
+                    block_on(http.send(r)).ok().filter(|r| superci_core::io::done(r.status)).map(|r| r.body_text()).unwrap_or_default()
                 };
                 let mut all = String::new();
                 let mut failed_unsaid: Vec<String> = vec![];
@@ -840,15 +859,7 @@ fn blank(l: &str) -> bool { without_time(&format!("{} ", l.trim_end())).trim().i
 fn which(a: u64, b: u64) -> String { if a == b { format!("line {a}") } else { format!("lines {a}–{b}") } }
 
 /// A log's line without the time the runner put before it ("2026-10-14T21:09:53.1234567Z ").
-fn without_time(line: &str) -> &str {
-    // (A log's first line begins with a byte order mark.)
-    let line = line.trim_start_matches('\u{feff}');
-    let b = line.as_bytes();
-    if b.len() > 20 && b[4] == b'-' && b[10] == b'T' && b[..4].iter().all(u8::is_ascii_digit) {
-        if let Some(at) = line.find("Z ") { if at < 40 { return &line[at + 2..] } }
-    }
-    line
-}
+fn without_time(line: &str) -> &str { crate::log_view::split_time(line).1 }
 
 #[cfg(test)]
 mod tests {
@@ -865,6 +876,27 @@ mod tests {
         assert_eq!(last_lines(&plain).len(), 40);
     }
 
+
+    /// A zip whose files carry comments (each read past its own): every file unpacked as it was.
+    #[test]
+    fn a_zip_whose_files_carry_comments_is_unpacked_whole() {
+        let dir = std::env::temp_dir().join(format!("superci-unzip-commented-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.zip"), include_bytes!("../tests/fixtures/zip/commented.zip")).unwrap();
+        assert_eq!(unzip(&dir.join("c.zip"), &dir.join("out")).ok(), Some(2));
+        assert_eq!((std::fs::read_to_string(dir.join("out/a.txt")).unwrap(), std::fs::read_to_string(dir.join("out/dir/b.txt")).unwrap()), ("first\n".to_string(), "second\n".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seconds in words, to the minute and past it; a line's time taken off only where it ends within 40 characters.
+    #[test]
+    fn spans_and_times_hold_at_their_edges() {
+        assert_eq!((span(59), span(60)), ("59 s".to_string(), "1m 0s".to_string()));
+        let line = |digits: usize| format!("2026-10-14T21:09:53.{}Z the line", "1".repeat(digits));
+        assert_eq!(without_time(&line(19)), "the line");
+        assert_eq!(without_time(&line(20)), line(20));
+    }
 
     #[test]
     fn a_zip_as_upload_artifact_makes_it_is_unpacked_inside_its_folder() {

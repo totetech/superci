@@ -1,6 +1,7 @@
 //! superci-core: the runtime-neutral core of a SuperCI plane. A control plane lives in the user's own cloud account
 //! (a Cloudflare Worker and Durable Object, or AWS Lambda), creates its own GitHub App, and runs GitHub Actions jobs
 //! on machines in connected clouds. Runtimes provide HTTP, storage, time and a timer (`io`); everything else is here.
+#![recursion_limit = "256"]
 pub mod aws;
 pub mod cache;
 pub mod crypto;
@@ -8,6 +9,7 @@ pub mod docker;
 pub mod github;
 pub mod github_groups;
 pub mod gitlab;
+pub mod images;
 pub mod layers;
 pub mod plane;
 pub mod job_regions;
@@ -19,6 +21,8 @@ pub mod permissions;
 pub mod spec;
 pub mod workflow;
 pub mod expression;
+pub mod filter;
+pub mod records;
 pub mod runner_service;
 pub mod secrets;
 pub mod settings;

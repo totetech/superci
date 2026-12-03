@@ -2,8 +2,8 @@ name: Modal drift
 
 # SuperCI's Modal client held to Modal's own, every week and when it changes: the messages it declares by hand
 # against Modal's API, the Go SDK release it says it is and the Python client it deploys with against their newest
-# (scripts/modal-drift.py). Modal changes on its side without SuperCI changing: a failed run says what moved, before
-# a person meets it. No sign-in: it reads Modal's public sources only.
+# (scripts/modal-drift.py). On pull requests, a newer SDK is advisory and compatibility is still checked. Scheduled
+# and manual runs also fail on SDK version drift. No sign-in: it reads Modal's public sources only.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -23,4 +23,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -I scripts/modal-drift.py
+      - run: |
+          set --
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then set -- --report-newer-sdk; fi
+          python3 -I scripts/modal-drift.py "$@"

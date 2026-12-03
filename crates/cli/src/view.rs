@@ -75,6 +75,8 @@ impl PlaneView {
     pub fn routing(&self) -> superci_core::plane::Routing {
         self.status.as_ref().and_then(|s| serde_json::from_value(s["routing"].clone()).ok()).unwrap_or_default()
     }
+    /// The further accounts and runners.
+    pub fn records(&self) -> superci_core::plane::Records { records_in(self.status.as_ref().unwrap_or(&Value::Null)) }
     /// The default machine (for `runs-on: superci` alone), as set in the dashboard.
     pub fn machine(&self) -> superci_core::spec::Spec {
         self.status.as_ref().and_then(|s| serde_json::from_value(s["machine"].clone()).ok()).unwrap_or_default()
@@ -84,12 +86,12 @@ impl PlaneView {
     /// This month's estimated machine spend in all clouds together, and in one cloud account (its providers together).
     pub fn spend_total(&self) -> f64 { self.status.as_ref().and_then(|s| s["spend"].as_object().map(|m| m.values().filter_map(|v| v.as_f64()).sum::<f64>() + 0.0)).unwrap_or(0.0) }
     pub fn spend_account(&self, account: &str) -> f64 {
-        self.status.as_ref().and_then(|s| s["spend"].as_object().map(|m| m.iter().filter(|(c, _)| superci_core::plane::account_of(c) == account).filter_map(|(_, v)| v.as_f64()).sum::<f64>() + 0.0)).unwrap_or(0.0)
+        self.status.as_ref().and_then(|s| s["spend"].as_object().map(|m| self.records().account_spend(m.iter().filter_map(|(c, v)| Some((c.as_str(), v.as_f64()?))), account))).unwrap_or(0.0)
     }
     /// Today's (UTC), likewise.
     pub fn spend_today_total(&self) -> f64 { self.status.as_ref().and_then(|s| s["spend_today"].as_object().map(|m| m.values().filter_map(|v| v.as_f64()).sum::<f64>() + 0.0)).unwrap_or(0.0) }
     pub fn spend_today_account(&self, account: &str) -> f64 {
-        self.status.as_ref().and_then(|s| s["spend_today"].as_object().map(|m| m.iter().filter(|(c, _)| superci_core::plane::account_of(c) == account).filter_map(|(_, v)| v.as_f64()).sum::<f64>() + 0.0)).unwrap_or(0.0)
+        self.status.as_ref().and_then(|s| s["spend_today"].as_object().map(|m| self.records().account_spend(m.iter().filter_map(|(c, v)| Some((c.as_str(), v.as_f64()?))), account))).unwrap_or(0.0)
     }
     /// Whether this control plane keeps limits for a day and what the AWS account's own budget does.
     pub fn daily_limits(&self) -> bool { self.status.as_ref().is_some_and(|s| s["daily_limits"] == true) }
@@ -99,16 +101,42 @@ impl PlaneView {
         self.status.as_ref().and_then(|s| s["cloud_says"].as_array().cloned()).unwrap_or_default().iter()
             .filter_map(|c| Some((superci_core::plane::cloud_name(c["cloud"].as_str()?).to_string(), c["said"].as_str()?.to_string()))).collect()
     }
+    /// The kinds of image whose build this version pins its maker has deleted, with the build jobs boot instead (the
+    /// oldest newer one): `ubuntu26-full-x64`, `20261120081426`.
+    pub fn images_left(&self) -> Vec<(String, String)> {
+        self.status.as_ref().and_then(|s| s["images_left"].as_array().cloned()).unwrap_or_default().iter()
+            .filter_map(|i| Some((i["kind"].as_str()?.to_string(), i["used"].as_str()?.to_string()))).collect()
+    }
+    /// Kinds of runner image jobs asked for where an AWS account's region had none (see `ImageAsked`): the account's
+    /// id, the region, the kind, and when last.
+    pub fn images_asked(&self) -> Vec<(String, String, String, u64)> {
+        let Some(s) = self.status.as_ref() else { return vec![] };
+        let id_of = |word: &str| if word == "aws" { s["aws"]["account_id"].as_str().map(str::to_string) }
+            else { s["aws_further"].as_array().and_then(|f| f.iter().find(|a| a["name"] == word)).and_then(|a| a["account_id"].as_str().map(str::to_string)) };
+        s["images_asked"].as_array().into_iter().flatten().filter_map(|a| Some((id_of(a["account"].as_str()?)?, a["region"].as_str()?.to_string(), a["kind"].as_str()?.to_string(), a["last_ms"].as_u64()?))).collect()
+    }
+    /// What an AWS account's spot machines are kept off for now, for those AWS took back lately (`spot_passed_over`
+    /// in the status): spot everywhere (a control plane's notes from before pools were noted), the account's regions,
+    /// and its pools ("c8a.xlarge in us-east-2a").
+    pub fn spot_passed_over(&self, account: &str) -> (bool, Vec<String>, Vec<String>) {
+        let s = self.status.as_ref().map(|s| &s["spot_passed_over"]);
+        let of = |key: &str, said: &dyn Fn(&serde_json::Value) -> Option<String>| s.and_then(|s| s[key].as_array().cloned()).unwrap_or_default().iter().filter(|p| p["account"] == account).filter_map(said).collect::<Vec<String>>();
+        (s.is_some_and(|s| s["everywhere"] == true), of("regions", &|r| r["region"].as_str().map(str::to_string)), of("pools", &|p| Some(format!("{} in {}", p["type"].as_str()?, p["zone"].as_str()?))))
+    }
     /// When AWS last refused a machine by its budget's rule, if it has.
     pub fn budget_stopped_ms(&self) -> Option<u64> { self.status.as_ref().and_then(|s| s["aws_budget_stopped_ms"].as_u64()) }
     /// Whether this control plane keeps a limit for the whole CI and for a cloud account (one from before does not).
     pub fn account_limits(&self) -> bool { self.status.as_ref().is_some_and(|s| s["account_limits"] == true) }
+    /// Whether the control plane keeps a machine held to one AWS region (`region=`): an older one drops it unsaid.
+    pub fn region_label(&self) -> bool { self.status.as_ref().is_some_and(|s| s["region_label"] == true) }
     /// Whether this control plane starts Cloudflare containers itself.
     pub fn own_containers(&self) -> bool { self.status.as_ref().is_some_and(|s| s["containers"] == true) }
     /// The clouds connected for jobs, AWS first.
     pub fn clouds(&self) -> Vec<String> {
         let own = self.status.as_ref().and_then(|s| s["own_cloud"].as_str().map(str::to_string)).unwrap_or_else(|| "cloudflare".into());
         let mut c: Vec<String> = self.aws.then(|| "aws".to_string()).into_iter().chain(self.own_containers().then_some(own)).chain(self.launchers().into_iter().map(|a| a.cloud)).collect();
+        // (A further AWS account by its word; its on-demand machines come with the order, as AWS's first's.)
+        c.extend(self.status.as_ref().and_then(|s| s["aws_further"].as_array().cloned()).unwrap_or_default().iter().filter(|a| a["connected"] == true).filter_map(|a| a["name"].as_str().map(str::to_string)));
         c.dedup();
         c
     }
@@ -119,18 +147,29 @@ impl PlaneView {
         let routing = self.routing();
         let mut places = self.clouds();
         if let Some(at) = places.iter().position(|c| c == "aws") { places.insert(at + 1, AWS_ON_DEMAND.to_string()) }
+        let records = self.records();
+        let further: Vec<String> = places.iter().filter(|c| records.provider_of(c) == "aws" && *c != "aws" && *c != AWS_ON_DEMAND).cloned().collect();
+        for word in further { let at = places.iter().position(|c| *c == word).map_or(places.len(), |at| at + 1); places.insert(at, format!("{word}-on-demand")) }
+        // (Modal's Functions, a row of each Modal runner's: taken out until someone puts them in.)
+        if self.status.as_ref().is_some_and(|s| s["function_mode"] == true) {
+            let sandboxes: Vec<String> = places.iter().filter(|c| records.provider_of(c) == "modal").cloned().collect();
+            for word in sandboxes { let at = places.iter().position(|c| *c == word).map_or(places.len(), |at| at + 1); places.insert(at, format!("{word}-functions")) }
+        }
         let mut order: Vec<_> = routing.order.into_iter().filter(|p| places.contains(&p.cloud)).collect();
         for c in places {
             if order.iter().any(|p| p.cloud == c) { continue }
-            let new = Pool { regions: vec![], off: false, cloud: c.clone(), max_jobs: None, monthly_usd: None };
-            match order.iter().position(|p| p.cloud == "aws") { Some(at) if c == AWS_ON_DEMAND => order.insert(at + 1, new), _ => order.push(new) }
+            let new = Pool { regions: vec![], off: records.modal_function(&c), cloud: c.clone(), max_jobs: None, monthly_usd: None };
+            match c.strip_suffix("-on-demand").or(c.strip_suffix("-functions")).and_then(|first| order.iter().position(|p| p.cloud == first)) { Some(at) => order.insert(at + 1, new), None => order.push(new) }
         }
         order
     }
     /// The regions a place of AWS's starts its machines in, in order: its own, of those the control plane is set up
     /// in; else all of those.
     pub fn pool_regions(&self, pool: &superci_core::plane::Pool) -> Vec<String> {
-        let all = self.aws_regions();
+        // (A further account's, as its connection has them.)
+        let account = self.records().account_of(&pool.cloud).to_string();
+        let further = self.status.as_ref().and_then(|s| s["aws_further"].as_array().cloned()).unwrap_or_default().into_iter().find(|a| a["name"] == account.as_str()).map(|a| a["regions"].as_array().cloned().unwrap_or_default().iter().filter_map(|r| r.as_str().map(str::to_string)).collect::<Vec<String>>());
+        let all = further.unwrap_or_else(|| self.aws_regions());
         let own: Vec<String> = pool.regions.iter().filter(|r| all.contains(r)).cloned().collect();
         if own.is_empty() { all } else { own }
     }
@@ -274,5 +313,23 @@ mod tests {
         assert_eq!(jobs[2], serde_json::json!({ "name": "no id", "ran": 9 }));
         assert_eq!((v.aws_account(), v.aws_regions()), (None, Vec::<String>::new()));
         assert_eq!(v.label(), "superci");
+    }
+}
+
+/// The further accounts and runners a control plane's status says (one from before them: none).
+pub fn records_in(status: &Value) -> superci_core::plane::Records {
+    serde_json::from_value(serde_json::json!({ "accounts": status["accounts"], "runners": status["runners"] })).unwrap_or_default()
+}
+
+/// A kind of image as people say it: `ubuntu26-full-x64` is Ubuntu 26.04 (x64), `ubuntu24-gpu-x64` Ubuntu 24.04 with
+/// GPUs, `windows25-full-x64` Windows Server 2025.
+pub fn image_kind_name(kind: &str) -> String {
+    let mut parts = kind.split('-');
+    let (os, flavor, arch) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    match os.strip_prefix("ubuntu") {
+        Some(v) if v.len() == 2 && flavor == "gpu" => format!("Ubuntu {v}.04 with GPUs"),
+        Some(v) if v.len() == 2 => format!("Ubuntu {v}.04 ({arch})"),
+        _ if os == "windows25" => "Windows Server 2025".to_string(),
+        _ => kind.to_string(),
     }
 }

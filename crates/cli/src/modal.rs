@@ -301,6 +301,20 @@ pub fn deploy_runners(session: &Session, plane_url: &str, plane_id: &str, keys: 
     Ok(format!("https://{}--{name}.{suffix}", session.workspace))
 }
 
+/// Deploys (or updates) a control plane's jobs as Modal Functions in this workspace (`superci runners update modal
+/// --mode=function`): app `superci-jobs-<id>`, one Function for GitHub's runner image and one for each image of the
+/// control plane's own (see modal_jobs.py). Done again whenever those images change, before the control plane is told.
+pub fn deploy_jobs(session: &Session, plane_id: &str, images: &std::collections::BTreeMap<String, superci_core::plane::RunnerImage>) -> Result<()> {
+    use base64::Engine;
+    let images: Vec<(&str, Option<&str>)> = images.values().map(|i| (i.reference.as_str(), i.modal_secret.as_deref())).collect();
+    let script = include_str!("modal_jobs.py").replace("__NAME__", &functions_app(plane_id)).replace("__IMAGE_BUILDER__", IMAGE_BUILDER).replace("__IMAGES__", &base64::engine::general_purpose::STANDARD.encode(serde_json::json!(images).to_string()));
+    modal_deploy(session, &script, None).map(|_| ())
+}
+
+/// A control plane's jobs as Modal Functions: their app's name in each workspace that runs them (apart from its
+/// sandboxes' app: a deploy of one leaves the other's alone).
+pub fn functions_app(plane_id: &str) -> String { format!("superci-functions-{plane_id}") }
+
 /// The control plane program a Modal control plane runs (Linux x86_64), handed to `modal deploy` with plane.py.
 const PLANE_BINARY: &[u8] = superci_programs_planes::PLANE_MODAL;
 
@@ -410,13 +424,22 @@ fn pickle_str(s: &str) -> Result<Vec<u8>> {
 /// Modal's own client in a sandbox. Safe to repeat.
 pub fn delete_plane(session: &Session, plane_id: &str) -> Result<()> {
     let app = plane_app(plane_id);
-    modal_run(session, &format!("modal app stop --yes {app} || true; modal app stop --yes {} || true; modal dict delete --yes {app}-state || true; modal dict delete --yes {app}-settings || true; modal app stop --yes superci-runners-{plane_id} || true", jobs_app(plane_id)), "", None).map(|_| ())
+    modal_run(session, &format!("modal app stop --yes {app} || true; modal dict delete --yes {app}-state || true; modal dict delete --yes {app}-settings || true; {}; modal app stop --yes superci-runners-{plane_id} || true; {}", kinds_deleted(&app), stop_jobs(plane_id)), "", None).map(|_| ())
 }
 
-/// Deletes the launcher made for a control plane elsewhere.
-pub fn delete_runners(session: &Session, plane_id: &str) -> Result<()> {
-    modal_run(session, &format!("modal app stop --yes superci-runners-{plane_id} || true"), "", None).map(|_| ())
+/// What deletes a control plane's Dict of each kind of record (`APP-k-KIND`: see modal_plane.py's `kind_of`), found by
+/// Modal's own listing, as many as there are (seen left behind by Taras Kornichuk, #27).
+fn kinds_deleted(app: &str) -> String {
+    format!("for d in $(python3 -c 'import modal; print(\"\\n\".join(d.name for d in modal.Dict.objects.list() if d.name.startswith(\"{app}-k-\")))'); do modal dict delete --yes \"$d\" || true; done")
 }
+
+/// Deletes the launcher made for a control plane elsewhere (and its jobs' Functions, if any).
+pub fn delete_runners(session: &Session, plane_id: &str) -> Result<()> {
+    modal_run(session, &format!("modal app stop --yes superci-runners-{plane_id} || true; {}", stop_jobs(plane_id)), "", None).map(|_| ())
+}
+
+/// What stops a control plane's jobs' Functions in a workspace, and deletes the Dict of their starts.
+fn stop_jobs(plane_id: &str) -> String { let (jobs, functions) = (jobs_app(plane_id), functions_app(plane_id)); format!("modal app stop --yes {jobs} || true; modal app stop --yes {functions} || true; modal dict delete --yes {functions}-starts || true") }
 
 fn modal_deploy(session: &Session, script: &str, file: Option<&[u8]>) -> Result<String> {
     modal_run(session, "modal deploy app.py", script, file)
@@ -705,8 +728,18 @@ mod tests {
     fn strings_pickle_as_modal_writes_them() {
         assert_eq!(super::pickle_str("config:GITHUB_APP").unwrap(), b"\x80\x04\x95\x15\x00\x00\x00\x00\x00\x00\x00\x8c\x11config:GITHUB_APP\x94.".to_vec());
         for s in ["", "é ünïcode", &"x".repeat(300), &"{\"pem\":\"-----BEGIN\"}".repeat(200)] {
-            let Ok(out) = std::process::Command::new("python3").args(["-c", "import pickle,sys; sys.stdout.buffer.write(pickle.dumps(sys.argv[1], protocol=4))", s]).output() else { return };
+            let Some(out) = python_or_skip(std::process::Command::new("python3").args(["-c", "import pickle,sys; sys.stdout.buffer.write(pickle.dumps(sys.argv[1], protocol=4))", s]).stdout(std::process::Stdio::piped()).spawn()) else { return };
+            let out = out.wait_with_output().unwrap();
             assert_eq!(super::pickle_str(s).unwrap(), out.stdout, "{}", s.len());
+        }
+    }
+
+    /// Python started for a check of the Python SuperCI deploys; none here: skipped on a computer, never in CI, where a
+    /// check that quietly did not run would pass.
+    fn python_or_skip(started: std::io::Result<std::process::Child>) -> Option<std::process::Child> {
+        match started {
+            Ok(python) => Some(python),
+            Err(e) => { assert!(std::env::var_os("CI").is_none(), "python3 is needed in CI to check the Python SuperCI deploys: {e}"); eprintln!("no python3 here: skipped ({e})"); None }
         }
     }
 
@@ -717,10 +750,37 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let python = Command::new("python3").args(["-I", "-c", include_str!("../fixtures/modal/plane-store.py")]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-        let Ok(mut python) = python else { return };
+        let Some(mut python) = python_or_skip(python) else { return };
         python.stdin.take().unwrap().write_all(include_str!("modal_plane.py").as_bytes()).unwrap();
         let out = python.wait_with_output().unwrap();
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok plane store"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A fixture run against modal_plane.py with the shared stand-ins for Modal (fixtures/modal/harness.py: Dicts that
+    /// keep Modal's rules, on a clock the fixture moves): it ends saying `said`. Checked with Python, which CI has: there
+    /// a missing Python fails, where elsewhere it skips.
+    fn fixture(lines: &str, said: &str) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let source = format!("{}{lines}", include_str!("../fixtures/modal/harness.py"));
+        let python = Command::new("python3").args(["-I", "-c", &source]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let Ok(mut python) = python else { assert!(std::env::var_os("CI").is_none(), "CI has no python3 for the Modal fixtures"); return };
+        python.stdin.take().unwrap().write_all(include_str!("modal_plane.py").as_bytes()).unwrap();
+        let out = python.wait_with_output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(said), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Settings stay alive through point reads, including an idle scheduled sweep (by Taras Kornichuk, #22).
+    #[test]
+    fn modal_settings_stay_alive_without_pending_jobs() {
+        fixture(include_str!("../fixtures/modal/settings-retention.py"), "ok settings retention");
+    }
+
+    /// A Modal control plane left alone for eight days keeps everything: Modal drops a Dict entry after seven days with
+    /// no read or write of it, so each entry of its Dicts is read once a day (see fixtures/modal/idle-week.py).
+    #[test]
+    fn a_modal_control_plane_left_alone_for_eight_days_keeps_everything() {
+        fixture(include_str!("../fixtures/modal/idle-week.py"), "ok idle week");
     }
 
     /// A Modal control plane's records with their ends, kept by plane.py as the control plane's `io::Ending` keeps them,
@@ -730,10 +790,49 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let python = Command::new("python3").args(["-I", "-c", include_str!("../fixtures/modal/plane-ends.py")]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-        let Ok(mut python) = python else { return };
+        let Some(mut python) = python_or_skip(python) else { return };
         python.stdin.take().unwrap().write_all(include_str!("modal_plane.py").as_bytes()).unwrap();
         let out = python.wait_with_output().unwrap();
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok plane ends"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A job's sandbox, from the launcher or a Modal control plane, starts from GitHub's runner image, or from an image
+    /// of the control plane's own: from its registry with its Secret, checked for GitHub's runner; one Modal could not
+    /// make fails its job, saying why (see fixtures/modal/job-images.py). Checked with Python, if present.
+    #[test]
+    fn a_jobs_sandbox_starts_from_the_image_its_label_names() {
+        use base64::Engine;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let launcher = include_str!("modal_launcher.py").replace("__TRUST__", &base64::engine::general_purpose::STANDARD.encode("{}"));
+        for (kind, source) in [("launcher", launcher.as_str()), ("plane", include_str!("modal_plane.py"))] {
+            let python = Command::new("python3").args(["-I", "-c", include_str!("../fixtures/modal/job-images.py"), kind]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            let Some(mut python) = python_or_skip(python) else { return };
+            python.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+            let out = python.wait_with_output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {kind}")), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// Jobs as Modal Functions: the launcher and a Modal control plane start one by the name of its image and stop it by
+    /// its call's id; the Function runs GitHub's runner once, and started again on the same input (a preemption) runs
+    /// none and tells the control plane (see fixtures/modal/job-functions.py). Checked with Python, if present.
+    #[test]
+    fn a_jobs_function_is_started_by_its_images_name_and_runs_its_runner_once() {
+        use base64::Engine;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let launcher = include_str!("modal_launcher.py").replace("__TRUST__", &b64.encode("{}")).replace("__NAME__", "superci-runners-abc");
+        let plane = include_str!("modal_plane.py").replace("__PLANE_ID__", "abc");
+        let jobs = include_str!("modal_jobs.py").replace("__NAME__", &super::functions_app("abc")).replace("__IMAGE_BUILDER__", IMAGE_BUILDER).replace("__IMAGES__", &b64.encode(r#"[["ghcr.io/acme/ci:1", "ghcr-read"]]"#));
+        for (kind, source) in [("launcher", launcher.as_str()), ("plane", plane.as_str()), ("jobs", jobs.as_str())] {
+            let python = Command::new("python3").args(["-I", "-c", include_str!("../fixtures/modal/job-functions.py"), kind]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            let Some(mut python) = python_or_skip(python) else { return };
+            python.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+            let out = python.wait_with_output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {kind}")), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     /// A runner sandbox with a 3-minute bound, as the control plane starts one, ends by itself; and a job's sandbox,

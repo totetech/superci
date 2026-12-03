@@ -225,12 +225,30 @@ impl Work {
 pub trait Containers {
     /// Starts a runner for `work` on a machine of `size`; its id.
     async fn start(&self, name: &str, work: &Work, max_minutes: u32, size: crate::spec::Size) -> Result<String>;
+    /// The same, from an image of the control plane's own (`plane::RunnerImage`: its address, and the Modal Secret
+    /// for a private registry). Only Modal's sandboxes start one (placement sends no such job elsewhere).
+    async fn start_from(&self, _name: &str, _work: &Work, _max_minutes: u32, _size: crate::spec::Size, _image: &str, _secret: Option<&str>) -> Result<String> {
+        Err("these containers start from no image of your own".into())
+    }
+    /// The same as a preemptible Modal Function (the `modal-functions` row, `plane::MODAL_FUNCTIONS`), from GitHub's runner image or an image of
+    /// the control plane's own (its address and Modal Secret), told `notice`: the link it says it was preempted with.
+    /// Only a Modal control plane's start one.
+    async fn start_function(&self, _name: &str, _work: &Work, _max_minutes: u32, _size: crate::spec::Size, _image: Option<(&str, Option<&str>)>, _notice: &str) -> Result<String> {
+        Err("these containers run no Modal Functions".into())
+    }
     async fn stop(&self, id: &str) -> Result<()>;
 }
 
 pub trait Clock {
     fn now_ms(&self) -> u64;
 }
+
+/// Whether `at` is still before `until` (the moment a key, a kept answer or a wait lasts to): every such check says it
+/// this one way, so each ends at the moment it says, not a moment after.
+pub fn before(at: u64, until: u64) -> bool { at < until }
+
+/// An HTTP answer that says what was asked was done (2xx); a redirect or an error is not.
+pub fn done(status: u16) -> bool { (200..300).contains(&status) }
 
 #[async_trait(?Send)]
 pub trait Timer {

@@ -237,21 +237,60 @@ pub fn runner_policy(account_id: &str, plane_id: &str) -> serde_json::Value { cr
 
 /// The newest image of an owner matching a name pattern (RunsOn's public GitHub-compatible Ubuntu 24.04 by default).
 pub async fn latest_image(http: &dyn Http, region: &str, creds: &Credentials, owner: &str, name: &str, now_ms: u64) -> Result<String> {
-    latest_image_sized(http, region, creds, owner, name, now_ms).await.map(|(id, _)| id)
+    image_for(http, region, creds, owner, name, None, now_ms).await.map(|(id, ..)| id)
 }
 
-/// The newest image of an owner (or the account's own) matching a name pattern, and the size of its disk (a
-/// machine's may not be smaller).
-pub async fn latest_image_sized(http: &dyn Http, region: &str, creds: &Credentials, owner: &str, name: &str, now_ms: u64) -> Result<(String, u32)> {
+/// The build of each kind of image this version of SuperCI boots: the stamp its maker's image names end with
+/// (`runs-on-v2.2-ubuntu26-full-x64-20261125104817`). A build is never taken as it comes out: the maker's Ubuntu
+/// 26.04 build of 2 November 2026 came with a kernel under which every signal inside a container was denied, on every
+/// job at once. A release moves these to builds its own jobs ran on (`scripts/image-check.sh`, a job on each kind; Publish
+/// refuses a release whose Linux build RunsOn no longer keeps). The newest of a kind:
+/// `aws ec2 describe-images --region us-east-1 --owners 135269210855 --filters Name=name,Values=runs-on-v2.2-KIND-*`.
+pub const IMAGE_BUILDS: [(&str, &str); 7] = [
+    ("ubuntu24-full-x64", "20261125104805"), ("ubuntu24-full-arm64", "20261126074613"),
+    ("ubuntu26-full-x64", "20261125104817"), ("ubuntu26-full-arm64", "20261125104811"),
+    ("ubuntu24-gpu-x64", "20261126085630"), ("ubuntu26-gpu-x64", "20260821141648"), ("windows25-full-x64", "20261125075304"),
+];
+
+/// The maker's release of the pinned Ubuntu 24.04 build (the stamp of its tag, `linux-20261125104721`, a little before
+/// its images' own): what Publish checks its maker still keeps.
+pub const IMAGE_RELEASE: &str = "20261125104721";
+
+/// The build this version boots of a kind of image (`ubuntu26-full-x64`; see `image_flavor`), when it pins one.
+pub fn pinned_build(kind: &str) -> Option<&'static str> { IMAGE_BUILDS.iter().find(|(k, _)| *k == kind).map(|(_, b)| *b) }
+
+/// The build an image is of, from the end of its name (`…-x64-20261006080949`); empty when it has none.
+pub fn build_of(name: &str) -> &str { name.rsplit('-').next().filter(|s| s.len() == 14 && s.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default() }
+
+/// An image as DescribeImages lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed { pub created: String, pub id: String, pub gb: u32, pub name: String }
+
+/// Of a kind's images in a region, the one jobs boot: the pinned build. Once its maker has deleted it (it keeps a
+/// kind's last three builds, a month or so), the oldest of the newer ones left: out the longest, so a fault in it has
+/// been met by others first; that build is said with it. With none newer (no pin; a copy of an older build in a region
+/// the maker does not publish in), the newest.
+pub fn pick_image<'a>(images: &'a [Listed], pinned: Option<&str>) -> Option<(&'a Listed, Option<&'a str>)> {
+    let newest = || images.iter().max_by(|a, b| (&a.created, &a.id).cmp(&(&b.created, &b.id))).map(|i| (i, None));
+    let Some(pin) = pinned else { return newest() };
+    if let Some(i) = images.iter().find(|i| build_of(&i.name) == pin) { return Some((i, None)) }
+    match images.iter().filter(|i| build_of(&i.name) > pin).min_by_key(|i| build_of(&i.name)) {
+        Some(i) => Some((i, Some(build_of(&i.name)))),
+        None => newest(),
+    }
+}
+
+/// The image of an owner (or the account's own) matching a name pattern that jobs boot (see `pick_image`), the size
+/// of its disk (a machine's may not be smaller), and the build taken in the pinned one's place, when it was.
+pub async fn image_for(http: &dyn Http, region: &str, creds: &Credentials, owner: &str, name: &str, pinned: Option<&str>, now_ms: u64) -> Result<(String, u32, Option<String>)> {
     // (Its owner's, or the account's own copy of it under the same name: a region the image is not published in
     // has it once it is copied there.)
     let xml = ec2(http, region, creds, "DescribeImages", serde_json::json!({ "Owner": [owner, "self"], "Filter": [{ "Name": "name", "Value": [name] }, { "Name": "state", "Value": ["available"] }] }), now_ms).await?;
-    let mut images: Vec<(String, String, u32)> = xml.split("<imageId>").skip(1).filter_map(|chunk| {
-        let id = upto_tag(chunk).to_string();
-        Some((xml_tag(chunk, "creationDate")?.to_string(), id, xml_tag(chunk, "volumeSize").and_then(|v| v.parse().ok()).unwrap_or(0)))
-    }).collect();
-    images.sort();
-    images.pop().map(|(_, id, gb)| (id, gb)).ok_or_else(|| format!("no image {owner}/{name} in {region}"))
+    let images: Vec<Listed> = xml.split("<imageId>").skip(1).filter_map(|chunk| Some(Listed {
+        created: xml_tag(chunk, "creationDate")?.to_string(), id: upto_tag(chunk).to_string(),
+        gb: xml_tag(chunk, "volumeSize").and_then(|v| v.parse().ok()).unwrap_or(0), name: xml_tag(chunk, "name").unwrap_or_default().to_string(),
+    })).collect();
+    pick_image(&images, pinned).map(|(i, instead)| (i.id.clone(), i.gb, instead.map(str::to_string))).ok_or_else(|| format!("no image {owner}/{name} in {region}"))
 }
 
 /// What AWS's spot prices call an operating system.
@@ -411,12 +450,16 @@ pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, 
             let worth = |kind: &str, zone: &str| prices.get(&(kind.to_string(), zone.to_string())).map(|p| p / speed(kind));
             let best = worth(pools[0].0, &zone_of(pools[0].1)).unwrap_or(f64::MAX);
             let (first, size) = (speed(pools[0].0), cpus(pools[0].0));
+            // (And after all of them, those to ask last, see `Launch::avoid`: AWS, asked for them beside the others,
+            // may choose the pool it took a machine back from a moment ago.)
+            let last = |kind: &str, zone: &str| l.avoid.iter().any(|(t, z)| t == kind && z == zone);
             let tier = |kind: &str, zone: &str| match worth(kind, zone) {
-                Some(w) if w <= best * BAND => 0u8,
+                _ if last(kind, zone) => 6u8,
+                Some(w) if w <= best * BAND => 0,
                 Some(_) => 1,
                 None => 2 + (cpus(kind) > size) as u8 * 2 + (speed(kind) < first - 0.001) as u8,
             };
-            let groups: Vec<Vec<(String, Option<String>, String)>> = (0..6u8).map(|t| rest.iter().filter(|(kind, _, zone)| tier(kind, zone) == t).cloned().collect::<Vec<_>>()).filter(|g| !g.is_empty()).collect();
+            let groups: Vec<Vec<(String, Option<String>, String)>> = (0..7u8).map(|t| rest.iter().filter(|(kind, _, zone)| tier(kind, zone) == t).cloned().collect::<Vec<_>>()).filter(|g| !g.is_empty()).collect();
             match fleet(http, creds, l, &groups, now_ms, told).await {
                 Ok(answer) => {
                     // (The pool AWS chose, with its price.)
@@ -481,7 +524,7 @@ pub const BAND: f64 = 1.25;
 pub fn on_demand_estimate(kind: &str) -> Option<f64> {
     let per_cpu = crate::spec::FAMILIES.iter().find(|(f, _)| *f == kind.split('.').next().unwrap_or_default())?.1;
     let cpu = cpus(kind);
-    (cpu > 0).then(|| on_demand_usd_per_hour(cpu, cpu * per_cpu))
+    (cpu != 0).then(|| on_demand_usd_per_hour(cpu, cpu * per_cpu))
 }
 
 /// With so many spot pools left after the first has no machine, they are asked in one request (see `fleet`).
@@ -884,7 +927,7 @@ pub async fn delete_network(http: &dyn Http, region: &str, creds: &Credentials, 
 pub async fn make_bucket(http: &dyn Http, region: &str, creds: &Credentials, plane_id: &str, now_ms: u64) -> Result<()> {
     let bucket = crate::cache::bucket(plane_id, region);
     let url = format!("https://{bucket}.s3.{region}.amazonaws.com/");
-    let said = |r: crate::io::Response| -> Result<crate::io::Response> { if r.status < 300 { Ok(r) } else { Err(aws_error(&r.body_text(), r.status)) } };
+    let said = |r: crate::io::Response| -> Result<crate::io::Response> { if crate::io::done(r.status) { Ok(r) } else { Err(aws_error(&r.body_text(), r.status)) } };
     let head = s3(http, "HEAD", &url, region, creds, vec![], &[], now_ms).await?;
     match head.status {
         200 => {}
@@ -1115,6 +1158,16 @@ pub async fn cpu_quota(http: &dyn Http, region: &str, creds: &Credentials, code:
     v["Quota"]["Value"].as_f64().map(|n| n as u32).ok_or_else(|| "Service Quotas answered without a value".into())
 }
 
+/// The regions AWS has (in the account's partition), each with whether the account has turned it on: a region AWS
+/// opened after March 2019 (Spain's eu-south-2, Zurich's eu-central-2, …) is off until the account's owner turns it on
+/// in AWS's console (Account → AWS Regions), and AWS answers nothing asked there until then.
+pub async fn regions(http: &dyn Http, creds: &Credentials, now_ms: u64) -> Result<Vec<(String, bool)>> {
+    let xml = ec2(http, "us-east-1", creds, "DescribeRegions", serde_json::json!({ "AllRegions": "true" }), now_ms).await?;
+    let listed: Vec<(String, bool)> = xml.split("<item>").skip(1).filter_map(|item| Some((xml_tag(item, "regionName")?.to_string(), xml_tag(item, "optInStatus") != Some("not-opted-in")))).collect();
+    if listed.is_empty() { return Err("DescribeRegions answered no region".into()) }
+    Ok(listed)
+}
+
 /// Asks AWS whether a machine of this kind could be started here, without starting one (a dry run): `Ok(())` when it
 /// could. A refusal comes back as AWS words it (see `refusal`).
 pub async fn could_run(http: &dyn Http, region: &str, creds: &Credentials, image: &str, instance_type: &str, spot: bool, now_ms: u64) -> Result<()> {
@@ -1160,39 +1213,9 @@ pub fn copy_source<'a>(published: &'a [(String, String)], to: &str) -> Option<&'
     published.iter().find(|(r, _)| r != to && r.split('-').next() == Some(continent)).or_else(|| published.iter().find(|(r, _)| r != to))
 }
 
-/// What marks an image as a copy SuperCI made (its tag), so that it is found and removed again.
+/// What marks an image as a copy SuperCI made (its tag, and its snapshots'), so that it is found and removed again
+/// (see `images`).
 pub const IMAGE_TAG: (&str, &str) = ("superci", "runner-image");
-
-/// Starts copying an image into a region from another (AWS does the copying, in about ten minutes; the copy is the
-/// account's own, kept in its storage there). The copy's id.
-pub async fn copy_image(http: &dyn Http, region: &str, creds: &Credentials, from_region: &str, from_image: &str, name: &str, now_ms: u64) -> Result<String> {
-    let xml = ec2(http, region, creds, "CopyImage", serde_json::json!({ "SourceRegion": from_region, "SourceImageId": from_image, "Name": name,
-        "Description": format!("The image SuperCI's jobs run on, copied from {from_region} ({from_image})"),
-        "TagSpecification": [{ "ResourceType": "image", "Tag": [{ "Key": IMAGE_TAG.0, "Value": IMAGE_TAG.1 }] }] }), now_ms).await?;
-    xml_tag(&xml, "imageId").map(str::to_string).ok_or_else(|| "CopyImage without an imageId".into())
-}
-
-/// The account's own copies of an image in a region (see `copy_image`): each one's id, name, state (`pending` while
-/// AWS copies, then `available`) and the snapshots that hold it.
-pub async fn copied_images(http: &dyn Http, region: &str, creds: &Credentials, now_ms: u64) -> Result<Vec<CopiedImage>> {
-    let xml = ec2(http, region, creds, "DescribeImages", serde_json::json!({ "Owner": ["self"], "Filter": [{ "Name": format!("tag:{}", IMAGE_TAG.0), "Value": [IMAGE_TAG.1] }] }), now_ms).await?;
-    Ok(xml.split("<imageId>").skip(1).map(|chunk| CopiedImage {
-        id: chunk.split('<').next().unwrap_or_default().to_string(),
-        name: xml_tag(chunk, "name").unwrap_or_default().to_string(),
-        state: xml_tag(chunk, "imageState").unwrap_or_default().to_string(),
-        snapshots: chunk.split("<snapshotId>").skip(1).filter_map(|s| s.split('<').next()).filter(|s| aws_id(s, "snap-")).map(str::to_string).collect(),
-    }).filter(|i| aws_id(&i.id, "ami-")).collect())
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct CopiedImage { pub id: String, pub name: String, pub state: String, pub snapshots: Vec<String> }
-
-/// Removes a copy of an image with the snapshots that hold it.
-pub async fn delete_copied_image(http: &dyn Http, region: &str, creds: &Credentials, image: &CopiedImage, now_ms: u64) -> Result<()> {
-    ec2(http, region, creds, "DeregisterImage", serde_json::json!({ "ImageId": image.id }), now_ms).await?;
-    for snapshot in &image.snapshots { ec2(http, region, creds, "DeleteSnapshot", serde_json::json!({ "SnapshotId": snapshot }), now_ms).await?; }
-    Ok(())
-}
 
 /// Where to ask AWS for a higher spot quota in a region.
 pub fn spot_quota_link(region: &str) -> String { quota_link(region, SPOT_CPU_QUOTA) }
@@ -1361,7 +1384,20 @@ Start-Job -ArgumentList $dir -ScriptBlock { param($d)
 /// partition and filesystem keep the image's own (29 GB of Ubuntu's, 18 of them used) unless they are grown, which
 /// the image does not do by itself. Under two seconds on a mounted root; nothing here stops the job (`growpart`
 /// ends with an error when there is nothing to grow).
-const GROW_ROOT: &str = r#"root="$(findmnt -n -o SOURCE /)"; disk="$(lsblk -n -o PKNAME "$root" 2>/dev/null | head -n 1)"; part="$(echo "$root" | grep -o '[0-9]*$')"
+/// The kernel's settings on a Linux machine, before Docker or a job starts. Kept in /etc/sysctl.d too, so a job that
+/// installs or updates a package which loads the system's settings again (procps, apparmor) does not undo them.
+/// - As GitHub's Ubuntu runners: unprivileged user namespaces (Chromium's sandbox).
+/// - A container's processes may signal each other (Postgres's start, a build killing its workers). With Ubuntu's
+///   `apparmor_restrict_unprivileged_unconfined=1` and kernels from 7.0.0-1016-aws (Ubuntu 26.04 images from
+///   2026-11-02), runc's change to Docker's profile is stacked as `docker-default//&unconfined`, and the profile lets a
+///   process signal only `docker-default`: every signal inside a container is denied (moby/moby#54099). A machine
+///   runs one job and is thrown away, so this hardening of a shared host buys nothing here.
+/// - The ports a job's own servers listen on in 50000-59999 (Supabase's 54321-54329, say) never handed out to the
+///   connections the machine opens (Linux hands those out from 32768-60999): one found its port taken now and then.
+/// (`-e`: a key a kernel does not have is passed over, the others still set.)
+const KERNEL_SETTINGS: &str = "printf '%s\\n' kernel.apparmor_restrict_unprivileged_userns=0 kernel.apparmor_restrict_unprivileged_unconfined=0 net.ipv4.ip_local_reserved_ports=50000-59999>/etc/sysctl.d/99-superci.conf\nsysctl -eqp /etc/sysctl.d/99-superci.conf||:\n";
+
+const GROW_ROOT: &str =r#"root="$(findmnt -n -o SOURCE /)"; disk="$(lsblk -n -o PKNAME "$root" 2>/dev/null | head -n 1)"; part="$(echo "$root" | grep -o '[0-9]*$')"
 if [ -n "$disk" ] && [ -n "$part" ]; then growpart "/dev/$disk" "$part" || true; resize2fs "$root" 2>/dev/null || xfs_growfs / 2>/dev/null || true; fi
 df -h / | tail -n 1
 "#;
@@ -1586,8 +1622,8 @@ pub fn runner_user_data(work: &crate::io::Work, max_minutes: u32) -> Result<Stri
         crate::io::Work::GitLab { url, token } => {
             let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-".contains(&b));
             if !safe(url) || !safe(token) { return Err("invalid GitLab runner settings".into()) }
-            return Ok(format!(concat!("#!/bin/bash\nexec > >(tee /var/log/superci.log > /dev/console) 2>&1\n", bound!(), "\n{grow}export GL_URL={url} GL_TOKEN={token} GL_RUNNER_FLAGS=--docker-privileged\nbash -c '{script}' || true\npoweroff\n"),
-                grow = GROW_ROOT, url = url, token = token, secs = max_minutes * 60, minutes = max_minutes + 1, script = crate::gitlab::RUNNER_SCRIPT.replace('\'', "'\\''")))
+            return Ok(format!(concat!("#!/bin/bash\nexec > >(tee /var/log/superci.log > /dev/console) 2>&1\n", bound!(), "\n{grow}{settings}export GL_URL={url} GL_TOKEN={token} GL_RUNNER_FLAGS=--docker-privileged\nbash -c '{script}' || true\npoweroff\n"),
+                grow = GROW_ROOT, settings = KERNEL_SETTINGS, url = url, token = token, secs = max_minutes * 60, minutes = max_minutes + 1, script = crate::gitlab::RUNNER_SCRIPT.replace('\'', "'\\''")))
         }
     };
     let base64 = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
@@ -1601,11 +1637,7 @@ pub fn runner_user_data(work: &crate::io::Work, max_minutes: u32) -> Result<Stri
     Ok(format!(concat!(r#"#!/bin/bash
 exec > >(tee /var/log/superci.log > /dev/console) 2>&1
 "#, bound!(), r#"
-{grow}# As GitHub's Ubuntu runners: unprivileged user namespaces (Chromium's sandbox).
-# And the ports a job's own servers listen on in 50000-59999 (Supabase's 54321-54329, say) never handed out to the
-# connections the machine opens (Linux hands those out from 32768-60999): one found its port taken now and then.
-sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 net.ipv4.ip_local_reserved_ports=50000-59999||:
-# Docker as on GitHub's runners: the runner's user may use it (the image leaves it to root), and it starts now,
+{grow}{settings}# Docker as on GitHub's runners: the runner's user may use it (the image leaves it to root), and it starts now,
 # beside the runner, not at a job's first use of it (services, container jobs, docker steps).
 usermod -aG docker runner 2>/dev/null||:
 # Docker pulls sixteen of an image's layers at once (three unless told): a stack of many images (a local Supabase's
@@ -1617,7 +1649,7 @@ f=/etc/docker/daemon.json;[ -e $f ]||echo {{}}>$f;jq '.["max-concurrent-download
 find /home/runner/bin -type f -print0 2>/dev/null|xargs -0 -r -P 64 -n 16 cat &>/dev/null
 {wait}{hook}cd /home/runner && sudo -u runner -H {run} --jitconfig {jit_config}
 poweroff
-"#), jit_config = jit_config, hook = hook, run = run, secs = max_minutes * 60, minutes = max_minutes + 1,
+"#), jit_config = jit_config, hook = hook, run = run, secs = max_minutes * 60, minutes = max_minutes + 1, settings = KERNEL_SETTINGS,
         reach = if fail.is_some() { String::new() } else { reach_github(&runner_hosts(jit_config)) },
         wait = if fail.is_some() || runner_hosts(jit_config).is_empty() { "" } else { "wait $g\n" },
         // (Not for the runner that only says why a job failed: it uses no disk.)
@@ -1755,6 +1787,27 @@ mod tests {
         assert_eq!(futures::executor::block_on(find_network(&ec2, "us-east-1", &creds, "p2", 0)).unwrap(), Some(n));
     }
 
+    /// AWS's list of regions, as DescribeRegions answers it: each with whether the account has turned it on.
+    #[test]
+    fn the_regions_aws_lists_are_each_said_with_whether_the_account_has_turned_it_on() {
+        struct Listed(&'static str);
+        #[async_trait::async_trait(?Send)]
+        impl Http for Listed {
+            async fn send(&self, r: Request) -> Result<crate::io::Response> {
+                assert!(r.url == "https://ec2.us-east-1.amazonaws.com/" && String::from_utf8_lossy(&r.body).contains("Action=DescribeRegions") && String::from_utf8_lossy(&r.body).contains("AllRegions=true"), "{}", r.url);
+                Ok(crate::io::Response::new(200, "text/xml", self.0))
+            }
+        }
+        let creds = Credentials { access_key_id: "A".into(), secret_access_key: "s".into(), session_token: None, expires_at_ms: u64::MAX };
+        let item = |name: &str, status: &str| format!("<item><regionName>{name}</regionName><regionEndpoint>ec2.{name}.amazonaws.com</regionEndpoint><optInStatus>{status}</optInStatus></item>");
+        let xml = format!(r#"<DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>r</requestId><regionInfo>{}{}{}</regionInfo></DescribeRegionsResponse>"#,
+            item("us-east-1", "opt-in-not-required"), item("eu-south-2", "opted-in"), item("eu-south-1", "not-opted-in"));
+        let listed = futures::executor::block_on(regions(&Listed(xml.leak()), &creds, 0)).unwrap();
+        assert_eq!(listed, [("us-east-1".to_string(), true), ("eu-south-2".to_string(), true), ("eu-south-1".to_string(), false)]);
+        // An answer without a region is none to go by.
+        assert!(futures::executor::block_on(regions(&Listed("<DescribeRegionsResponse><regionInfo/></DescribeRegionsResponse>"), &creds, 0)).is_err());
+    }
+
     #[test]
     fn a_control_plane_with_a_network_of_its_own_from_before_keeps_using_it() {
         let (ec2, creds) = (Ec2::default(), Credentials { access_key_id: "A".into(), secret_access_key: "s".into(), session_token: None, expires_at_ms: u64::MAX });
@@ -1866,6 +1919,12 @@ mod tests {
         let grow = r#"growpart "/dev/$disk" "$part" || true; resize2fs "$root" 2>/dev/null || xfs_growfs / 2>/dev/null || true"#;
         assert!(script.contains(grow) && script.find("growpart").unwrap() < script.find("./run.sh").unwrap(), "{script}");
         assert!(gl.contains(grow) && gl.find("growpart").unwrap() < gl.find("export GL_URL=").unwrap(), "{gl}");
+        // The kernel's settings, before Docker restarts and before the runner (GitHub's) or GitLab's runner starts,
+        // kept in /etc/sysctl.d: among them, a container's processes may signal each other (moby/moby#54099).
+        let settings = "kernel.apparmor_restrict_unprivileged_unconfined=0";
+        assert!(script.contains(settings) && script.find(settings).unwrap() < script.find("systemctl restart docker").unwrap() && script.find(settings).unwrap() < script.find("./run.sh").unwrap(), "{script}");
+        assert!(gl.contains(settings) && gl.find(settings).unwrap() < gl.find("export GL_URL=").unwrap(), "{gl}");
+        assert!(compact(&script).contains("sysctl -eqp /etc/sysctl.d/99-superci.conf||:\n") && script.contains(">/etc/sysctl.d/99-superci.conf\n"));
         let win = runner_user_data_for(&gh("abc"), 70, "windows", None).unwrap();
         assert!(win.contains("Resize-Partition -DriveLetter C -Size $max") && win.find("Resize-Partition").unwrap() < win.find("run.cmd --jitconfig").unwrap(), "{win}");
         // (The runner that only says why a job failed uses no disk.)
@@ -1926,6 +1985,61 @@ mod tests {
         assert!(!runner_user_data_for(&crate::io::Work::Fail { jit: "abc".into(), why: "abc".into() }, 10, "linux", Some(link)).unwrap().contains("instance-action"));
         // A link is only ever what a shell reads as one word.
         assert!(runner_user_data_for(&gh, 70, "linux", Some("https://x/'; reboot; '")).is_err() && runner_user_data_for(&gh, 70, "windows", Some("http://x/y")).is_err());
+    }
+
+    /// A spot machine's watch, run as written with real processes (Linux, as the machines): AWS's notice (a rehearsal
+    /// file, as on a machine) is said to the control plane first, whose answer is run; the runner is given until twenty
+    /// seconds before the machine goes; then GitHub's runner's listener is interrupted itself (its run.sh does not
+    /// pass an interrupt on), and it hears SIGINT. (Its process named apart here: the runner running this test has a
+    /// Runner.Listener of its own, never to be interrupted.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spot_machines_watch_tells_the_control_plane_then_interrupts_the_runners_listener() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("superci-spot-{}", crate::crypto::random_id(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let told = dir.join("told");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://127.0.0.1:{}/interrupted?runner=r-1&t=tok", listener.local_addr().unwrap().port());
+        // The control plane: answers the notice with what the machine runs (here: a note of when it was told).
+        let answer = format!("date +%s%N > {}\n", told.display());
+        let plane = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut asked = [0u8; 4096];
+            let n = c.read(&mut asked).unwrap();
+            let _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+            String::from_utf8_lossy(&asked[..n]).to_string()
+        });
+        let script = runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into() }, 70, "linux", Some(&link)).unwrap();
+        let (from, to) = (script.find("( while sleep 5; do").unwrap(), script.find("done ) &\n").unwrap() + "done ) &\n".len());
+        let name = format!("Runner.Listener-{}", crate::crypto::random_id(8));
+        let notice = dir.join("superci-interrupted");
+        let watch = script[from..to].replace("/tmp/superci-interrupted", &notice.display().to_string()).replace("Runner.Listener", &name);
+        assert!(watch.contains(&format!("pkill -INT -f {name}")) && !watch.contains("pkill -INT -f Runner.Listener "), "{watch}");
+        // GitHub's runner's listener: ends on an interrupt, as it does, after noting it.
+        let heard = dir.join("heard");
+        let mut runner = std::process::Command::new("bash").args(["-c", &format!("trap 'date +%s%N > {}; exit 0' INT; while :; do sleep 0.1; done", heard.display()), &name]).spawn().unwrap();
+        // AWS's notice, the machine to go in 23 seconds: the job has 3 of them.
+        std::fs::write(&notice, "23").unwrap();
+        // (Run from a file, as the machine runs its start-up script: its command line does not hold the listener's name.)
+        let file = dir.join("watch.sh");
+        std::fs::write(&file, format!("{watch}wait\n")).unwrap();
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new("bash").arg(&file).output().unwrap();
+        let took = started.elapsed().as_secs_f64();
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success() && said.contains("AWS is taking this spot machine back; its job has ") && said.contains(" seconds to end by itself"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+        let asked = plane.join().unwrap();
+        assert!(asked.starts_with("POST /interrupted?runner=r-1&t=tok "), "{asked}");
+        let ended = runner.wait().unwrap();
+        assert!(ended.success(), "the listener ended on its interrupt: {ended:?}");
+        let at = |f: &std::path::Path| std::fs::read_to_string(f).unwrap_or_default().trim().parse::<u128>().unwrap_or(0);
+        assert!(at(&told) > 0 && at(&heard) > 0, "told and interrupted");
+        assert!(at(&told) < at(&heard), "the control plane told first");
+        // (Interrupted when the job's time was up, not before: five seconds' wait for the notice, then its three, counted
+        // in whole seconds.)
+        assert!(at(&heard) - at(&told) >= 1_500_000_000 && took < 30.0, "{} {took}", at(&heard) - at(&told));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

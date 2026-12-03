@@ -2,9 +2,9 @@
 
 # SuperCI
 
-The cheapest way to run GitHub Actions: each job runs on an AWS spot machine in your own account, at AWS's price with nothing added. A 2 vCPU job costs $0.0008 a minute, against $0.006 on GitHub's runners. One command sets it up; there are no servers or Kubernetes to run. Free and open source (MIT), and an alternative to RunsOn, Blacksmith and Actions Runner Controller.
+OpenRouter for CI, and the cheapest way to run GitHub Actions: each job goes to the first cloud that can run it (AWS spot, Cloudflare, Modal, AWS on-demand when spot is full), in your own accounts at their prices with nothing added. On AWS spot, a 2 vCPU job costs $0.0008 a minute, against $0.006 on GitHub's runners. One command sets it up; there are no servers or Kubernetes to run. Free and open source (MIT), and an alternative to RunsOn, Blacksmith and Actions Runner Controller.
 
-It also runs GitLab CI jobs, and can start them in Cloudflare or Modal instead of AWS.
+It also runs GitLab CI jobs.
 
 ```sh
 npx @superci/cli dashboard
@@ -20,6 +20,12 @@ jobs:
 
 Each job gets a machine of its own, of the size its label asks for (`superci/cpu=16`, `superci/arch=arm64`, `superci/gpu=any`, `superci/os=windows`), and the machine is gone when the job ends. You pay your cloud's prices; there is no service of ours in between.
 
+On Modal, a job can start from an image of your own with its tools in it already: make it `FROM ghcr.io/actions/actions-runner`, name it once (`superci runner_images create rust-ci --reference=ghcr.io/acme/ci:2026-10`), and say `runs-on: superci/image=rust-ci`. Give each build a tag of its own or use its digest: Modal keeps an image by its address. Move the name to a new build in one step with `superci runner_images update rust-ci --reference=ghcr.io/acme/ci:2026-11`. For a private registry, add `--modal-secret=NAME`, a Secret with `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` in each Modal workspace that runs jobs: a further workspace (`modal:WORKSPACE`) reads its own.
+
+Modal Functions are a row of their own in the order, as AWS's spot and on-demand are: preemptible, at a third of a sandbox's price, and taken out until you put them in: `superci runners order modal-functions modal`. Modal may preempt a Function; SuperCI then runs its job again by itself further down the order once its run has finished, and `superci status` counts the preemptions of the month.
+
+One CI can run jobs in several AWS accounts, Cloudflare accounts or Modal workspaces, each its own runner with its own limits and spend: `superci login modal --add`, then `superci runners create modal --account=WORKSPACE`. Workflows do not change: `provider=modal` means every Modal runner, in the order's order.
+
 Without Node, the same program installs as `superci`:
 
 ```sh
@@ -32,7 +38,7 @@ Then `superci dashboard`.
 
 Documentation: [superci.dev/docs](https://superci.dev/docs).
 
-How it compares with GitHub's own runners, RunsOn, Actions Runner Controller and the hosted services: [superci.dev/compare](https://superci.dev/compare), including [Blacksmith alternatives](https://superci.dev/compare/blacksmith-alternatives). What a month of your jobs would cost: [the calculator](https://superci.dev/calculator).
+How it compares with [GitHub's own runners](https://superci.dev/compare/github-hosted-runners), [RunsOn](https://superci.dev/compare/runs-on), [Actions Runner Controller](https://superci.dev/compare/actions-runner-controller) and [the hosted services](https://superci.dev/compare/hosted-runner-services): [superci.dev/compare](https://superci.dev/compare), including [Blacksmith alternatives](https://superci.dev/compare/blacksmith-alternatives). What a month of your jobs would cost: [the calculator](https://superci.dev/calculator).
 
 To let a coding agent move a repository's jobs (from GitHub's runners, Blacksmith, Depot, Namespace, WarpBuild, Ubicloud, BuildJet or RunsOn), add the skill in [`skills/superci`](skills/superci/SKILL.md):
 
@@ -62,12 +68,16 @@ target/release/superci
 
 `build.sh` needs Rust, [worker-build 0.8.7](https://crates.io/crates/worker-build/0.8.7) (`cargo install --locked worker-build --version 0.8.7`), zig with [cargo-zigbuild](https://crates.io/crates/cargo-zigbuild), and `zip`.
 
-The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS, Linux and Windows, and a launcher). A release is the workflow **Publish to npm** (`.github/workflows/publish.yml`), run by hand with the version: it builds, tests, tries the packages on macOS and Windows, publishes through npm's trusted publishing, and tags the release; then it publishes the crates (`scripts/crates-publish.sh`), writes the Homebrew formula into the tap (`scripts/brew-formula.sh`), and tries `install.sh`, all three from npm's files or the same source. Every push and pull request is built and tested by `.github/workflows/test.yml`.
+The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS, Linux and Windows, and a launcher). A release is the workflow **Publish to npm** (`.github/workflows/publish.yml`), run by hand with the version: it builds, tests, tries the packages on macOS and Windows, publishes through npm's trusted publishing, and tags the release; then it publishes the crates (`scripts/crates-publish.sh`), writes the Homebrew formula into the tap (`scripts/brew-formula.sh`), and tries `install.sh`, all three from npm's files or the same source. A pull request is built and tested by `.github/workflows/test.yml` and every test measured by `.github/workflows/coverage.yml`; main takes it through a merge queue, where Coverage measures what main becomes (passing at once when that exact code was measured already), and Test runs on main once a week.
 
 ## Contributors
 
-- [Domas Bitvinskas](https://github.com/Nedomas)
-- [Taras Kornichuk](https://github.com/artile): Modal deploys in a new workspace and Modal sign-ins ([#2](https://github.com/supercorp-ai/superci/pull/2), [#7](https://github.com/supercorp-ai/superci/pull/7))
+- Domas Bitvinskas ([@Nedomas](https://github.com/Nedomas))
+- Taras Kornichuk ([@artile](https://github.com/artile))
+- [@hogyny](https://github.com/hogyny)
+- [@alen-hubora](https://github.com/alen-hubora)
+- Nathan Palmer ([@nathanpalmer](https://github.com/nathanpalmer))
+- Philipp ([@Tentoxa](https://github.com/Tentoxa))
 
 ## License
 

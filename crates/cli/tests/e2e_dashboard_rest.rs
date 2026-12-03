@@ -246,6 +246,9 @@ fn a_change_the_control_plane_does_not_show_is_said_as_not_taken() {
         let (status, said) = sent(&link, "/routing", fields);
         assert!(status >= 400 && said.contains("did not show it within twenty seconds"), "{fields:?}: {status} {said}");
     }
+    // GitLab connected, but not shown by the control plane: said as not taken, never as connected.
+    let (status, said) = sent(&link, "/gitlab/connect", &[("url", "https://gitlab.com"), ("token", superci_testkit::gitlab::TOKEN)]);
+    assert!(status >= 400 && said.contains("did not show it within twenty seconds") && !said.contains("GitLab connected"), "{status} {said}");
     // (One from before settings were written through it, the same of a setting of where jobs run.)
     served.answer_as("0.19.21", &["settings", "settings_version"]);
     let (status, said) = sent(&link, "/routing", &[("action", "max_cpu"), ("max_cpu", "16")]);
@@ -543,19 +546,47 @@ fn a_control_plane_from_before_keeps_a_change_in_its_cloud_and_refuses_what_chan
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A move that brings a launcher in Cloudflare while no Cloudflare account is known to put it in, and one that brings
-/// a launcher in Modal to a new control plane that does not give its keys: each said.
+/// A move that brings a launcher in Cloudflare while the sign-in reaches no account it can tell it is in (said before
+/// anything moves), and one that brings a launcher in Modal to a new control plane that does not give its keys: each
+/// said.
 #[test]
 fn a_move_bringing_a_launcher_says_where_it_cannot_go() {
     let launchers = |cloud: &'static str| move |served: &Served, home: &std::path::Path| {
         served.aws.put(&format!("/superci/{}/LAUNCHERS", superci_testkit::PLANE), &serde_json::json!([{ "cloud": cloud, "url": format!("https://superci-runners-testplane0001.{cloud}.example") }]).to_string());
         kept_as(home, |k| { k["cloudflare"] = cloudflare_signed_in(); k["modal"] = serde_json::json!({ "token_id": "ak-modal-for-tests", "token_secret": "as-modal-for-tests", "workspace": "acmeorg" }); });
     };
-    let page = moving_with(None, launchers("cloudflare")).moved();
-    assert!(page.contains("no Cloudflare account"), "{page}");
+    let m = moving_with(None, launchers("cloudflare"));
+    let (status, _, said) = common::post(&m.link, "/plane/move?c=testplane0001", &[("plane", "testplane0002")]);
+    let said = common::words(&said);
+    assert!(status == 409 && said.contains("Its Cloudflare runners' account is not one this sign-in reaches") && said.contains("Nothing has changed"), "{status} {said}");
+    let touched = |id: &str| m.served.aws.settings(id).iter().any(|(k, _)| k == "MOVE_TOKEN");
+    assert!(!touched(superci_testkit::PLANE) && !touched("testplane0002"), "nothing moved");
+    drop(m);
     let keyless: fn(&str, &str, u16, Vec<u8>) -> (u16, Vec<u8>) = |_, target, status, body| if target.starts_with("/.well-known/jwks.json") { (500, b"{}".to_vec()) } else { (status, body) };
     let page = moving_with(Some(keyless), launchers("modal")).moved();
     assert!(page.contains("500"), "{page}");
+    // Two accounts reached, neither's workers.dev the launcher's: neither taken in its place.
+    let m = moving_with(None, |served: &Served, home: &std::path::Path| {
+        let cf_ok = |result: &str| format!(r#"{{"result":{result},"success":true,"errors":[],"messages":[]}}"#);
+        served.aws.put(&format!("/superci/{}/LAUNCHERS", superci_testkit::PLANE), r#"[{"cloud":"cloudflare","url":"https://superci-runners-testplane0001.acme.workers.dev"}]"#);
+        kept_as(home, |k| k["cloudflare"] = cloudflare_signed_in());
+        served.aws.fail("/client/v4/accounts?", 200, &cf_ok(r#"[{"id":"1111111111111111111111111111111a","name":"Initech"},{"id":"2222222222222222222222222222222b","name":"Globex"}]"#), None);
+        served.aws.fail("/workers/subdomain", 200, &cf_ok(r#"{"subdomain":"globex"}"#), None);
+        // (No control plane among their Workers.)
+        served.aws.fail("/workers/scripts", 200, &cf_ok("[]"), None);
+    });
+    let asked = |path: &str| m.served.aws.asked.lock().unwrap().iter().filter(|a| a["url"].as_str().is_some_and(|u| u.contains(path))).count();
+    until("its accounts listed", || { common::part(&m.link, "/?p=planes&fragment=1&c=testplane0001"); asked("/client/v4/accounts?") > 0 });
+    // (The accounts are taken in a moment after Cloudflare lists them: asked again until they are.)
+    let mut last = (0, String::new());
+    until("each account's workers.dev asked", || {
+        let before = asked("/workers/subdomain");
+        let (status, _, said) = common::post(&m.link, "/plane/move?c=testplane0001", &[("plane", "testplane0002")]);
+        last = (status, common::words(&said));
+        asked("/workers/subdomain") - before == 2
+    });
+    assert!(last.0 == 409 && last.1.contains("Its Cloudflare runners' account is not one this sign-in reaches"), "{last:?}");
+    assert!(!m.served.aws.settings(superci_testkit::PLANE).iter().any(|(k, _)| k == "MOVE_TOKEN"), "nothing moved");
 }
 
 /// A workspace whose control plane is the served one, its key not kept (the dashboard hands it a new one), and an
@@ -625,6 +656,20 @@ fn an_update_that_cannot_move_a_control_planes_old_names_stops_before_deploying(
     until("its launchers refused", || served.aws.asked.lock().unwrap().iter().any(|a| a["method"] == "PUT" && a["status"] == 500 && a["asked"].as_str().is_some_and(|s| s.contains("LAUNCHERS"))));
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!served.aws.asked.lock().unwrap().iter().any(|a| a["url"].as_str().is_some_and(|u| u.ends_with("/workers/scripts/superci"))), "nothing deployed");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An Update sent from a page loaded before a newer SuperCI updated the control plane: refused, saying to update
+/// SuperCI, nothing deployed.
+#[test]
+fn an_update_to_a_control_plane_newer_than_this_superci_is_refused() {
+    let served = serve(|_| {});
+    let home = common::signed_in(&served);
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    served.answer_as("99.0.0", &[]);
+    let (status, said) = sent(&link, "/plane/update", &[("plane", superci_testkit::PLANE)]);
+    assert!(status == 409 && said.contains("The control plane is newer than this SuperCI") && said.contains("Update SuperCI first"), "{status} {said}");
+    assert!(!served.aws.asked.lock().unwrap().iter().any(|a| a["method"] == "PUT" && a["url"].as_str().is_some_and(|u| u.contains("/functions/"))), "nothing deployed");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -730,7 +775,7 @@ fn an_aws_budget_is_made_with_the_sign_in_of_whoever_asks() {
 /// The account's own copy of the image jobs run on, while the list of builds its maker publishes cannot be read: what
 /// the account allows is still said.
 #[test]
-fn an_accounts_copy_is_looked_at_while_the_newest_build_cannot_be_read() {
+fn an_accounts_copy_is_looked_at_while_the_build_to_copy_cannot_be_read() {
     let served = serve(|_| {});
     let home = common::aws_only(&served.aws);
     served.aws.replaying(include_str!("../fixtures/aws/images/01-create.jsonl"), &[("ca-central-1", "us-east-1")]);
@@ -738,6 +783,36 @@ fn an_accounts_copy_is_looked_at_while_the_newest_build_cannot_be_read() {
     served.github.answer_with("GET", "runner-images-for-aws/releases", 500, &[], r#"{"message":"Server Error"}"#);
     let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
     until("the account looked at", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("AWS account"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A kind of image other than the one jobs run on unless they ask, copied in from the dashboard, into a region that
+/// holds a copy of another kind on its way and copies AWS failed to make: none of them is that kind's copy, nor the
+/// image jobs run on on its way. A kind there is none of is refused.
+#[test]
+fn an_image_of_a_kind_named_is_copied_in_beside_copies_of_other_kinds() {
+    let served = serve(|_| {});
+    let home = common::aws_only(&served.aws);
+    served.aws.replaying(include_str!("../fixtures/aws/images/01-create.jsonl"), &[]);
+    let image = |id: &str, name: &str, state: &str| format!("<item><imageId>{id}</imageId><imageState>{state}</imageState><name>runs-on-v2.2-{name}-20261006080844</name></item>");
+    let listed = |more: &str| format!("<DescribeImagesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\"><imagesSet>{}{}{}{more}</imagesSet></DescribeImagesResponse>",
+        image("ami-0c000000000000001", "ubuntu26-full-arm64", "failed"), image("ami-0c000000000000002", "ubuntu24-full-x64", "pending"), image("ami-0c000000000000003", "ubuntu26-full-x64", "failed"));
+    served.aws.fail("DescribeImages|tag%3Asuperci|ec2.ca-central-1.", 200, &listed(""), None);
+    // (Once asked for, the copy is listed, as EC2 lists it.)
+    let (aws, with_copy) = (served.aws.clone(), listed(&image("ami-0b06a7f20e2ef116d", "ubuntu26-full-arm64", "pending")));
+    served.aws.during("CopyImage", move || { aws.fail_none(); aws.fail("DescribeImages|tag%3Asuperci|ec2.ca-central-1.", 200, &with_copy, None) });
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    until("the account looked at", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("AWS account"));
+    assert!(!common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("It is being copied in"), "a copy of another kind is not the image jobs run on");
+    let (status, said) = sent(&link, "/aws/image", &[("region", "ca-central-1"), ("kind", "ubuntu12")]);
+    assert!(status == 400 && said.contains("Choose a kind of image from the list"), "{status} {said}");
+    let (status, said) = sent(&link, "/aws/image", &[("region", "ca-central-1"), ("kind", "ubuntu26-full-arm64")]);
+    assert!(status < 400, "{status} {said}");
+    let copied: Vec<String> = served.aws.asked.lock().unwrap().iter().filter_map(|a| a["asked"].as_str().filter(|s| s.starts_with("Action=CopyImage")).map(str::to_string)).collect();
+    assert!(copied.len() == 1 && copied[0].contains("&Name=runs-on-v2.2-ubuntu26-full-arm64-20261006080844&") && copied[0].contains("&TagSpecification.2.ResourceType=snapshot&"), "{copied:?}");
+    // Asked for again: the one on its way is that copy, and nothing more is copied.
+    let (status, _) = sent(&link, "/aws/image", &[("region", "ca-central-1"), ("kind", "ubuntu26-full-arm64")]);
+    assert!(status < 400 && served.aws.asked.lock().unwrap().iter().filter(|a| a["asked"].as_str().is_some_and(|s| s.starts_with("Action=CopyImage"))).count() == 1);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -786,6 +861,7 @@ fn cloudflare_runners_go_into_the_account_named_and_an_update_says_a_launcher_cl
     kept_as(&home, |k| k["cloudflare"] = cloudflare_signed_in());
     served.aws.replaying(include_str!("../fixtures/aws/planes/update.jsonl"), &[("testplane0002", superci_testkit::PLANE), ("http://new-plane.test", &served.url)]);
     served.aws.fail("/client/v4/accounts?per_page", 200, r#"{"success":true,"errors":[],"messages":[],"result":[{"id":"1111111111111111111111111111111a","name":"Acme"},{"id":"2222222222222222222222222222222b","name":"Globex"}]}"#, None);
+    served.aws.fail("/workers/subdomain", 200, r#"{"success":true,"errors":[],"messages":[],"result":{"subdomain":"acme"}}"#, None);
     let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
     // (The accounts the sign-in reaches, read as one is set up in an account it does not.)
     let (status, said) = sent(&link, "/plane/cloudflare", &[("account", "3333333333333333333333333333333c")]);
@@ -804,6 +880,43 @@ fn cloudflare_runners_go_into_the_account_named_and_an_update_says_a_launcher_cl
 
 /// AWS's runners for a control plane in Cloudflare: the role made, the control plane handed what it assumes it with,
 /// and its answer awaited (connected; not yet able to use it, said; or settings Cloudflare would not keep, said).
+/// A control plane in Cloudflare with two AWS accounts signed in to: which one its AWS runners go into is asked,
+/// nothing made; named, they are connected there with that account's sign-in. (The command's own asking:
+/// `cloudflare_api::cloudflare_then_modal`.)
+#[test]
+fn aws_runners_for_a_control_plane_in_cloudflare_go_into_the_account_named_and_with_two_are_asked_for() {
+    let served = serve(|_| {});
+    let plane = superci_testkit::front(&served.url, |method, target, status, body| if method == "POST" && target.starts_with("/aws/callback") { (200, br#"{"connected":true}"#.to_vec()) } else { (status, body) });
+    *served.aws.plane_url.lock().unwrap() = plane.clone();
+    let home = common::signed_in(&served);
+    as_cloudflare(&home, &served);
+    kept_as(&home, |k| {
+        k["plane"]["Cloudflare"]["url"] = plane.clone().into();
+        k["cloudflare"] = cloudflare_signed_in();
+        let mut other = k["aws"].clone();
+        other["account_id"] = "222222222222".into();
+        other["creds"]["access_key_id"] = "ASIATWO".into();
+        k["aws_more"] = serde_json::json!([other]);
+    });
+    served.aws.second_account("aws:ASIATWO", "222222222222");
+    // (Its role and network, as AWS answered them for a control plane in Cloudflare.)
+    for region in ["us-east-1", "us-east-2", "us-west-2"] { served.aws.replaying(include_str!("../fixtures/runners/08-move.jsonl"), &[("http://new-plane.test", &plane), ("us-east-1", region)]) }
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    let (status, said) = sent(&link, "/aws/connect", &[("region", "us-east-1")]);
+    assert!(status == 409 && said.contains("Which AWS account?") && said.contains("111111111111, 222222222222") && said.contains("--account=ID --region=us-east-1"), "{status} {said}");
+    // (What connecting makes: its role and what it may do; looking for control planes reads IAM too, and is no change.)
+    let iam = || served.aws.callers.lock().unwrap().iter().filter(|c| c["what"].as_str().is_some_and(|w| w.contains("iam.amazonaws.com") && (w.contains("Action=CreateRole") || w.contains("Action=PutRolePolicy")))).count();
+    assert_eq!(iam(), 0, "nothing made in AWS");
+    // Named: its own AWS runners there (the first, so not a further account), with its sign-in.
+    let (status, said) = sent(&link, "/aws/connect", &[("region", "us-east-1"), ("account", "222222222222")]);
+    assert!(status == 303, "{status} {said}");
+    assert!(iam() > 0);
+    // (Each change made there with its own sign-in: none with the first account's.)
+    let made: Vec<String> = served.aws.callers.lock().unwrap().iter().filter(|c| c["what"].as_str().is_some_and(|w| w.contains("iam.amazonaws.com") && (w.contains("Action=CreateRole") || w.contains("Action=PutRolePolicy") || w.contains("Action=UpdateAssumeRolePolicy")))).map(|c| c["who"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(made.iter().all(|w| w == "aws:ASIATWO"), "{made:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn aws_runners_for_a_control_plane_in_cloudflare_connect_or_say_what_stopped_them() {
     for (callback, refused) in [(Some(r#"{"connected":true}"#), None), (Some(r#"{"connected":false,"error":"AccessDenied: not yet"}"#), None), (None, Some("AWS_CONNECT")), (None, Some("AWS_REGIONS"))] {
@@ -832,7 +945,12 @@ fn aws_runners_for_a_control_plane_in_cloudflare_connect_or_say_what_stopped_the
 #[test]
 fn an_update_of_a_control_plane_in_cloudflare_gives_its_aws_role_what_it_asks_for() {
     let served = serve(|_| {});
-    let cf = superci_testkit::serve_as("cfplane00003", move |c| (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(own_role())));
+    let cf = superci_testkit::serve_as("cfplane00003", move |c| {
+        (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(own_role()));
+        // (And a further Cloudflare runner, in an account this sign-in does not reach: left as it is, and said.)
+        c.launchers = vec![superci_core::plane::Launcher { cloud: "cf-two".into(), url: "https://superci-runners-cfplane00003.two.workers.dev".into() }];
+        c.records = serde_json::from_value(serde_json::json!({ "accounts": [{ "name": "cf-two", "provider": "cloudflare", "cloud_id": "2222222222222222222222222222222b" }], "runners": [{ "name": "cf-two", "account": "cf-two" }] })).unwrap();
+    });
     let home = common::signed_in(&served);
     let url = cf.url.clone();
     kept_as(&home, |k| {
@@ -897,7 +1015,7 @@ fn containers_that_replace_a_launcher_from_before_say_when_cloudflare_will_not_k
     cf.answer_as("", &[]);
     served.aws.worker_secrets.lock().unwrap().entry("superci".into()).or_default().insert("LAUNCHERS".into(), r#"[{"cloud":"cloudflare","url":"https://superci-runners-cfplane00002.acme.workers.dev"}]"#.into());
     cf.store_refuses(Some(superci_core::plane::SETTINGS));
-    let (status, said) = sent(&link, "/runners/cloudflare", &[]);
+    let (status, said) = sent(&link, "/runners/cloudflare", &[("account", "1111111111111111111111111111111a")]);
     assert!(status >= 400 && said.contains("the control plane answered 500"), "{status} {said}");
     assert!(served.aws.worker_settings("superci").iter().any(|(k, v)| k == "LAUNCHERS" && v.contains("cloudflare")));
     let _ = std::fs::remove_dir_all(&home);
@@ -960,4 +1078,182 @@ fn a_setting_changed_on_another_computer_since_the_page_showed_it_is_refused_and
     assert_eq!(status, 303, "{said}");
     assert_eq!(routing()["max_cpu"], 16);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// AWS refusing to renew the workspace's sign-in, as it refuses one it has ended.
+fn aws_sign_in_ends(served: &Served, home: &std::path::Path) {
+    kept_as(home, |k| {
+        k["aws"]["creds"]["expires_at_ms"] = 0.into();
+        k["aws"]["refresh_token"] = "superci-refresh-ended".into();
+        k["aws"]["dpop"] = serde_json::to_value(superci_core::crypto::SigningKeyStore::generate()).unwrap();
+    });
+    served.aws.fail("signin.aws.amazon.com/v1/token", 400, r#"{"error":"INVALID_REQUEST","message":"The provided authorization grant is invalid, expired, revoked, or malformed"}"#, None);
+}
+
+/// The dashboard's next page finds the AWS sign-in ended (AWS refused to renew it), as kept.
+fn ended_seen(link: &str, home: &std::path::Path) {
+    until("the sign-in found ended", || { common::part(link, "/?p=planes&fragment=1"); std::fs::read_to_string(sign_ins(home)).unwrap_or_default().contains("aws_ended_in") });
+}
+
+/// Updating a control plane found in a signed-in account but not kept here: that one, never the one in use. One in a
+/// cloud not signed in to, or whose only sign-in there ended: said which sign-in to make, nothing updated.
+#[test]
+fn a_control_plane_found_beside_is_updated_and_one_whose_cloud_is_not_signed_in_says_which_sign_in() {
+    let served = serve(|_| {});
+    let aws = served.aws.clone();
+    let other = superci_testkit::serve_as("testplane0002", move |c| c.read_settings(&aws.settings("testplane0002")));
+    // (The account lists both, as AWS answered for two.)
+    served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("http://new-plane.test", &other.url)]);
+    let home = common::signed_in(&served);
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    until("found", || common::words(&common::part(&link, "/?p=planes&fragment=1").1).contains(&other.url));
+    let (status, said) = sent(&link, "/plane/update", &[("plane", "testplane0002")]);
+    assert!(status < 400 && !said.contains("not known here"), "{status} {said}");
+    // One in Modal, not signed in to there.
+    let md = superci_testkit::serve_as("mdplane00002", |_| {});
+    let served = serve(|_| {});
+    let home = common::signed_in(&served);
+    beside(&home, serde_json::json!([{ "Modal": { "workspace": "acmeorg", "url": md.url, "plane_id": "mdplane00002", "label": "" } }]));
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    let (status, said) = sent(&link, "/plane/update?c=testplane0001", &[("plane", "mdplane00002")]);
+    assert!(status == 403 && said.contains("Sign in with Modal to update it"), "{status} {said}");
+    // The one in use, in AWS, whose only sign-in there AWS ended: sign in with AWS (no other account to say it beside).
+    let served = serve(|_| {});
+    let home = common::signed_in(&served);
+    aws_sign_in_ends(&served, &home);
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    ended_seen(&link, &home);
+    let (status, said) = sent(&link, "/plane/update", &[]);
+    assert!(status == 403 && said.contains("Sign in with AWS to update it"), "{status} {said}");
+    assert!(served.aws.asked.lock().unwrap().iter().all(|a| a["asked"].as_str().is_none_or(|b| !b.contains("UpdateFunctionCode"))), "nothing updated");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// AWS runners asked for in an account not signed in to (by its id): refused, saying which sign-in to make; in one whose
+/// sign-in AWS ended, said as that. Nothing made in AWS.
+#[test]
+fn aws_runners_in_an_account_not_signed_in_to_are_refused_saying_which_sign_in() {
+    let served = serve(|_| {});
+    let home = common::signed_in(&served);
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    let (status, said) = sent(&link, "/aws/connect", &[("region", "us-east-1"), ("account", "999999999999")]);
+    assert!(status == 403 && said.contains("Sign in with AWS first") && said.contains("Sign in to account 999999999999") && said.contains("superci login aws --add"), "{status} {said}");
+    let made = || served.aws.callers.lock().unwrap().iter().any(|c| c["what"].as_str().is_some_and(|w| w.contains("Action=CreateRole")));
+    assert!(!made(), "nothing made in AWS");
+    // Its sign-in ended: said by its account.
+    aws_sign_in_ends(&served, &home);
+    ended_seen(&link, &home);
+    let (status, said) = sent(&link, "/aws/connect", &[("region", "us-east-1"), ("account", "111111111111")]);
+    assert!(status == 403 && said.contains("Sign in to AWS account 111111111111 again") && said.contains("superci login aws --add"), "{status} {said}");
+    assert!(!made(), "nothing made in AWS");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A repository's cache entries the control plane will not take out: said, with what it answered.
+#[test]
+fn cache_entries_the_control_plane_will_not_take_out_are_said() {
+    let served = serve(|_| {});
+    let front = superci_testkit::front(&served.url, |method, target, status, body| if method == "POST" && target.starts_with("/caches/delete") { (500, br#"{"error":"the store is down"}"#.to_vec()) } else { (status, body) });
+    *served.aws.plane_url.lock().unwrap() = front.clone();
+    let home = common::signed_in(&served);
+    kept_as(&home, |k| k["plane"]["Aws"]["url"] = front.clone().into());
+    let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1")]);
+    let (status, said) = sent(&link, "/caches/delete", &[("repo", "acme/app"), ("key", "npm-linux")]);
+    assert!(status >= 400 && said.contains("the control plane answered 500"), "{status} {said}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Deleting a control plane with a launcher in Cloudflare, just after Cloudflare was signed in to again in a terminal
+/// (the accounts it reaches not listed here yet): listed again, and its launcher taken out there. Cloudflare not
+/// listing them: the launcher is said as left, never quietly kept.
+#[test]
+fn deleting_a_control_plane_takes_its_cloudflare_launcher_out_after_a_sign_in_made_elsewhere() {
+    let cf_ok = |result: &str| format!(r#"{{"result":{result},"success":true,"errors":[],"messages":[]}}"#);
+    for listed in [true, false] {
+        let served = serve(|_| {});
+        served.aws.put("/superci/testplane0002/LAUNCHERS", r#"[{"cloud":"cloudflare","url":"https://superci-runners-testplane0002.acme.workers.dev"}]"#);
+        let aws = served.aws.clone();
+        let other = superci_testkit::serve_as("testplane0002", move |c| c.read_settings(&aws.settings("testplane0002")));
+        for (k, v) in other.aws.settings("testplane0002") { served.aws.put(&format!("/superci/testplane0002/{k}"), &v) }
+        served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("http://new-plane.test", &other.url)]);
+        if listed { served.aws.fail("/client/v4/accounts?", 200, &cf_ok(r#"[{"id":"1111111111111111111111111111111a","name":"Acme"}]"#), None) }
+        else { served.aws.fail("/client/v4/accounts?", 500, r#"{"success":false,"errors":[{"code":0,"message":"Internal error"}],"messages":[],"result":null}"#, None) }
+        served.aws.fail("/containers/applications", 200, &cf_ok("[]"), None);
+        served.aws.fail("/workers/scripts/superci-runners-testplane0002", 200, &cf_ok("null"), None);
+        let home = common::signed_in(&served);
+        kept_as(&home, |k| k["cloudflare"] = cloudflare_signed_in());
+        let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_VIEWS_S", "0")]);
+        until("found", || common::words(&common::part(&link, "/?p=planes&fragment=1").1).contains(&other.url));
+        // `superci login cloudflare` again in a terminal.
+        kept_as(&home, |k| k["cloudflare"]["access"] = "cloudflare-access-for-tests-2".into());
+        let (status, to, said) = common::post(&link, "/plane/delete", &[("plane", "testplane0002")]);
+        assert!(status == 303 && to == "/?p=planes", "{listed}: {status} {}", common::words(&said));
+        let page = common::words(&common::part(&link, "/?p=planes&fragment=1").1);
+        let asked = |path: &str| served.aws.asked.lock().unwrap().iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains(path)));
+        if listed {
+            assert!(asked("/accounts/1111111111111111111111111111111a/containers/applications") && asked("/accounts/1111111111111111111111111111111a/workers/scripts/superci-runners-testplane0002"), "its launcher taken out");
+            assert!(page.contains("Deleted") && !page.contains("Its Cloudflare launcher"), "{page}");
+        } else {
+            assert!(page.contains("Its Cloudflare launcher (Cloudflare did not list the accounts its sign-in reaches: delete it there)"), "{page}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// A move bringing AWS runners to a Cloudflare control plane, their account's sign-in not giving credentials: stopped
+/// before anything moves, saying why. AWS ended it: said by that account. AWS not answering as it renews it: what AWS
+/// answered. Not signed in to that account at all: sign in with AWS first.
+#[test]
+fn a_move_whose_aws_runners_account_gives_no_credentials_stops_before_anything_moves() {
+    for (renewal, why) in [(Some(400), "SuperCI's AWS sign-in to account 222222222222 has ended"), (Some(500), "AWS sign-in: 500"), (None, "Sign in with AWS first")] {
+        let served = serve(|_| {});
+        served.connect_github();
+        served.aws.put(&format!("/superci/{}/CONTAINERS", superci_testkit::PLANE), "off");
+        // Its AWS runners in a further account, 222222222222.
+        served.store.0.lock().unwrap().insert("aws".into(), serde_json::json!({ "account_id": "222222222222", "region": "us-east-1", "role_arn": format!("arn:aws:iam::222222222222:role/superci-plane-{}", superci_testkit::PLANE), "connected": true, "error": null }).to_string());
+        let cf = superci_testkit::serve_as("cfplane00003", |_| {});
+        cf.store.0.lock().unwrap().insert("standby".into(), "1".into());
+        let home = common::signed_in(&served);
+        let url = cf.url.clone();
+        kept_as(&home, |k| {
+            k["cloudflare"] = cloudflare_signed_in();
+            if renewal.is_some() {
+                let mut other = k["aws"].clone();
+                other["account_id"] = "222222222222".into();
+                other["creds"]["access_key_id"] = "ASIATWO".into();
+                other["creds"]["expires_at_ms"] = 0.into();
+                other["refresh_token"] = "superci-refresh-222".into();
+                other["dpop"] = serde_json::to_value(superci_core::crypto::SigningKeyStore::generate()).unwrap();
+                k["aws_more"] = serde_json::json!([other]);
+            }
+            k["planes_more"] = serde_json::json!([{ "Cloudflare": { "account_id": "1111111111111111111111111111111a", "account_name": "Acme", "script": "superci", "url": url, "plane_id": "cfplane00003", "label": "superci" } }]);
+            k["key"]["planes"] = serde_json::json!([superci_testkit::PLANE, "cfplane00003"]);
+        });
+        served.aws.second_account("aws:ASIATWO", "222222222222");
+        match renewal {
+            Some(400) => served.aws.fail("signin.aws.amazon.com/v1/token", 400, r#"{"error":"INVALID_REQUEST","message":"The provided authorization grant is invalid, expired, revoked, or malformed"}"#, None),
+            Some(_) => served.aws.fail("signin.aws.amazon.com/v1/token", 500, r#"{"error":"server_error","message":"We encountered an internal error."}"#, None),
+            None => {}
+        }
+        let (_child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_MOVE_PAUSE_MS", "1")]);
+        let (status, said) = sent(&link, &format!("/plane/move?c={}", superci_testkit::PLANE), &[("plane", "cfplane00003")]);
+        assert!(status >= 400 && said.contains(why), "{renewal:?}: {status} {said}");
+        assert!(!served.aws.settings(superci_testkit::PLANE).iter().any(|(k, _)| k == "MOVE_TOKEN"), "{renewal:?}: nothing moved");
+        assert!(!served.aws.worker_secrets.lock().unwrap().values().any(|m| m.contains_key("MOVE_TOKEN")), "{renewal:?}: nothing moved");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// A move while the Cloudflare sign-in is due and Cloudflare does not renew it: stopped before anything moves, saying
+/// what Cloudflare answered.
+#[test]
+fn a_move_whose_cloudflare_sign_in_cannot_be_renewed_stops_before_anything_moves() {
+    let m = moving_with(None, |served: &Served, home: &std::path::Path| {
+        kept_as(home, |k| { k["cloudflare"] = cloudflare_signed_in(); k["cloudflare"]["expires_at_ms"] = 0.into(); });
+        served.aws.fail("dash.cloudflare.com/oauth2/token", 500, r#"{"error":"server_error"}"#, None);
+    });
+    let (status, said) = sent(&m.link, "/plane/move?c=testplane0001", &[("plane", "testplane0002")]);
+    assert!(status >= 400 && said.contains("Cloudflare sign-in") && said.contains("server_error"), "{status} {said}");
+    let touched = |id: &str| m.served.aws.settings(id).iter().any(|(k, _)| k == "MOVE_TOKEN");
+    assert!(!touched(superci_testkit::PLANE) && !touched("testplane0002"), "nothing moved");
 }
