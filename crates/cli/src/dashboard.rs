@@ -721,11 +721,11 @@ fn month_text(cloud: &str, spent: f64, show_spent: bool, cf_month: Option<(f64, 
 fn cost_text(j: &serde_json::Value, c: f64) -> String {
     match j["cost_from"].as_str() {
         Some("measured") => format!(r#"<span title="As {} metered it">{}</span>"#, if j["cloud"] == "cloudflare" { "Cloudflare" } else { "the cloud" }, usd_fine(c)),
-        Some("prices") => format!(r#"<span title="At the prices AWS billed for its time, disk and address">{}</span>"#, usd_fine(c)),
+        Some("prices") => format!(r#"<span title="Estimated worker cost from AWS prices; excludes shared infrastructure and is not AWS-posted billing">≈{}</span>"#, usd_fine(c)),
         _ => {
             let when = match j["cloud"].as_str() {
                 Some("cloudflare") => "Estimated until Cloudflare's metering has it: a few minutes after it ends, read while signed in to Cloudflare",
-                Some("aws") => "Estimated until it ends; then settled at the prices AWS billed",
+                Some("aws") => "Estimated worker cost; AWS-posted charges and shared costs are in Billing",
                 _ => "Estimated from list prices",
             };
             format!(r#"<span class="est" title="{when}">≈{}</span>"#, usd_fine(c))
@@ -3942,15 +3942,20 @@ function mark(){var sw=main.querySelector('[data-switch]'),ss=document.getElemen
 function frag(){var q=location.search;return '/'+(q?q+'&fragment=1':'?fragment=1')+(nav?'&went=1':'')}
 function current(){var p=new URLSearchParams(location.search).get('p')||'overview';p=sections[p]||p;document.querySelectorAll('.side .nav a').forEach(function(a){a.setAttribute('aria-current',String(new URL(a.href).searchParams.get('p')===p))})}
 var shown='',nav=false;
-function show(h){var to=h.match(/data-go="([^"]+)"/);if(to){go(to[1]);return}document.body.classList.remove('busy');clearTimeout(timer);var ld=h.match(/data-loading="([^"]+)"/),cur=main.querySelector('[data-loading]'),again=h.match(/data-refresh="(\d+)"/);if(h===shown||(ld&&cur&&cur.getAttribute('data-loading')===ld[1])){if(again)timer=setTimeout(load,again[1]*1000);return}var busyEl=document.activeElement;if(!nav&&(main.querySelector('dialog[open]')||(busyEl&&main.contains(busyEl)&&/^(INPUT|TEXTAREA|SELECT)$/.test(busyEl.tagName)&&busyEl.type!=='checkbox'&&busyEl.type!=='radio'))){timer=setTimeout(load,2000);return}nav=false;shown=h;var kept={};main.querySelectorAll('[data-keep]').forEach(function(e){kept[e.getAttribute('data-keep')]=e});main.innerHTML=h;main.querySelectorAll('[data-keep]').forEach(function(e){var k=kept[e.getAttribute('data-keep')];if(k)e.replaceWith(k)});mark();superciLogs();main.querySelectorAll('form.picker').forEach(superciPick);if(location.hash){var hd=document.getElementById(location.hash.slice(1));if(hd){if(hd.tagName==='DETAILS')hd.open=true;hd.scrollIntoView({block:'center'})}}document.body.classList.toggle('gated',!!main.querySelector('[data-gated]'));var cl=main.querySelector('[data-called]');if(cl){var cn=cl.getAttribute('data-called'),cb=document.querySelector('.brand span');if(cb.textContent!==cn)cb.textContent=cn;if(document.title!==cn)document.title=cn}var u=main.querySelector('[data-side]'),su=document.getElementById('side-update'),nx=u?u.innerHTML:'';if(u)u.remove();if(su.innerHTML!==nx)su.innerHTML=nx;document.querySelectorAll('input[name=next]').forEach(function(i){i.value=location.search+(i.dataset.open&&location.search?'&open='+i.dataset.open:'')});var op=new URLSearchParams(location.search).get('open');if(op){var od=document.getElementById(op);if(od&&od.showModal)od.showModal();if(od||!main.querySelector('[data-refresh]')){var ou=new URL(location.href);ou.searchParams.delete('open');history.replaceState(null,'',ou.pathname+ou.search+ou.hash)}}clearTimeout(timer);var t=main.querySelector('[data-refresh]');if(t)timer=setTimeout(load,t.getAttribute('data-refresh')*1000)}
-var loads=0,lastAt=0,shownAt='';
+function refresh(after){clearTimeout(timer);if(document.hidden)return;var t=main.querySelector('[data-refresh]'),s=qp('p')||'overview',ms=after??(t?Number(t.getAttribute('data-refresh'))*1000:(['overview','runs','jobs','runners'].indexOf(s)>=0?30000:0));if(ms)timer=setTimeout(load,ms)}
+function show(h){var to=h.match(/data-go="([^"]+)"/);if(to){go(to[1]);return}document.body.classList.remove('busy');clearTimeout(timer);var ld=h.match(/data-loading="([^"]+)"/),cur=main.querySelector('[data-loading]');if(h===shown||(ld&&cur&&cur.getAttribute('data-loading')===ld[1])){var again=h.match(/data-refresh="(\d+)"/);refresh(again?Number(again[1])*1000:undefined);return}var busyEl=document.activeElement;if(!nav&&(main.querySelector('dialog[open]')||(busyEl&&main.contains(busyEl)&&/^(INPUT|TEXTAREA|SELECT)$/.test(busyEl.tagName)&&busyEl.type!=='checkbox'&&busyEl.type!=='radio'))){timer=setTimeout(load,2000);return}nav=false;shown=h;var kept={};main.querySelectorAll('[data-keep]').forEach(function(e){kept[e.getAttribute('data-keep')]=e});main.innerHTML=h;main.querySelectorAll('[data-keep]').forEach(function(e){var k=kept[e.getAttribute('data-keep')];if(k)e.replaceWith(k)});mark();superciLogs();main.querySelectorAll('form.picker').forEach(superciPick);if(location.hash){var hd=document.getElementById(location.hash.slice(1));if(hd){if(hd.tagName==='DETAILS')hd.open=true;hd.scrollIntoView({block:'center'})}}document.body.classList.toggle('gated',!!main.querySelector('[data-gated]'));var cl=main.querySelector('[data-called]');if(cl){var cn=cl.getAttribute('data-called'),cb=document.querySelector('.brand span');if(cb.textContent!==cn)cb.textContent=cn;if(document.title!==cn)document.title=cn}var u=main.querySelector('[data-side]'),su=document.getElementById('side-update'),nx=u?u.innerHTML:'';if(u)u.remove();if(su.innerHTML!==nx)su.innerHTML=nx;document.querySelectorAll('input[name=next]').forEach(function(i){i.value=location.search+(i.dataset.open&&location.search?'&open='+i.dataset.open:'')});var op=new URLSearchParams(location.search).get('open');if(op){var od=document.getElementById(op);if(od&&od.showModal)od.showModal();if(od||!main.querySelector('[data-refresh]')){var ou=new URL(location.href);ou.searchParams.delete('open');history.replaceState(null,'',ou.pathname+ou.search+ou.hash)}}refresh()}
+var loads=0,lastAt=0,shownAt='',loading=false;
 function stale(fresh){if(shownAt&&shownAt!==location.pathname+location.search+location.hash){history.replaceState(null,'',shownAt);current()}var b=document.getElementById('stale-bar'),at=new Date(lastAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});document.body.classList.add('stale');if(!b){b=document.createElement('div');b.id='stale-bar';b.className='stale-bar';b.setAttribute('role','status');main.insertBefore(b,main.firstChild)}b.innerHTML=fresh?'<i class="dot"></i><span><strong>A new dashboard is running.</strong> Open the link it printed in your terminal. This is what the last one showed at '+at+'.</span>':'<span class="mini-spin"></span><span><strong>The dashboard stopped.</strong> This is what it showed at '+at+'. Run <code>superci dashboard</code> again.</span>'}
-function load(){var n=++loads;fetch(frag(),{credentials:'same-origin'}).then(function(r){if(r.status===403&&shown){document.body.classList.remove('busy');stale(true);return null}return r.text().then(function(t){if(!t.trim())throw new Error('cut off');return t})}).then(function(h){if(h!=null&&n===loads){var sb=document.getElementById('stale-bar');if(sb)sb.remove();document.body.classList.remove('stale');lastAt=Date.now();shownAt=location.pathname+location.search+location.hash;show(h)}}).catch(function(){document.body.classList.remove('busy');clearTimeout(timer);if(!shown){main.innerHTML='<div class="empty">The dashboard stopped. Run <code>superci dashboard</code> again.</div>'}else stale(false);timer=setTimeout(load,4000)})}
+function load(){var n=++loads;loading=true;fetch(frag(),{credentials:'same-origin'}).then(function(r){if(n!==loads)return null;if(r.status===403&&shown){document.body.classList.remove('busy');stale(true);return null}return r.text().then(function(t){if(!t.trim())throw new Error('cut off');return t})}).then(function(h){if(n!==loads)return;loading=false;if(h!=null){var sb=document.getElementById('stale-bar');if(sb)sb.remove();document.body.classList.remove('stale');lastAt=Date.now();shownAt=location.pathname+location.search+location.hash;show(h)}}).catch(function(){if(n!==loads)return;loading=false;document.body.classList.remove('busy');clearTimeout(timer);if(!shown){main.innerHTML='<div class="empty">The dashboard stopped. Run <code>superci dashboard</code> again.</div>'}else stale(false);timer=setTimeout(load,4000)})}
 function go(url){nav=true;document.querySelectorAll('details.menu[open]').forEach(function(d){d.open=false});var u=keep(new URL(url,location.href));history.pushState(null,'',u.pathname+u.search+u.hash);current();clearTimeout(timer);document.body.classList.add('busy');window.scrollTo(0,0);load()}
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a||a.target||e.defaultPrevented||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var u=new URL(a.href,location.href);if(u.origin!==location.origin||u.pathname!=='/'||u.searchParams.has('k')||(u.search===location.search&&u.hash))return;e.preventDefault();go(a.dataset.to||u.href)});
 document.addEventListener('submit',function(e){var f=e.target,act=f.getAttribute('action')||'';if(e.defaultPrevented||(f.getAttribute('method')||'').toLowerCase()!=='post'||act.charAt(0)!=='/')return;if(/signin$|^\/github\/start/.test(act)){['c','w'].forEach(function(n){if(qp(n)&&!f.querySelector('[name='+n+']')){var ci=document.createElement('input');ci.type='hidden';ci.name=n;ci.value=qp(n);f.appendChild(ci)}});return}e.preventDefault();var d=f.closest('dialog');document.body.classList.add('busy');var b=e.submitter||f.querySelector('button:not([type=button])');var body=new URLSearchParams(new FormData(f,e.submitter));var was=b&&b.innerHTML;if(b&&!b.disabled){b.disabled=true;b.innerHTML='<span class="mini-spin"></span>'+(b.classList.contains('danger')?'Working…':'Saving…');b.classList.add('working')}var qs=['w','c'].filter(qp).map(function(n){return n+'='+encodeURIComponent(qp(n))}).join('&');fetch(act+(qs?(act.indexOf('?')<0?'?':'&')+qs:''),{method:'POST',body:body,credentials:'same-origin'}).then(function(r){if(d&&d.open)d.close();if(!main.contains(f)){f.reset();if(b){b.disabled=false;b.innerHTML=was;b.classList.remove('working')}}var u=new URL(r.url);if(r.redirected&&u.origin===location.origin&&u.pathname==='/'){go(u.href);return}if(r.redirected){location.href=r.url;return}return r.text().then(function(t){document.open();document.write(t);document.close()})}).catch(function(){f.submit()})});
 window.addEventListener('popstate',function(){nav=true;current();document.body.classList.add('busy');load()});
 window.addEventListener('pageshow',function(e){if(e.persisted)load()});
+// An extra request can consume a one-time notice from the fragment already in flight.
+function resume(){if(!document.hidden&&lastAt&&!loading)load()}
+document.addEventListener('visibilitychange',function(){clearTimeout(timer);resume()});
+window.addEventListener('focus',function(){if(Date.now()-lastAt>15000)resume()});
 mark();load()})();</script>"#;
         document(200, &called_now(), &format!(r#"<div class="layout">{}<main class="main" id="live">{skeleton}</main></div>{PAGE_JS}{script}"#, Self::sidebar(section)), None)
     }
@@ -4186,6 +4191,11 @@ mark();load()})();</script>"#;
 
     fn render_page(&self, section: &str, views: &[PlaneView], last: Option<&str>) -> String {
         let section = section_name(section);
+        if section == "billing" {
+            let plane = views.get(view::in_use(views)).map(|v| v.plane.plane_id())
+                .or_else(|| self.planes.first().map(|p| p.plane_id())).unwrap_or_default();
+            return crate::billing::page(plane, now_ms());
+        }
         // No cloud signed in to: whether (and where) SuperCI runs is not known yet.
         if self.cf.is_none() && self.aws.is_none() && self.modal.is_none() && views.is_empty() {
             lock(side()).clear();
@@ -4291,8 +4301,8 @@ mark();load()})();</script>"#;
     fn sidebar(section: &str) -> String {
         let current = match section { "plane" => "planes", "add-runners" => "runners", "gitlab" => "repos", "jobs" | "job" | "run" => "runs", s => s };
         let link = |id: &str, label: &str, icon: &str| format!(r#"<a href="/?p={id}" aria-current="{}">{icon}<span>{label}</span></a>"#, current == id);
-        let nav = format!(r#"<nav class="nav">{}{}{}{}{}</nav>"#, link("overview", "Overview", ICON_OVERVIEW), link("repos", "Repositories", ICON_REPOS), link("runners", "Runners", ICON_RUNNERS),
-            link("workflows", "Workflows", ICON_WORKFLOWS), link("runs", "Runs", ICON_JOBS));
+        let nav = format!(r#"<nav class="nav">{}{}{}{}{}{}</nav>"#, link("overview", "Overview", ICON_OVERVIEW), link("repos", "Repositories", ICON_REPOS), link("runners", "Runners", ICON_RUNNERS),
+            link("workflows", "Workflows", ICON_WORKFLOWS), link("runs", "Runs", ICON_JOBS), link("billing", "Billing", ICON_OVERVIEW));
         // At the bottom: an update for the control plane, when it needs one (filled in by the page's live part), the
         // control plane itself, its settings (and signing SuperCI out on this computer), and what is new.
         let foot = format!(r#"<div class="side-foot"><div id="side-update">{}</div><nav class="nav">{}{}{}</nav></div>"#, lock(side()), link("planes", "Control plane", ICON_PLANE), link("settings", "Settings", ICON_SETTINGS), link("changes", "Changelog", ICON_NEWS));
@@ -4802,13 +4812,15 @@ mark();load()})();</script>"#;
     /// line of it; a run from a computer has none.
     fn run_page(&self, v: Option<&PlaneView>) -> String {
         let back = r#"<a class="chip" href="/?p=runs">‹ Runs</a>"#;
-        let Some(v) = v else { return format!(r#"<div class="bar"><h1 class="page-title">Run</h1>{back}</div>"#) };
         let (repo, id, attempt) = self.run_shown.clone();
+        let plane = v.map(|v| v.plane.plane_id()).or_else(|| self.planes.first().map(|p| p.plane_id())).unwrap_or_default();
+        let billing = crate::billing::run_card(plane, &repo, id.parse().unwrap_or(0), attempt.parse().unwrap_or(0), now_ms());
+        let Some(v) = v else { return format!(r#"<div class="bar"><h1 class="page-title">Run</h1>{back}</div><div class="cards">{billing}</div>"#) };
         let jobs: Vec<serde_json::Value> = v.jobs().iter().map(|j| with_hosts(v, j)).collect();
         let runs = runs_of(&jobs);
         let found = runs.into_iter().find(|r| r["repo"].as_str() == Some(repo.as_str()) && r["id"].as_u64().is_some_and(|n| n.to_string() == id) && r["attempt"].as_u64().unwrap_or(0).to_string() == if attempt.is_empty() { "0" } else { attempt.as_str() });
         let Some(r) = found else {
-            return format!(r#"<div class="bar"><h1 class="page-title">Run</h1>{back}</div><div class="cards">{}</div>"#, empty_state(&icon("play"), "Not among the latest runs", "The control plane keeps the latest jobs; this run's are not among them.", ""))
+            return format!(r#"<div class="bar"><h1 class="page-title">Run</h1>{back}</div><div class="cards">{billing}{}</div>"#, empty_state(&icon("play"), "Not among the latest runs", "The control plane keeps the latest jobs; billing history is retained separately.", ""))
         };
         let (title, sub) = run_names(&r);
         let (kind, word) = match r["state"].as_str().unwrap_or_default() { "passed" => ("good", "Passed"), "failed" => ("bad", "Failed"), "cancelled" => ("", "Cancelled"), "running" => ("accent", "Running"), _ => ("good", "Done") };
@@ -4824,7 +4836,7 @@ mark();load()})();</script>"#;
             row("Status", format!(r#"<span class="jt-state {kind}"><i></i>{word}</span>"#)),
             row("Jobs here", its.len().to_string()),
             row("Time", r["took_ms"].as_u64().map(span).unwrap_or_default()),
-            row("Cost", r["usd"].as_f64().map(usd).unwrap_or_default()),
+            row("Estimated workers", r["usd"].as_f64().map(usd).unwrap_or_default()),
             row("Last to end", esc(run_last(&r).trim_start_matches("Last to end: "))),
         ].concat();
         let going = kind == "accent";
@@ -4843,7 +4855,7 @@ mark();load()})();</script>"#;
             }).collect();
             if rows.is_empty() { String::new() } else { format!(r#"<section class="card"><div class="card-head"><h2>Its artifacts</h2><span class="card-sub">Kept a day</span></div><div class="limits">{rows}</div></section>"#) }
         };
-        format!(r#"{}<div class="bar"><h1 class="page-title">{}</h1>{back}</div><div class="cards"><section class="card"><div class="card-head"><h2>{}</h2>{at}</div><div class="limits">{facts}</div></section>{artifacts}<section class="card"><div class="card-head"><h2>Its jobs</h2></div>{}<p class="note" style="margin:10px 8px 0">Its time is from its first job queued here to its last one over; jobs of it on other runners are not counted.</p></section></div>"#,
+        format!(r#"{}<div class="bar"><h1 class="page-title">{}</h1>{back}</div><div class="cards"><section class="card"><div class="card-head"><h2>{}</h2>{at}</div><div class="limits">{facts}</div></section>{billing}{artifacts}<section class="card"><div class="card-head"><h2>Its jobs</h2></div>{}<p class="note" style="margin:10px 8px 0">Its time is from its first job queued here to its last one over; jobs of it on other runners are not counted.</p></section></div>"#,
             if going { r#"<div data-refresh="4"></div>"# } else { "" }, esc(&title), esc(&sub), job_table(&its))
     }
 
@@ -5796,7 +5808,7 @@ fn empty_state(icon_svg: &str, title: &str, text: &str, action: &str) -> String 
 
 fn section_name(section: &str) -> &str {
     match section {
-        s if ["plane", "planes", "all", "changes", "runners", "add-runners", "workflows", "settings", "jobs", "job", "runs", "run", "repos", "gitlab"].contains(&s) => s,
+        s if ["plane", "planes", "all", "changes", "runners", "add-runners", "workflows", "settings", "jobs", "job", "runs", "run", "repos", "gitlab", "billing"].contains(&s) => s,
         _ => "overview",
     }
 }
@@ -5824,7 +5836,8 @@ fn last_good_ms() -> u64 {
 }
 
 /// Each section's title (any other: the overview).
-const SECTION_TITLES: [(&str, &str); 14] = [
+const SECTION_TITLES: [(&str, &str); 15] = [
+    ("billing", "Billing"),
     ("plane", "Set up a control plane"), ("planes", "Control plane"), ("changes", "Changelog"), ("add-runners", "Add a provider"), ("runners", "Runners"),
     ("workflows", "Workflows"), ("settings", "Settings"), ("all", "Control planes"), ("jobs", "Jobs"), ("runs", "Runs"), ("job", "Job"), ("run", "Run"), ("repos", "Repositories"), ("gitlab", "GitLab"),
 ];
@@ -8867,10 +8880,10 @@ mod tests {
     #[test]
     fn a_cost_says_where_it_comes_from() {
         let j = |from: Option<&str>, cloud: &str| serde_json::json!({ "cost_from": from, "cloud": cloud });
-        assert_eq!(cost_text(&j(None, "aws"), 0.0123), r#"<span class="est" title="Estimated until it ends; then settled at the prices AWS billed">≈$0.0123</span>"#);
+        assert_eq!(cost_text(&j(None, "aws"), 0.0123), r#"<span class="est" title="Estimated worker cost; AWS-posted charges and shared costs are in Billing">≈$0.0123</span>"#);
         assert!(cost_text(&j(None, "cloudflare"), 0.0123).contains("Estimated until Cloudflare&#39;s metering has it") || cost_text(&j(None, "cloudflare"), 0.0123).contains("Estimated until Cloudflare's metering has it"));
         assert!(cost_text(&j(Some("measured"), "cloudflare"), 0.0123).contains(r#"title="As Cloudflare metered it">$0.0123<"#));
-        assert!(cost_text(&j(Some("prices"), "aws"), 0.5).contains(">$0.50<") && !cost_text(&j(Some("prices"), "aws"), 0.5).contains('≈'));
+        assert!(cost_text(&j(Some("prices"), "aws"), 0.5).contains(">≈$0.50<") && cost_text(&j(Some("prices"), "aws"), 0.5).contains("not AWS-posted"));
     }
 
     #[test]

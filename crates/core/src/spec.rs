@@ -46,7 +46,7 @@ pub struct Spec {
 pub const KEYS: [&str; 14] = ["cpu", "ram", "disk", "disk-speed", "disk-iops", "arch", "os", "image", "gpu", "family", "scratch", "provider", "spot", "docker-cache"];
 
 /// The Ubuntu images a Linux machine can run.
-pub const UBUNTUS: [&str; 2] = ["ubuntu26", "ubuntu24"];
+pub const UBUNTUS: [&str; 3] = ["ubuntu26", "ubuntu24", "ubuntu22"];
 
 /// When a machine that says no image runs Ubuntu 26.04: as GitHub's `ubuntu-latest` does once its move is done
 /// (2026-11-19, 00:00 UTC; announced in actions/runner-images#14748). Before, 24.04.
@@ -168,7 +168,7 @@ impl Spec {
         if let (Some(a), Some(b)) = (self.families.iter().find(|f| arm(f)), self.families.iter().find(|f| !arm(f))) { return Err(format!("{a} machines are arm64 and {b} machines are x64: a job runs on one or the other")) }
         if let (Some(f), Some(arch)) = (self.families.first(), self.arch.as_deref()) { if arm(f) != (arch == "arm64") { return Err(format!("{f} machines are {}, and the label says arch={arch}", if arm(f) { "arm64" } else { "x64" })) } }
         if let (Some(i), true) = (&self.image, self.os() != "linux") { return Err(format!("image={i} is an Ubuntu for Linux machines, and the label says os={}", self.os())) }
-        if self.docker_cache.is_some() && (self.os() != "linux" || self.image.as_deref() == Some("ubuntu24")) { return Err(format!("the Docker image cache is on Ubuntu 26.04 machines (image=ubuntu26), and the label says {}", if self.os() != "linux" { format!("os={}", self.os()) } else { "image=ubuntu24".into() })) }
+        if self.docker_cache.is_some() && (self.os() != "linux" || matches!(self.image.as_deref(), Some("ubuntu24" | "ubuntu22"))) { return Err(format!("the Docker image cache is on Ubuntu 26.04 machines (image=ubuntu26), and the label says {}", if self.os() != "linux" { format!("os={}", self.os()) } else { format!("image={}", self.image.as_deref().unwrap_or_default()) })) }
         if !self.families.is_empty() && self.gpu.is_some() { return Err("a GPU's machine family follows the GPU: say gpu or family, not both".into()) }
         if self.scratch.as_deref() == Some("localdisk") { if let Some(f) = self.families.iter().find(|f| !local(f)) { return Err(format!("{f} machines have no local disk: name a family that has one (m8id, c8id, r8id; m8gd on arm64), or leave family out")) } }
         Ok(())
@@ -230,7 +230,7 @@ impl Spec {
         if let Some(d) = self.disk_gb { parts.push(format!("{d} GB disk")) }
         if self.arch.is_some() { parts.push(self.arch().to_string()) }
         if self.os.is_some() { parts.push(os_name(self.os()).to_string()) }
-        match self.image.as_deref() { Some("ubuntu26") => parts.push("Ubuntu 26.04".into()), Some("ubuntu24") => parts.push("Ubuntu 24.04".into()), _ => {} }
+        match self.image.as_deref() { Some("ubuntu26") => parts.push("Ubuntu 26.04".into()), Some("ubuntu24") => parts.push("Ubuntu 24.04".into()), Some("ubuntu22") => parts.push("Ubuntu 22.04".into()), _ => {} }
         match self.gpu.as_deref() { Some("any") => parts.push("a GPU".into()), Some(g) => parts.push(format!("{} GPU", g.to_uppercase())), None => {} }
         if self.on_demand() { parts.push("no spot machines".into()) }
         match self.docker_cache { Some(false) => parts.push("no Docker image cache".into()), Some(true) => parts.push("Docker image cache from the start".into()), None => {} }
@@ -308,7 +308,7 @@ impl Capacity {
 
     /// AWS: any size EC2 has, x64 and arm64, Linux and Windows, spot or on-demand; standard 4 CPU, 8 GB, 60 GB disk.
     /// GPUs: NVIDIA T4 (g4dn), L4 (g6), A10G (g5), L40S (g6e), one per machine.
-    pub fn aws() -> Self { Capacity { max_cpu: 192, max_ram_gb: 1536, max_disk_gb: 16_000, arch: vec!["x64".into(), "arm64".into()], os: vec!["linux".into(), "windows".into()], on_demand: true, images: vec!["ubuntu26".into(), "ubuntu24".into()],
+    pub fn aws() -> Self { Capacity { max_cpu: 192, max_ram_gb: 1536, max_disk_gb: 16_000, arch: vec!["x64".into(), "arm64".into()], os: vec!["linux".into(), "windows".into()], on_demand: true, images: vec!["ubuntu26".into(), "ubuntu24".into(), "ubuntu22".into()],
         std_cpu: 4, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: ["t4", "l4", "a10g", "l40s"].map(String::from).to_vec(), scratch: true } }
     /// Cloudflare containers, sized per job: 1 to 4 CPU, at least 3 GB per CPU, up to 12 GB and 20 GB disk, x64. CPU is
     /// billed only while used, so the standard machine is the largest: 4 CPU, 12 GB, 20 GB.
@@ -416,7 +416,10 @@ mod tests {
         assert_eq!((parse("superci").unwrap().ubuntu(before), parse("superci").unwrap().ubuntu(after)), ("ubuntu24", "ubuntu26"));
         assert_eq!((parse("superci/image=ubuntu24").unwrap().ubuntu(after), parse("superci/image=ubuntu26").unwrap().ubuntu(before)), ("ubuntu24", "ubuntu26"));
         assert_eq!(parse("superci/image=ubuntu26/cpu=8").unwrap().label("superci"), "superci/cpu=8/image=ubuntu26");
-        assert_eq!(parse("superci/image=ubuntu22").unwrap_err(), "image is ubuntu26 or ubuntu24, not “ubuntu22” (runs-on: superci/image=ubuntu22)");
+        assert_eq!(parse("superci/image=ubuntu22").unwrap().ubuntu(after), "ubuntu22");
+        assert!(Capacity::aws().fit(&parse("superci/image=ubuntu22").unwrap()).is_ok());
+        assert!(Capacity::gcp().fit(&parse("superci/image=ubuntu22").unwrap()).is_err());
+        assert!(parse("superci/image=ubuntu22/docker-cache=true").is_err());
         assert!(parse("superci/os=windows/image=ubuntu26").unwrap_err().contains("an Ubuntu for Linux machines"));
         // The Docker image cache: off, or on from the start, for a job; Ubuntu 26.04 only.
         let s = parse("superci/docker-cache=false/image=ubuntu26").unwrap();

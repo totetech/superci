@@ -10,6 +10,7 @@ mod agents;
 mod aws;
 mod aws_budget;
 mod aws_plane;
+mod billing;
 mod cloudflare;
 mod commands;
 mod dashboard;

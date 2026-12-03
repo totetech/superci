@@ -1310,8 +1310,14 @@ Start-Transcript -Path C:\superci.log -Append
 $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 shutdown.exe /s /f /t {secs} /c "superci: time bound"
 $ProgressPreference = 'SilentlyContinue'
-# The C: drive as large as the disk the machine was given (the image's is 100 GB).
-try {{ $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax; if ((Get-Partition -DriveLetter C).Size -lt ($max - 1GB)) {{ Resize-Partition -DriveLetter C -Size $max }} }} catch {{ }}
+# Growing the optional extra space must not hold up registration: the Windows
+# storage provider can hang even when the disk already matches the image.
+try {{
+  $growCode = 'try {{ $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax; if ((Get-Partition -DriveLetter C).Size -lt ($max - 1GB)) {{ Resize-Partition -DriveLetter C -Size $max }} }} catch {{ }}'
+  $growEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($growCode))
+  $grow = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$growEncoded -PassThru -WindowStyle Hidden
+  if (-not $grow.WaitForExit(20000)) {{ $grow.Kill(); Write-Output 'superci: disk resize timed out after 20s; continuing with the image filesystem' }}
+}} catch {{ Write-Output 'superci: disk resize unavailable; continuing with the image filesystem' }}
 $dir = 'C:\actions-runner'
 if (-not (Test-Path "$dir\run.cmd")) {{
   $v = (Invoke-RestMethod -UseBasicParsing -Headers @{{ 'User-Agent' = 'superci' }} https://api.github.com/repos/actions/runner/releases/latest).tag_name.TrimStart('v')

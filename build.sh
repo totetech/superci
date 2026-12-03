@@ -2,7 +2,7 @@
 # Builds everything the SuperCI binary carries inside it, then the binary: the Cloudflare control plane and runner
 # agent (WebAssembly), the AWS control plane (a Lambda package for arm64, with mkfs.erofs for its converter), the
 # Modal control plane's program (Linux x86_64), the cache program for machines (Linux x86_64 and arm64), and the CLI.
-# Needs: Rust, worker-build (cargo install worker-build), zig with cargo-zigbuild, zip.
+# Needs: Rust, worker-build 0.8.7 (matching the worker SDK), zig with cargo-zigbuild, zip.
 set -e
 cd "$(dirname "$0")"
 (cd crates/plane-cloudflare && worker-build --release)
