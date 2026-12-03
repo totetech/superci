@@ -60,7 +60,7 @@ cargo test --workspace
 target/release/superci
 ```
 
-`build.sh` needs Rust, [worker-build](https://crates.io/crates/worker-build), zig with [cargo-zigbuild](https://crates.io/crates/cargo-zigbuild), and `zip`.
+`build.sh` needs Rust, [worker-build 0.8.7](https://crates.io/crates/worker-build/0.8.7) (`cargo install --locked worker-build --version 0.8.7`), zig with [cargo-zigbuild](https://crates.io/crates/cargo-zigbuild), and `zip`.
 
 The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS, Linux and Windows, and a launcher). A release is the workflow **Publish to npm** (`.github/workflows/publish.yml`), run by hand with the version: it builds, tests, tries the packages on macOS and Windows, publishes through npm's trusted publishing, and tags the release; then it publishes the crates (`scripts/crates-publish.sh`), writes the Homebrew formula into the tap (`scripts/brew-formula.sh`), and tries `install.sh`, all three from npm's files or the same source. Every push and pull request is built and tested by `.github/workflows/test.yml`.
 
