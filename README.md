@@ -50,6 +50,8 @@ npx skills add supercorp-ai/superci
 
 How it is built and where its trust lines are: [SECURITY.md](SECURITY.md). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
+For optional AWS routing policies and per-run cost reporting, see the [AWS runner policies](docs/aws-runner-policies.md) and the [billing collector setup](billing/README.md).
+
 ## Build from source
 
 ```sh

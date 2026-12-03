@@ -58,6 +58,7 @@ pub struct Config {
     /// GitHub Apps for further organizations (a private App belongs to one account, so each has its own); `app` is
     /// the first one made.
     pub more_apps: Vec<App>,
+    pub github_runner_groups: Option<crate::github_groups::Rules>,
     /// GitLab, when connected from the dashboard (jobs from its projects' webhooks).
     pub gitlab: Option<GitLab>,
     /// Further GitLab connections (another GitLab, or another account's token); `gitlab` is the first one made.
@@ -70,6 +71,8 @@ pub struct Config {
     /// Networks of the account's own, by region, set from the dashboard: machines there start in these subnets and
     /// security groups, not in the control plane's own network.
     pub aws_networks: HashMap<String, aws::GivenNetwork>,
+    pub aws_job_region_rules: Option<crate::job_regions::Rules>,
+    pub aws_label_region_preferences: Option<crate::label_regions::Rules>,
     /// Where Cloudflare's containers start: a Durable Object location hint ("enam", "weur"…), or "auto" (Cloudflare
     /// chooses). Set from the dashboard; eastern North America (near GitHub and GitLab) when unset.
     pub cloudflare_location: String,
@@ -106,6 +109,8 @@ pub struct Config {
     pub aws_own_creds: Option<Credentials>,
     pub image_owner: String,
     pub image_name: String,
+    pub aws_image_pins: Option<std::result::Result<crate::pinned_images::Pins, String>>,
+    pub aws_more_image_pins: Vec<std::result::Result<crate::pinned_images::Pins, String>>,
     pub instance_types: Vec<String>,
     /// The default machine (`runs-on: superci`), set from the dashboard; a job's label may ask for another.
     pub machine: Spec,
@@ -119,7 +124,18 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Config {
     /// Every label it answers to, its own first.
-    pub fn labels(&self) -> Vec<String> { std::iter::once(self.label.clone()).chain(self.more_labels.iter().filter(|l| **l != self.label).cloned()).collect() }
+    pub fn labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = std::iter::once(self.label.clone()).chain(self.more_labels.iter().filter(|l| **l != self.label).cloned()).collect();
+        for label in crate::github_groups::labels(&self.github_runner_groups) {
+            if !labels.iter().any(|l| l == label) { labels.push(label.into()) }
+        }
+        labels
+    }
+
+    fn github_runner_group(&self, job: &Job, label: &str) -> Result<u64> {
+        let legacy: Vec<String> = std::iter::once(self.label.clone()).chain(self.more_labels.iter().cloned()).collect();
+        crate::github_groups::select(&self.github_runner_groups, &job.repo, job.repo_id, label, &legacy)
+    }
 
     /// The labels as set in the dashboard (a JSON list, the one workflows are shown first): taken when it holds at
     /// least one that can be a label.
@@ -140,6 +156,7 @@ impl Config {
         // One for each further organization's GitHub App: GITHUB_APP_<its id>.
         self.more_apps = named("GITHUB_APP_").filter_map(|(_, v)| serde_json::from_str::<crate::github::App>(v).ok()).filter(|a| app.as_ref().is_none_or(|f| f.id != a.id)).collect();
         self.app = app;
+        self.github_runner_groups = get("GITHUB_RUNNER_GROUPS").map(crate::github_groups::parse);
         self.launchers = get("LAUNCHERS").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
         self.routing = get("ROUTING").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
         self.gitlab = get("GITLAB").and_then(|v| serde_json::from_str(v).ok());
@@ -156,6 +173,10 @@ impl Config {
         self.cloudflare_image = get("CF_IMAGE").and_then(image_address);
         self.aws_regions = get("AWS_REGIONS").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
         self.aws_networks = get("AWS_NETWORKS").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
+        self.aws_job_region_rules = get("AWS_JOB_REGION_RULES").map(crate::job_regions::parse);
+        self.aws_label_region_preferences = get("AWS_LABEL_REGION_PREFERENCES").map(crate::label_regions::parse);
+        self.aws_image_pins = get("AWS_IMAGE_PINS").map(crate::pinned_images::parse);
+        self.aws_more_image_pins = named("AWS_IMAGE_PINS_").map(|(_, v)| crate::pinned_images::parse(v)).collect();
         self.aws_runners_off = get("AWS_RUNNERS") == Some("off");
         self.secrets = named("SECRET_").filter_map(|(n, v)| Some((n.clone(), serde_json::from_str::<crate::secrets::Stored>(v).ok()?))).collect();
     }
@@ -183,10 +204,13 @@ impl Config {
             gitlab: None,
             more_gitlabs: Vec::new(),
             more_apps: Vec::new(),
+            github_runner_groups: None,
             aws_region: None,
             aws_connect_token: None,
             aws_regions: Vec::new(),
             aws_networks: HashMap::new(),
+            aws_job_region_rules: None,
+            aws_label_region_preferences: None,
             cloudflare_location: "enam".into(),
             cloudflare_image: None,
             device_keys: Vec::new(),
@@ -202,6 +226,8 @@ impl Config {
             // RunsOn's public GitHub-compatible Ubuntu 24.04 image: its snapshot is warm, so machines start in seconds.
             image_owner: "135269210855".into(),
             image_name: "runs-on-v2.2-ubuntu24-full-x64-*".into(),
+            aws_image_pins: None,
+            aws_more_image_pins: Vec::new(),
             instance_types: ["c8a.xlarge", "m8a.xlarge", "c7a.xlarge", "m7a.xlarge", "c8i.xlarge", "m8i.xlarge", "c7i.xlarge", "m7i.xlarge"].map(String::from).to_vec(),
             machine: Spec::default(),
             secrets: Vec::new(),
@@ -296,6 +322,8 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub runner_suffix: String,
     /// The AWS region its machine is in (one of the connection's regions), its zone there, and its disk (GB).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub region: Option<String>,
+    /// The configured regional preference, distinct from the region that actually supplied the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub preferred_region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub zone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_gb: Option<u32>,
     /// Its disk's speed, when above what AWS includes (MiB a second, IOPS): counted in its price.
@@ -1931,6 +1959,11 @@ impl<'a> ControlPlane<'a> {
             "aws": self.aws_connection().await?,
             "aws_regions": self.aws_connection().await?.map(|a| self.aws_regions(&a)).unwrap_or_default(),
             "aws_networks": self.config.aws_networks,
+            "aws_label_region_preferences": match &self.config.aws_label_region_preferences {
+                None => serde_json::json!([]),
+                Some(Ok(rules)) => serde_json::json!(rules),
+                Some(Err(error)) => serde_json::json!({"error":error}),
+            },
             "cloudflare_location": self.config.cloudflare_location,
             "cloudflare_image": self.config.cloudflare_image,
             "launchers": self.config.launchers,
@@ -2373,9 +2406,8 @@ impl<'a> ControlPlane<'a> {
     /// for before a cheap one in the next. Each step: its region, the types it asks for, and the pools it leaves out.
     /// (One region: itself, whole. A region whose prices could not be read goes after those whose could; the first
     /// keeps its place unless another's are known to be lower.)
-    async fn spot_steps(&self, a: &AwsConnection, place: &str, types: &[String], os: &str, creds: &Credentials, now: u64) -> Vec<(String, Vec<String>, Vec<(String, String)>)> {
-        let regions = self.place_regions(a, place);
-        if regions.len() < 2 { return regions.into_iter().map(|r| (r, types.to_vec(), vec![])).collect() }
+    async fn spot_steps(&self, regions: &[String], types: &[String], os: &str, creds: &Credentials, now: u64) -> Vec<(String, Vec<String>, Vec<(String, String)>)> {
+        if regions.len() < 2 { return regions.iter().cloned().map(|r| (r, types.to_vec(), vec![])).collect() }
         let (mut seen, mut each) = (vec![], regions.iter().enumerate());
         loop {
             let Some((i, r)) = each.next() else { break };
@@ -2416,9 +2448,22 @@ impl<'a> ControlPlane<'a> {
 
     /// The current machine image in a region for a machine (Linux x64 or arm64, Linux with NVIDIA's drivers for GPUs,
     /// Windows), with its disk's size (looked up at most every six hours).
-    async fn image(&self, region: &str, spec: &Spec, creds: &Credentials, now: u64) -> Result<(String, u32)> {
+    async fn image(&self, region: &str, spec: &Spec, creds: &Credentials, now: u64, job: &Job) -> Result<(String, u32)> {
         // The Ubuntu asked for, else as GitHub's `ubuntu-latest` is now (24.04, 26.04 from 2026-11-19).
         let ubuntu = spec.ubuntu(now);
+        if job.provider.is_empty() {
+            for pins in self.config.aws_image_pins.iter().chain(self.config.aws_more_image_pins.iter()) {
+                let pins = pins.as_ref().map_err(Clone::clone)?;
+                if spec.gpu.is_none() {
+                    if let Some(image) = pins.select(&job.repo, region, spec.os(), spec.arch(), ubuntu)? { return Ok(image) }
+                }
+            }
+            if self.config.github_runner_groups.as_ref().and_then(|rules| rules.as_ref().ok()).is_some_and(|rules|
+                rules.iter().any(|rule| rule.repository.eq_ignore_ascii_case(&job.repo) && rule.require_pinned_image)) {
+                return Err("repository runner policy requires a matching pinned image".into())
+            }
+        }
+        if spec.os() == "linux" && ubuntu == "ubuntu22" { return Err("Ubuntu 22.04 requires a matching explicitly pinned AWS image".into()) }
         let base = self.config.image_name.replace("ubuntu24", ubuntu);
         let pattern = if spec.os() == "windows" { base.replace(&format!("-{ubuntu}-full-"), "-windows25-full-") }
             else if spec.gpu.is_some() { base.replace(&format!("-{ubuntu}-full-"), &format!("-{ubuntu}-gpu-")) }
@@ -3134,6 +3179,7 @@ impl<'a> ControlPlane<'a> {
         };
         // Where it goes is decided again each time.
         job.cloud = String::new();
+        job.preferred_region = None;
         // Whether it failed for what its label asks (not for its repository, nor for a cloud's hiccup): then any job with
         // that label fails here alike, and a failing runner can take it (see `fail_fast`).
         let mut intrinsic = false;
@@ -3185,17 +3231,18 @@ impl<'a> ControlPlane<'a> {
                 let token = self.installation_token(app, job.installation_id).await?;
                 // Where GitHub's own runners check out code (Windows: the runner's own folder).
                 let folder = if spec.os() == "windows" { "_work" } else { "/home/runner/work" };
+                let group = self.config.github_runner_group(job, &label)?;
                 // Registered at GitHub on an earlier try that started no machine (it waited for spot): taken out
                 // first, as GitHub takes a runner's name once ("already exists").
                 if job.machine_id.is_none() && job.runner.as_deref() == Some(name.as_str()) {
                     if let Some(rid) = job.runner_id.take() { let _ = github::delete_runner(self.http, &app.api(), &token, &owner, &job.repo, rid).await; }
                 }
                 // (Still taken, by a registration this control plane no longer knows of: a name of its own.)
-                let (jit, runner_id) = match github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder).await {
+                let (jit, runner_id) = match github::jit_config_in_group(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder, group).await {
                     Err(e) if e.contains("already exists") => {
                         job.runner_suffix = format!("-r{}", self.clock.now_ms() % 100_000);
                         name = format!("{}-{}{}", runner_prefix(self.config.name(), &self.config.plane_id), job.job_id, job.runner_suffix);
-                        github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder).await?
+                        github::jit_config_in_group(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder, group).await?
                     }
                     r => r?,
                 };
@@ -3287,13 +3334,22 @@ impl<'a> ControlPlane<'a> {
                         // Its regions in order: the next when this one has no room (capacity or quota) for any of the types.
                         // (Spot: the region where a job costs least first, the first counted a little cheaper.)
                         // (Spot: first the pools near the cheapest in any region, then each region whole: see `spot_steps`.)
-                        let steps = if on_demand { self.place_regions(&a, &place).into_iter().map(|r| (r, types.clone(), vec![])).collect() } else { self.spot_steps(&a, &place, &types, spec.os(), &creds, now).await };
+                        let regions = crate::job_regions::apply(&self.config.aws_job_region_rules, job, self.place_regions(&a, &place))?;
+                        let preferred = crate::label_regions::ordered(&self.config.aws_label_region_preferences, job, &regions)?;
+                        job.preferred_region = preferred.as_ref().and_then(|regions| regions.first()).cloned();
+                        let steps = if let Some(preferred) = preferred {
+                            preferred.into_iter().map(|r| (r, types.clone(), vec![])).collect()
+                        } else if on_demand {
+                            regions.into_iter().map(|r| (r, types.clone(), vec![])).collect()
+                        } else {
+                            self.spot_steps(&regions, &types, spec.os(), &creds, now).await
+                        };
                         let mut each = steps.iter();
                         loop {
                             let Some((region, kinds, out)) = each.next() else { break };
                             if self.clock.now_ms().saturating_sub(began) > LAUNCH_BUDGET_MS { return Ok(Tried::OutOfTime) }
                             let said = |what: &str| format!("{region}{}: {what}", if on_demand { " on-demand" } else { "" });
-                            let (image, image_gb) = match self.image(region, &spec, &creds, now).await { Ok(i) => i, Err(e) => { last = said(&e); continue } };
+                            let (image, image_gb) = match self.image(region, &spec, &creds, now, job).await { Ok(i) => i, Err(e) => { last = said(&e); continue } };
                             // Never smaller than its image's disk (Windows' is 100 GB).
                             disk_gb = disk_gb.max(image_gb);
                             let network = self.network(region, &creds, now).await?;
@@ -3678,7 +3734,8 @@ impl<'a> ControlPlane<'a> {
         let Ok(token) = self.installation_token(app, job.installation_id).await else { return };
         let label = if job.label.is_empty() { self.config.label.clone() } else { job.label.clone() };
         let name = format!("{}-{}{FAILING}", runner_prefix(self.config.name(), &self.config.plane_id), job.job_id);
-        let Ok((jit, runner_id)) = github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], "/home/runner/work").await else { return self.fail_later(job, why).await };
+        let Ok(group) = self.config.github_runner_group(job, &label) else { return self.fail_later(job, why).await };
+        let Ok((jit, runner_id)) = github::jit_config_in_group(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], "/home/runner/work", group).await else { return self.fail_later(job, why).await };
         // Known by its name, as a job's runner is: it may take another job with the label (see `failed_by_runner`).
         let _ = self.store.put_until(&format!("runner:{name}"), job.job_id.to_string(), self.clock.now_ms() + RUNNER_KEPT_MS).await;
         // macOS (no provider here runs it yet): what to do, in so many words.
@@ -3715,7 +3772,7 @@ impl<'a> ControlPlane<'a> {
                         let (mut started, mut regions): (Result<()>, _) = (Err("no AWS region".into()), self.aws_regions(&a).into_iter());
                         loop {
                             let Some(region) = regions.next() else { break };
-                            let (image, image_gb) = match self.image(&region, &Spec::default(), &creds, self.clock.now_ms()).await { Ok(i) => i, Err(e) => { started = Err(e); continue } };
+                            let (image, image_gb) = match self.image(&region, &Spec::default(), &creds, self.clock.now_ms(), job).await { Ok(i) => i, Err(e) => { started = Err(e); continue } };
                             let network = match self.network(&region, &creds, self.clock.now_ms()).await { Ok(n) => n, Err(e) => { started = Err(e); continue } };
                             let start = async |spot: bool| aws::run_instance(self.http, &creds, &aws::Launch { region: &region, network: network.as_ref(), image: &image, types: &types, user_data: &user_data, disk_gb: image_gb.max(30), disk_mibs: DISK_MIBS_INCLUDED, disk_iops: DISK_IOPS_INCLUDED, clock: None, skip: &[], tags: &tags, spot, os: "linux",
                                 avoid: &[], timer: Some(self.timer), jitter_ms: (job.job_id % 8) * 120, fleet: false, store_disk: None }, self.clock.now_ms(), &mut aws::Told::default()).await.map(|_| ());

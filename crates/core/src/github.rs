@@ -222,8 +222,14 @@ pub async fn job_log(http: &dyn Http, api: &str, token: &str, repo: &str, job_id
 /// repository level for personal accounts. `work_folder`: where it checks out code (/home/runner/work, as on GitHub's
 /// hosted runners).
 pub async fn jit_config(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, name: &str, labels: &[&str], work_folder: &str) -> Result<(String, u64)> {
+    jit_config_in_group(http, api, token, owner, repo, name, labels, work_folder, 1).await
+}
+
+pub async fn jit_config_in_group(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, name: &str, labels: &[&str], work_folder: &str, group_id: u64) -> Result<(String, u64)> {
+    if group_id == 0 { return Err("invalid runner group".into()) }
+    if !owner.org && group_id != 1 { return Err("explicit runner groups require an organization".into()) }
     let path = if owner.org { format!("/orgs/{}/actions/runners/generate-jitconfig", owner.login) } else { format!("/repos/{repo}/actions/runners/generate-jitconfig") };
-    let r = gh(http, api, "POST", &path, token, Some(serde_json::json!({ "name": name, "runner_group_id": 1, "labels": labels, "work_folder": work_folder }))).await?;
+    let r = gh(http, api, "POST", &path, token, Some(serde_json::json!({ "name": name, "runner_group_id": group_id, "labels": labels, "work_folder": work_folder }))).await?;
     Ok((r["encoded_jit_config"].as_str().ok_or("no runner config")?.to_string(), r["runner"]["id"].as_u64().unwrap_or_default()))
 }
 
