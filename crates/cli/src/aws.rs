@@ -5,6 +5,7 @@
 use sha2::{Digest, Sha256};
 
 use superci_core::aws::{self, Credentials};
+use superci_core::images;
 use superci_core::crypto::{b64url, random_token, SigningKeyStore};
 use superci_core::io::{self, Http, Request, Response};
 
@@ -264,11 +265,93 @@ pub fn make_networks(creds: &Credentials, plane_id: &str, regions: &[String]) ->
             let http = Blocking::new();
             futures::executor::block_on(aws::make_network(&http, r, creds, plane_id, now_ms())).map_err(|e| format!("{r}: {e}"))?;
             if let Err(e) = make_cache(&http, r, creds, plane_id) { eprintln!("The cache in {r} was not set up: {e}") }
+            images_in(creds, r);
             Ok(())
         })).collect();
         each.into_iter().map(|h| h.join().unwrap_or(Err("making a network stopped".into()))).collect()
     });
     made.into_iter().collect()
+}
+
+/// The control plane's own network in each region of a further account: no cache bucket there. A CI has one cache, in
+/// its first AWS account, and a bucket's name is the same in every account: one made here would keep the first out.
+pub fn make_further_networks(creds: &Credentials, plane_id: &str, regions: &[String]) -> Result<()> {
+    let made: Vec<Result<()>> = std::thread::scope(|s| {
+        let each: Vec<_> = regions.iter().map(|r| s.spawn(move || {
+            futures::executor::block_on(aws::make_network(&Blocking::new(), r, creds, plane_id, now_ms())).map_err(|e| format!("{r}: {e}"))?;
+            images_in(creds, r);
+            Ok(())
+        })).collect();
+        each.into_iter().map(|h| h.join().unwrap_or(Err("making a network stopped".into()))).collect()
+    });
+    made.into_iter().collect()
+}
+
+/// A region's runner images, seen to as its network is, with the person's sign-in (the control plane makes no
+/// copies): where its maker does not publish the kind jobs boot now, the account's own copy of it; and of each kind
+/// the account has copies of there, the build this version boots. What was asked for is said, and anything AWS refused
+/// (the region's row then says the image is not there, with Copy). Copies of older builds stay until the new one is
+/// there (`tidy_copies`).
+fn images_in(creds: &Credentials, region: &str) {
+    match copy_images_in(creds, region) {
+        Ok(kinds) => kinds.iter().for_each(|k| eprintln!("Copying the runner image ({k}) into {region}: about seven minutes.")),
+        Err(e) => eprintln!("The runner image was not copied into {region}: {e}"),
+    }
+}
+
+/// The kinds of runner image `images_in` asked to be copied into a region.
+pub fn copy_images_in(creds: &Credentials, region: &str) -> Result<Vec<String>> {
+    let copies: Vec<images::Copy> = copied_images(creds, region)?.into_iter().filter(images::Copy::live).collect();
+    let default = default_kind();
+    let mut kinds: Vec<String> = vec![];
+    copies.iter().for_each(|c| if !kinds.iter().any(|k| k == c.kind()) { kinds.push(c.kind().to_string()) });
+    if !kinds.contains(&default) {
+        let config = superci_core::plane::Config::new(String::new());
+        // (Its maker's, there: nothing to copy.)
+        match futures::executor::block_on(aws::latest_image(&Blocking::new(), region, creds, &config.image_owner, &default_image(), now_ms())) {
+            Err(e) if e.starts_with("no image ") => kinds.push(default),
+            r => { r.map_err(|e| format!("{region}: {e}"))?; }
+        }
+    }
+    let mut asked = vec![];
+    for kind in kinds {
+        let pinned = aws::pinned_build(&kind).unwrap_or_default();
+        if copies.iter().any(|c| c.kind() == kind && build_of(&c.name) >= pinned) { continue }
+        copy_image_into(creds, region, &kind, &copy_source_for(region, &kind, None)?)?;
+        asked.push(kind);
+    }
+    Ok(asked)
+}
+
+/// The cache bucket in each of these regions, in the first account (a further account's machines start there too).
+pub fn make_caches(creds: &Credentials, plane_id: &str, regions: &[String]) -> Result<()> {
+    let http = Blocking::new();
+    regions.iter().try_for_each(|r| make_cache(&http, r, creds, plane_id).map_err(|e| format!("{r}: {e}")))
+}
+
+/// A further account's role given what this version asks for, and its networks (no cache there: see `make_further_networks`).
+pub fn give_further_role(creds: &Credentials, account_id: &str, plane_id: &str, regions: &[String]) -> Result<()> {
+    let http = Blocking::new();
+    futures::executor::block_on(aws::iam(&http, creds, "PutRolePolicy", serde_json::json!({ "RoleName": format!("superci-plane-{plane_id}"), "PolicyName": "runner-machines",
+        "PolicyDocument": aws::runner_policy(account_id, plane_id).to_string() }), now_ms()))?;
+    make_further_networks(creds, plane_id, regions)
+}
+
+/// Removes the control plane's machines and networks in a further account's regions (its cache is the first account's).
+pub fn delete_further_networks(creds: &Credentials, plane_id: &str, regions: &[&str]) -> Result<()> {
+    let sleep = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let others: Vec<String> = connected_planes(creds)?.into_iter().map(|p| p.plane_id).filter(|p| p != plane_id).collect();
+    let others = &others;
+    let done: Vec<Result<()>> = std::thread::scope(|s| {
+        let each: Vec<_> = regions.iter().map(|r| s.spawn(move || {
+            match futures::executor::block_on(aws::delete_network(&Blocking::new(), r, creds, plane_id, others, &now_ms, &sleep)) {
+                Err(e) if kept_out_by_organization(&e) => Ok(()),
+                done => done.map_err(|e| format!("{r}: {e}")),
+            }
+        })).collect();
+        each.into_iter().map(|h| h.join().unwrap_or(Err("removing a network stopped".into()))).collect()
+    });
+    done.into_iter().collect()
 }
 
 fn make_cache(http: &Blocking, region: &str, creds: &Credentials, plane_id: &str) -> Result<()> {
@@ -356,8 +439,11 @@ pub const PROJECT_REGIONS: [&str; 3] = ["us-east-2", "eu-north-1", "ap-southeast
 /// started or changed.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Look {
-    /// Each region SuperCI offers: whether machines' networks can be read there (the first thing a set-up does).
+    /// Each region the account has turned on, as AWS lists them (where it would not list them, the ones every account
+    /// has that SuperCI offers): whether machines' networks can be read there (the first thing a set-up does).
     pub regions: Vec<(String, Answer)>,
+    /// The regions AWS has that the account has not turned on (opt-in regions, as Spain's): nothing is asked there.
+    pub not_enabled: Vec<String>,
     /// The region the questions below were asked in: the first one allowed.
     pub asked_in: Option<String>,
     /// Whether a spot machine and an on-demand one of the default size could be started.
@@ -377,11 +463,23 @@ pub struct Look {
 impl Look {
     pub fn allowed_regions(&self) -> Vec<&str> { self.regions.iter().filter(|(_, a)| a.allowed()).map(|(r, _)| r.as_str()).collect() }
 
+    /// The regions to offer for this account, in the order they are offered in: the ones it has turned on, and the
+    /// ones it has not (shown, and not to be chosen until it has).
+    pub fn offered(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.regions.iter().map(|(r, _)| r.clone()).chain(self.not_enabled.iter().cloned()).collect();
+        superci_core::page::sort_regions(&mut all);
+        all
+    }
+
     /// The regions jobs can run in as things are: allowed, and with the image jobs run on.
     pub fn usable_regions(&self) -> Vec<&str> { self.images.iter().filter(|(_, there)| *there == Some(true)).map(|(r, _)| r.as_str()).collect() }
 
     /// The regions allowed where the image jobs run on is missing: a control plane there could start no job until
     /// the image is copied in.
+    /// The regions a control plane or runners can be set up in: those jobs can run in now, and those its runner image
+    /// is copied into as they are set up (see `copy_images_in`), in the order they were looked at.
+    pub fn settable_regions(&self) -> Vec<&str> { self.images.iter().filter(|(_, there)| there.is_some()).map(|(r, _)| r.as_str()).collect() }
+
     pub fn regions_without_image(&self) -> Vec<&str> { self.images.iter().filter(|(_, there)| *there == Some(false)).map(|(r, _)| r.as_str()).collect() }
 
     /// The organization's refusal, when there is one (a region's, else spot's): it names the policy and the
@@ -423,30 +521,37 @@ impl Look {
     }
 }
 
-/// Asks an AWS account what it allows (see `Look`): a read in each region at once, then, in the first region
-/// allowed, whether a spot and an on-demand machine could be started (dry runs) and how many vCPUs it may run.
+/// Asks an AWS account what it allows (see `Look`): which regions it has, a read in each of them at once, then, in
+/// the first region allowed, whether a spot and an on-demand machine could be started (dry runs) and how many vCPUs
+/// it may run.
 pub fn look_at(creds: &Credentials) -> Look { look_with(&Blocking::new, creds) }
 
 /// As `look_at`, over whatever answers for AWS (`http` makes a client for each question, asked side by side).
 pub fn look_with<H: Http>(http: &(dyn Fn() -> H + Sync), creds: &Credentials) -> Look {
+    // The regions the account has, as AWS lists them; where it would not, the ones every account has.
+    let (asked, not_enabled) = match futures::executor::block_on(aws::regions(&http(), creds, now_ms())) {
+        Ok(listed) => account_regions(&listed),
+        Err(_) => (superci_core::page::REGIONS.iter().map(|r| r.to_string()).collect(), vec![]),
+    };
     let regions: Vec<(String, Answer)> = std::thread::scope(|s| {
-        let each: Vec<_> = superci_core::page::REGIONS.iter().map(|r| s.spawn(move || {
+        let each: Vec<_> = asked.iter().map(|r| s.spawn(move || {
             let read = futures::executor::block_on(aws::ec2(&http(), r, creds, "DescribeVpcs", serde_json::json!({ "MaxResults": 5 }), now_ms())).map(|_| ());
-            (r.to_string(), Answer::of(read))
+            (r.clone(), Answer::of(read))
         })).collect();
         each.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    let mut look = Look { regions, asked_in: None, spot: None, on_demand: None, spot_cpus: None, on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
+    let mut look = Look { regions, not_enabled, asked_in: None, spot: None, on_demand: None, spot_cpus: None, on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
     // The organization it is in, if any (a member may read this much of it; never its policies).
     if let Ok(org) = futures::executor::block_on(aws::json_call(&http(), "POST", "https://organizations.us-east-1.amazonaws.com/", "us-east-1", "organizations", Some("AWSOrganizationsV20161128.DescribeOrganization"), "application/x-amz-json-1.1", Some(&serde_json::json!({})), creds, now_ms())) {
         look.organization_id = org["Organization"]["Id"].as_str().map(str::to_string);
         look.management_account = org["Organization"]["MasterAccountId"].as_str().map(str::to_string);
     }
     let config = superci_core::plane::Config::new(String::new());
-    // The image jobs run on, in each region allowed.
+    // The image jobs run on (see `default_image`), in each region allowed.
+    let image = default_image();
     let allowed: Vec<String> = look.allowed_regions().into_iter().map(str::to_string).collect();
     let found: Vec<(String, Result<String>)> = std::thread::scope(|s| {
-        let each: Vec<_> = allowed.iter().map(|r| { let config = &config; s.spawn(move || (r.clone(), futures::executor::block_on(aws::latest_image(&http(), r, creds, &config.image_owner, &config.image_name, now_ms())))) }).collect();
+        let each: Vec<_> = allowed.iter().map(|r| { let (config, image) = (&config, &image); s.spawn(move || (r.clone(), futures::executor::block_on(aws::latest_image(&http(), r, creds, &config.image_owner, image, now_ms())))) }).collect();
         each.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     look.images = found.iter().map(|(r, image)| (r.clone(), match image { Ok(_) => Some(true), Err(e) if e.starts_with("no image ") => Some(false), Err(_) => None })).collect();
@@ -474,85 +579,114 @@ pub fn look_with<H: Http>(http: &(dyn Fn() -> H + Sync), creds: &Credentials) ->
     look
 }
 
+/// AWS's list of regions split into the ones the account has turned on and the ones it has not, each in the order
+/// they are offered in.
+fn account_regions(listed: &[(String, bool)]) -> (Vec<String>, Vec<String>) {
+    let of = |enabled: bool| listed.iter().filter(|(_, e)| *e == enabled).map(|(region, _)| region.clone()).collect::<Vec<String>>();
+    let (mut on, mut off) = (of(true), of(false));
+    superci_core::page::sort_regions(&mut on);
+    superci_core::page::sort_regions(&mut off);
+    (on, off)
+}
+
 /// Whether a control plane with runners can be set up in a region, asked before anything is made there: the region
-/// is the account's to use (the read a set-up starts with), and the image jobs run on is there.
+/// is the account's to use (the read a set-up starts with).
 pub fn region_ready(creds: &Credentials, region: &str) -> Result<()> {
     let http = Blocking::new();
-    futures::executor::block_on(aws::ec2(&http, region, creds, "DescribeVpcs", serde_json::json!({ "MaxResults": 5 }), now_ms())).map_err(|e| format!("{region}: {e}"))?;
-    let config = superci_core::plane::Config::new(String::new());
-    match futures::executor::block_on(aws::latest_image(&http, region, creds, &config.image_owner, &config.image_name, now_ms())) {
-        Err(e) if e.starts_with("no image ") => Err(format!("The image SuperCI's jobs run on is not in {region} yet, so no job could start there. Choose another region.")),
-        // (Whatever else AWS says of the image is left to the set-up, which says it where it meets it.)
-        _ => Ok(()),
-    }
+    // (A region without the runner image is set up too: the image is copied in with its network, see `images_in`.)
+    futures::executor::block_on(aws::ec2(&http, region, creds, "DescribeVpcs", serde_json::json!({ "MaxResults": 5 }), now_ms())).map(|_| ()).map_err(|e| format!("{region}: {e}"))
 }
 
 /// Where the image's maker lists each build's images, by region (public, read with no sign-in).
 pub const IMAGE_LIST: &str = "https://api.github.com/repos/runs-on/runner-images-for-aws/releases?per_page=12";
 
-/// The newest build of the kind of image jobs run on, as its maker lists it: the build's stamp, and the image's id
+/// The image a job that names none boots now (`runs-on: superci`: x64, the Ubuntu GitHub's `ubuntu-latest` is), as
+/// its maker names it: what a region must have for such jobs to start there.
+pub fn default_image() -> String {
+    superci_core::plane::image_pattern(&superci_core::plane::Config::new(String::new()).image_name, &superci_core::spec::Spec::default(), now_ms())
+}
+
+/// Its kind, as its maker lists it (`ubuntu26-full-x64`).
+pub fn default_kind() -> String { aws::image_flavor(&default_image()).to_string() }
+
+/// The kinds of image a job may ask for (see `aws::IMAGE_BUILDS`).
+pub fn image_kinds() -> Vec<&'static str> { aws::IMAGE_BUILDS.iter().map(|(k, _)| *k).collect() }
+
+/// The build of a kind of image that a copy is made of, as its maker lists it: the build's stamp, and the image's id
 /// in each region it is published in. This is how a copy learns its source from an account that can ask no other
-/// region.
-pub fn published_image<H: Http>(http: &H) -> Result<(String, Vec<(String, String)>)> {
-    let config = superci_core::plane::Config::new(String::new());
-    let flavor = aws::image_flavor(&config.image_name).to_string();
+/// region. The release the kind's pinned build came of (`aws::pinned_build`: a release is tagged a little before its
+/// images are made, the same day, so the one tagged last before the build on its day), under the build's own stamp,
+/// which names the copy as its maker's image is named; once it is no longer listed, the oldest newer one listed, as
+/// jobs take where the image is published (`aws::pick_image`); with none newer, the newest.
+pub fn published_image<H: Http>(http: &H, kind: &str) -> Result<(String, Vec<(String, String)>)> {
     let request = Request::new("GET", IMAGE_LIST).with_header("user-agent", "superci").with_header("accept", "application/vnd.github+json");
     let answer = futures::executor::block_on(http.send(request)).map_err(|e| format!("The list of runner images could not be read from GitHub: {e}"))?;
     if answer.status != 200 { return Err(format!("The list of runner images could not be read from GitHub (it answered {}).", answer.status)) }
     let releases: serde_json::Value = serde_json::from_slice(&answer.body).map_err(|e| format!("The list of runner images from GitHub could not be read: {e}"))?;
-    releases.as_array().into_iter().flatten().find_map(|r| {
-        let published = aws::published_images(r["body"].as_str()?, &flavor);
+    // (Newest first, as GitHub lists them.)
+    let listed: Vec<(String, Vec<(String, String)>)> = releases.as_array().into_iter().flatten().filter_map(|r| {
+        let published = aws::published_images(r["body"].as_str()?, kind);
         let tag = r["tag_name"].as_str()?;
         let stamp = tag.rsplit('-').next().unwrap_or(tag).to_string();
         (!published.is_empty() && stamp.len() >= 8 && stamp.bytes().all(|b| b.is_ascii_digit())).then_some((stamp, published))
-    }).ok_or_else(|| format!("The maker's list of runner images has no {flavor} image now. Name one yourself: --from=REGION:ami-…"))
+    }).collect();
+    let build = aws::pinned_build(kind).unwrap_or_default();
+    if let Some((_, published)) = listed.iter().find(|(stamp, _)| stamp.as_str() <= build && stamp.get(..8) == build.get(..8)) { return Ok((build.to_string(), published.clone())) }
+    let newer = listed.iter().rfind(|(stamp, _)| stamp.as_str() > build);
+    newer.or(listed.first()).cloned().ok_or_else(|| format!("The maker's list of runner images has no {kind} image now. Name one yourself: --from=REGION:ami-…"))
 }
 
-/// The name a copy of the image gets: the name its maker's images have, with the build's stamp, so that it is found
-/// as theirs are.
-pub fn copy_name(stamp: &str) -> String {
+/// The name a copy of a kind of image gets: the name its maker's images have, with the build's stamp, so that it is
+/// found as theirs are, and so that everyone who copies a build into a region asks for the one image.
+pub fn copy_name(kind: &str, stamp: &str) -> String {
     let config = superci_core::plane::Config::new(String::new());
-    format!("{}{stamp}", config.image_name.trim_end_matches('*'))
+    format!("{}{stamp}", config.image_name.replace(aws::image_flavor(&config.image_name), kind).trim_end_matches('*'))
 }
 
-/// The account's own copies of the image in a region (see `aws::copied_images`).
-pub fn copied_images(creds: &Credentials, region: &str) -> Result<Vec<aws::CopiedImage>> {
-    futures::executor::block_on(aws::copied_images(&Blocking::new(), region, creds, now_ms())).map_err(|e| format!("{region}: {e}"))
+/// The account's own copies of runner images in a region, of every kind (see `images::copies`).
+pub fn copied_images(creds: &Credentials, region: &str) -> Result<Vec<images::Copy>> {
+    futures::executor::block_on(images::copies(&Blocking::new(), region, creds, now_ms())).map_err(|e| format!("{region}: {e}"))
 }
 
-/// Where a copy of the image into a region would come from: the build's stamp, the region and the image there.
+/// Where a copy of a kind of image into a region would come from: the build's stamp, the region and the image there.
 /// From its maker's list, or (`from`) a region and an image named instead. Nothing is changed by asking.
-pub fn copy_source_for(region: &str, from: Option<(&str, &str)>) -> Result<(String, String, String)> {
+pub fn copy_source_for(region: &str, kind: &str, from: Option<(&str, &str)>) -> Result<(String, String, String)> {
     match from {
         Some((r, i)) => Ok((amz_stamp(), r.to_string(), i.to_string())),
         None => {
-            let (stamp, published) = published_image(&Blocking::new())?;
+            let (stamp, published) = published_image(&Blocking::new(), kind)?;
             let (r, i) = aws::copy_source(&published, region).ok_or("The image is published in no other region to copy it from.")?.clone();
             Ok((stamp, r, i))
         }
     }
 }
 
-/// Starts copying the image jobs run on into a region, from a source `copy_source_for` gave. The copy's id.
-pub fn copy_image_into(creds: &Credentials, region: &str, (stamp, from_region, from_image): &(String, String, String)) -> Result<String> {
-    futures::executor::block_on(aws::copy_image(&Blocking::new(), region, creds, from_region, from_image, &copy_name(stamp), now_ms())).map_err(|e| format!("{region}: {e}"))
+/// Starts copying a kind of image into a region, from a source `copy_source_for` gave: the copy's id (empty while EC2
+/// does not list it yet). Whoever asks for the same build there within ten minutes, from here or another computer,
+/// gets the one image (see `images::want`).
+pub fn copy_image_into(creds: &Credentials, region: &str, kind: &str, (stamp, from_region, from_image): &(String, String, String)) -> Result<String> {
+    Ok(match futures::executor::block_on(images::want(&Blocking::new(), region, creds, (from_region, from_image), &copy_name(kind, stamp), now_ms())).map_err(|e| format!("{region}: {e}"))? {
+        images::Wanted::There(c) | images::Wanted::Coming(c) => c.id,
+        images::Wanted::Asked(id) => id.unwrap_or_default(),
+    })
 }
 
-/// Removes the account's own copies of the image in a region, with their snapshots. How many.
-pub fn delete_copied_images(creds: &Credentials, region: &str) -> Result<usize> {
+/// Removes the account's own copies in a region, of every kind or of one, with their snapshots. How many, and how
+/// many are left for being made still (see `images::remove`).
+pub fn delete_copied_images(creds: &Credentials, region: &str, kind: Option<&str>) -> Result<(usize, usize)> {
     let http = Blocking::new();
-    let copies = futures::executor::block_on(aws::copied_images(&http, region, creds, now_ms())).map_err(|e| format!("{region}: {e}"))?;
-    for copy in &copies { futures::executor::block_on(aws::delete_copied_image(&http, region, creds, copy, now_ms())).map_err(|e| format!("{region}: {e}"))?; }
-    Ok(copies.len())
+    let copies: Vec<images::Copy> = copied_images(creds, region)?.into_iter().filter(|c| kind.is_none_or(|k| c.kind() == k)).collect();
+    let mut removed = 0;
+    for copy in &copies { removed += futures::executor::block_on(images::remove(&http, region, creds, copy, now_ms())).map_err(|e| format!("{region}: {e}"))? as usize; }
+    Ok((removed, copies.len() - removed))
 }
 
-/// The build an image is of, from the end of its name (`…-x64-20261006080949`); empty when it has none.
-pub fn build_of(name: &str) -> &str { name.rsplit('-').next().filter(|s| s.len() == 14 && s.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default() }
+pub use superci_core::aws::build_of;
 
-/// The build the account's copies hold, when its maker has a newer one out (the image is rebuilt every week or two,
-/// and a copy stays what it was): the newest build among the copies.
-pub fn behind<'a>(copies: &'a [aws::CopiedImage], newest: &str) -> Option<&'a str> {
-    let have = copies.iter().map(|c| build_of(&c.name)).filter(|b| !b.is_empty()).max()?;
+/// The build the account's copies of a kind hold, when its maker has a newer one out (the image is rebuilt every week
+/// or two, and a copy stays what it was): the newest build among the copies.
+pub fn behind<'a>(copies: &'a [images::Copy], kind: &str, newest: &str) -> Option<&'a str> {
+    let have = copies.iter().filter(|c| c.kind() == kind).map(|c| build_of(&c.name)).filter(|b| !b.is_empty()).max()?;
     (have < newest).then_some(have)
 }
 
@@ -565,26 +699,30 @@ pub fn build_day(stamp: &str) -> String {
     }
 }
 
-/// The newest build last read, and when.
-static NEWEST: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+/// The build to copy of each kind last read, and when.
+static NEWEST: std::sync::Mutex<Vec<(String, u64, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// The newest build its maker lists (asked at most every six hours: the list is GitHub's, read with no sign-in).
-pub fn newest_build() -> Option<String> {
+/// The build a copy of a kind is made of (see `published_image`), as its maker lists it (asked at most every six
+/// hours: the list is GitHub's, read with no sign-in).
+pub fn build_to_copy(kind: &str) -> Option<String> {
     let mut known = NEWEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, stamp)) = known.as_ref().filter(|(at, _)| now_ms() < at + 6 * 3_600_000) { let _ = at; return Some(stamp.clone()) }
-    let stamp = published_image(&Blocking::new()).ok()?.0;
-    *known = Some((now_ms(), stamp.clone()));
+    if let Some((_, _, stamp)) = known.iter().find(|(k, at, _)| k == kind && now_ms() < at + 6 * 3_600_000) { return Some(stamp.clone()) }
+    let stamp = published_image(&Blocking::new(), kind).ok()?.0;
+    known.retain(|(k, ..)| k != kind);
+    known.push((kind.to_string(), now_ms(), stamp.clone()));
     Some(stamp)
 }
 
-/// Removes the account's older copies in a region once a newer one is there (a copy that replaced them). How many.
-pub fn tidy_copies(creds: &Credentials, region: &str) -> Result<usize> {
+/// Removes the account's older copies of each kind in a region once a newer one of the kind is there (a copy that
+/// replaced them), a second copy of a name (two asked for at once: see `images::surplus`), and one AWS failed to make.
+/// The kind of each older one removed.
+pub fn tidy_copies(creds: &Credentials, region: &str) -> Result<Vec<String>> {
     let http = Blocking::new();
-    let copies = futures::executor::block_on(aws::copied_images(&http, region, creds, now_ms())).map_err(|e| format!("{region}: {e}"))?;
-    let Some(newest) = copies.iter().filter(|c| c.state == "available").map(|c| build_of(&c.name)).max().filter(|b| !b.is_empty()) else { return Ok(0) };
-    let older: Vec<&aws::CopiedImage> = copies.iter().filter(|c| { let b = build_of(&c.name); !b.is_empty() && b < newest }).collect();
-    for copy in &older { futures::executor::block_on(aws::delete_copied_image(&http, region, creds, copy, now_ms())).map_err(|e| format!("{region}: {e}"))?; }
-    Ok(older.len())
+    let copies = copied_images(creds, region)?;
+    let newest = |kind: &str| copies.iter().filter(|c| c.kind() == kind && c.state == "available").map(|c| build_of(&c.name)).filter(|b| !b.is_empty()).max();
+    let older: Vec<&images::Copy> = copies.iter().filter(|c| { let b = build_of(&c.name); !b.is_empty() && newest(c.kind()).is_some_and(|n| b < n) }).collect();
+    for copy in older.iter().chain(&images::surplus(&copies)).chain(&copies.iter().filter(|c| !c.live()).collect::<Vec<_>>()) { futures::executor::block_on(images::remove(&http, region, creds, copy, now_ms())).map_err(|e| format!("{region}: {e}"))?; }
+    Ok(older.iter().map(|c| c.kind().to_string()).collect())
 }
 
 /// A stamp of now, as the maker's builds have them (20261006080949).
@@ -945,29 +1083,137 @@ mod answers {
     #[test]
     fn a_low_limit_is_not_known_without_the_on_demand_limit_where_spot_is_refused_and_no_region_is_no_answer() {
         let refused = aws::Refusal { action: "ec2:RunInstances".into(), by: aws::By::Identity, policy: String::new() };
-        let look = Look { regions: vec![], asked_in: Some("us-east-1".into()), spot: Some(Answer::Refused(refused)), on_demand: None, spot_cpus: Some(5), on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
+        let look = Look { regions: vec![], not_enabled: vec![], asked_in: Some("us-east-1".into()), spot: Some(Answer::Refused(refused)), on_demand: None, spot_cpus: Some(5), on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
         assert_eq!((look.low_limit(), look.unanswered()), (None, None));
     }
 
     /// The maker's list of builds: not JSON, or with no build of the image, is said as that; a build without its
     /// notes or its tag is passed over.
     #[test]
-    fn the_makers_list_is_read_for_the_newest_build_of_the_image() {
+    fn the_makers_list_is_read_for_the_build_to_copy_of_the_image() {
         let listed = |status: u16, body: &str| Replay::of(&serde_json::json!({ "method": "GET", "url": IMAGE_LIST, "target": "", "asked": "", "status": status, "answer": body }).to_string());
-        assert!(published_image(&listed(200, "not json")).unwrap_err().starts_with("The list of runner images from GitHub could not be read"));
-        assert!(published_image(&listed(200, "[]")).unwrap_err().starts_with("The maker's list of runner images has no ubuntu24-full-x64 image now"));
-        assert_eq!(published_image(&listed(200, &releases("us-east-1"))).unwrap(), ("20261006080949".to_string(), vec![("us-east-1".to_string(), "ami-0123456789abcdef0".to_string())]));
+        assert!(published_image(&listed(200, "not json"), "ubuntu24-full-x64").unwrap_err().starts_with("The list of runner images from GitHub could not be read"));
+        assert!(published_image(&listed(200, "[]"), "ubuntu24-full-x64").unwrap_err().starts_with("The maker's list of runner images has no ubuntu24-full-x64 image now"));
+        assert_eq!(published_image(&listed(200, &releases("us-east-1")), "ubuntu24-full-x64").unwrap(), ("20261006080949".to_string(), vec![("us-east-1".to_string(), "ami-0123456789abcdef0".to_string())]));
+        // The release the pinned build came of, not a newer one (a copy of it is named as its maker names that build);
+        // once it is no longer listed, the oldest newer one. Each kind by its own build: Ubuntu 24.04 for arm64 is
+        // pinned to the next day's.
+        let release = |stamp: &str, ami: &str| serde_json::json!({ "tag_name": format!("linux-{stamp}"), "body": format!("### `ubuntu24-full-x64`\n| Region | AMI |\n| --- | --- |\n| eu-west-1 | `{ami}` |\n") });
+        let (pinned, newer, newest) = (aws::IMAGE_RELEASE.to_string(), "20261127000000".to_string(), "29991231235959".to_string());
+        let of = |list: Vec<serde_json::Value>| published_image(&listed(200, &serde_json::Value::from(list).to_string()), "ubuntu24-full-x64").unwrap().0;
+        assert_eq!(of(vec![release(&newest, "ami-0000000000000000c"), release(&pinned, "ami-0000000000000000a"), release("20250101000000", "ami-0000000000000000d")]), aws::pinned_build("ubuntu24-full-x64").unwrap());
+        let arm = |stamp: &str, ami: &str| serde_json::json!({ "tag_name": format!("linux-{stamp}"), "body": format!("### `ubuntu24-full-arm64`\n| Region | AMI |\n| --- | --- |\n| eu-west-1 | `{ami}` |\n") });
+        let arms = serde_json::Value::from(vec![arm("20261126074500", "ami-0000000000000000f"), arm(&pinned, "ami-0000000000000000e")]).to_string();
+        assert_eq!(published_image(&listed(200, &arms), "ubuntu24-full-arm64").unwrap(), (aws::pinned_build("ubuntu24-full-arm64").unwrap().to_string(), vec![("eu-west-1".to_string(), "ami-0000000000000000f".to_string())]));
+        assert_eq!(copy_name("ubuntu26-full-arm64", aws::pinned_build("ubuntu26-full-arm64").unwrap()), format!("runs-on-v2.2-ubuntu26-full-arm64-{}", aws::pinned_build("ubuntu26-full-arm64").unwrap()));
+        assert_eq!(of(vec![release(&newest, "ami-0000000000000000c"), release(&newer, "ami-0000000000000000b"), release("20250101000000", "ami-0000000000000000d")]), newer);
         // Published only where the copy would go: nowhere to copy it from.
-        with(&clouds::serve(|_, _, _| answer(200, &releases("us-east-1"))), || assert_eq!(copy_source_for("us-east-1", None).unwrap_err(), "The image is published in no other region to copy it from."));
+        with(&clouds::serve(|_, _, _| answer(200, &releases("us-east-1"))), || assert_eq!(copy_source_for("us-east-1", "ubuntu24-full-x64", None).unwrap_err(), "The image is published in no other region to copy it from."));
+    }
+
+    /// A region's runner images seen to as it is set up: nothing where its maker publishes the kind jobs boot and the
+    /// account has no copies; the kind jobs boot where it is not published; the pinned build of each kind it holds an
+    /// older copy of (and nothing of one at the pinned build). What AWS refuses is said.
+    #[test]
+    fn a_regions_images_are_copied_in_as_it_is_set_up() {
+        use std::sync::{Arc, Mutex};
+        let (x64, arm) = (aws::pinned_build("ubuntu26-full-x64").unwrap(), aws::pinned_build("ubuntu26-full-arm64").unwrap());
+        let table = |kind: &str, ami: &str| format!("### `{kind}`\n| Region | AMI |\n| --- | --- |\n| eu-west-1 | `{ami}` |\n");
+        let list = serde_json::json!([{ "tag_name": format!("linux-{}", aws::IMAGE_RELEASE), "body": format!("{}{}{}", table("ubuntu26-full-x64", "ami-0000000000000000a"), table("ubuntu26-full-arm64", "ami-0000000000000000b"), table("ubuntu24-full-x64", "ami-0000000000000000c")) }]).to_string();
+        let item = |id: &str, name: &str| format!("<item><imageId>{id}</imageId><imageState>available</imageState><creationDate>2026-11-25T10:55:00.000Z</creationDate><name>{name}</name></item>");
+        // (The account's copies there, what its maker publishes there, and what each copy asked for was named.)
+        let at = |copies: String, published: &'static str, fail: Option<&'static str>| {
+            let asked = Arc::new(Mutex::new(vec![]));
+            let (kept, list) = (asked.clone(), list.clone());
+            let url = clouds::serve_aws(move |what, body| {
+                let body = String::from_utf8_lossy(body).to_string();
+                if fail.is_some_and(|f| body.contains(f)) { return aws_error("query:InternalError") }
+                match what {
+                    w if w.starts_with("GET /api.github.com/repos/runs-on/runner-images-for-aws/releases") => answer(200, &list),
+                    "DescribeImages" if body.contains("tag%3Asuperci") => answer(200, &format!("<DescribeImagesResponse><imagesSet>{copies}</imagesSet></DescribeImagesResponse>")),
+                    "DescribeImages" => answer(200, &format!("<DescribeImagesResponse><imagesSet>{published}</imagesSet></DescribeImagesResponse>")),
+                    "CopyImage" => { kept.lock().unwrap().push(body.split('&').find_map(|kv| kv.strip_prefix("Name=")).unwrap_or_default().to_string()); answer(200, "<CopyImageResponse><imageId>ami-0c00000000000000a</imageId></CopyImageResponse>") }
+                    other => panic!("{other}"),
+                }
+            });
+            (url, asked)
+        };
+        let published = "<item><imageId>ami-0123456789abcdef0</imageId><imageState>available</imageState><creationDate>2026-11-25T10:55:00.000Z</creationDate><name>runs-on-v2.2-ubuntu26-full-x64-20261125104817</name></item>";
+        // Published there, no copies: nothing to copy.
+        let (url, asked) = at(String::new(), published, None);
+        with(&url, || assert_eq!(copy_images_in(&creds(), "eu-west-1").unwrap(), Vec::<String>::new()));
+        assert!(asked.lock().unwrap().is_empty());
+        // Not published: the kind jobs boot, of its pinned build, from the nearest region it is in.
+        let (url, asked) = at(String::new(), "", None);
+        with(&url, || { assert_eq!(copy_images_in(&creds(), "eu-north-1").unwrap(), [default_kind()]); images_in(&creds(), "eu-north-1") });
+        assert_eq!(asked.lock().unwrap()[0], format!("runs-on-v2.2-ubuntu26-full-x64-{x64}"));
+        // A copy of the kind jobs boot at its pinned build, and one of arm64 of an older build: arm64's pinned build.
+        // (Two older arm64 builds there are one kind to see to.)
+        let (url, asked) = at(format!("{}{}{}", item("ami-0c000000000000001", &format!("runs-on-v2.2-ubuntu26-full-x64-{x64}")), item("ami-0c000000000000002", "runs-on-v2.2-ubuntu26-full-arm64-20261001000000"), item("ami-0c000000000000003", "runs-on-v2.2-ubuntu26-full-arm64-20260901000000")), "", None);
+        with(&url, || assert_eq!(copy_images_in(&creds(), "eu-north-1").unwrap(), ["ubuntu26-full-arm64"]));
+        assert_eq!(asked.lock().unwrap().as_slice(), [format!("runs-on-v2.2-ubuntu26-full-arm64-{arm}")]);
+        // A region set up by 0.20.5: its copy of Ubuntu 24.04, the kind jobs booted then, of an older build (tagged as
+        // the image alone, its snapshot not). An update keeps that kind, at the build this version boots, and copies
+        // in the kind jobs boot now; the old copy stays until the new one is there.
+        let (url, asked) = at(item("ami-0c000000000000024", "runs-on-v2.2-ubuntu24-full-x64-20261006080949"), "", None);
+        with(&url, || assert_eq!(copy_images_in(&creds(), "eu-north-1").unwrap(), ["ubuntu24-full-x64".to_string(), default_kind()]));
+        assert_eq!(asked.lock().unwrap().as_slice(), [format!("runs-on-v2.2-ubuntu24-full-x64-{}", aws::pinned_build("ubuntu24-full-x64").unwrap()), format!("runs-on-v2.2-ubuntu26-full-x64-{x64}")]);
+        // A copy asked for of a build there already: that copy, and nothing copied.
+        let (url, asked) = at(item("ami-0c000000000000001", &format!("runs-on-v2.2-ubuntu26-full-x64-{x64}")), "", None);
+        with(&url, || assert_eq!(copy_image_into(&creds(), "eu-north-1", "ubuntu26-full-x64", &(x64.to_string(), "eu-west-1".to_string(), "ami-0000000000000000a".to_string())).unwrap(), "ami-0c000000000000001"));
+        assert!(asked.lock().unwrap().is_empty());
+        // What AWS refuses: listing the copies, finding the maker's, copying. Said, with the region.
+        for failing in ["tag%3Asuperci", "Filter.1.Value.1=runs-on", "Action=CopyImage"] {
+            let (url, _) = at(String::new(), "", Some(failing));
+            with(&url, || { assert!(copy_images_in(&creds(), "eu-north-1").unwrap_err().starts_with("eu-north-1: InternalError"), "{failing}"); images_in(&creds(), "eu-north-1") });
+        }
     }
 
     /// The newest build: not known while GitHub does not answer; once read, kept for six hours.
     #[test]
-    fn the_newest_build_is_kept_once_read() {
-        *NEWEST.lock().unwrap() = None;
-        with(&clouds::closed(), || assert_eq!(newest_build(), None));
-        with(&clouds::serve(|_, _, _| answer(200, &releases("eu-west-1"))), || assert_eq!(newest_build().as_deref(), Some("20261006080949")));
-        with(&clouds::closed(), || assert_eq!(newest_build().as_deref(), Some("20261006080949")));
+    fn the_build_to_copy_is_kept_once_read() {
+        NEWEST.lock().unwrap().clear();
+        with(&clouds::closed(), || assert_eq!(build_to_copy("ubuntu24-full-x64"), None));
+        with(&clouds::serve(|_, _, _| answer(200, &releases("eu-west-1"))), || assert_eq!(build_to_copy("ubuntu24-full-x64").as_deref(), Some("20261006080949")));
+        // (Each kind's own: another kind's is not known from it.)
+        with(&clouds::closed(), || assert_eq!((build_to_copy("ubuntu24-full-x64").as_deref(), build_to_copy("ubuntu26-full-arm64")), (Some("20261006080949"), None)));
+        // Six hours on it is read again: not known while GitHub does not answer.
+        NEWEST.lock().unwrap()[0].1 = now_ms() - 6 * 3_600_000;
+        with(&clouds::closed(), || assert_eq!(build_to_copy("ubuntu24-full-x64"), None));
+    }
+
+    /// Once a newer build of a kind is there, the older copies of it go (0.20.5's among them), with their snapshots
+    /// (theirs untagged, so removed with the image); so do a second copy of a name and one AWS failed to make. One
+    /// still being made, and the newest, stay.
+    #[test]
+    fn older_copies_go_once_the_new_one_is_there() {
+        use std::sync::{Arc, Mutex};
+        let pinned = aws::pinned_build("ubuntu24-full-x64").unwrap();
+        let item = |id: &str, name: &str, state: &str, at: &str| format!("<item><imageId>{id}</imageId><imageState>{state}</imageState><creationDate>{at}</creationDate><name>{name}</name></item>");
+        let listed = format!("<DescribeImagesResponse><imagesSet>{}{}{}{}{}</imagesSet></DescribeImagesResponse>",
+            item("ami-0c000000000000001", "runs-on-v2.2-ubuntu24-full-x64-20261006080949", "available", "2026-10-07T10:00:00.000Z"),
+            item("ami-0c000000000000002", &format!("runs-on-v2.2-ubuntu24-full-x64-{pinned}"), "available", "2026-11-26T10:00:00.000Z"),
+            item("ami-0c000000000000003", &format!("runs-on-v2.2-ubuntu24-full-x64-{pinned}"), "available", "2026-11-26T11:00:00.000Z"),
+            item("ami-0c000000000000004", "runs-on-v2.2-ubuntu26-full-arm64-20261001000000", "failed", "2026-10-02T10:00:00.000Z"),
+            item("ami-0c000000000000005", "runs-on-v2.2-ubuntu26-full-x64-20261001000000", "pending", "2026-10-02T10:00:00.000Z"));
+        let removed = Arc::new(Mutex::new(vec![]));
+        let kept = removed.clone();
+        let at = clouds::serve_aws(move |what, body| {
+            let body = String::from_utf8_lossy(body).to_string();
+            match what {
+                "DescribeImages" => answer(200, &listed),
+                "DeregisterImage" => {
+                    assert!(body.contains("DeleteAssociatedSnapshots=true"), "{body}");
+                    kept.lock().unwrap().push(body.split('&').find_map(|kv| kv.strip_prefix("ImageId=")).unwrap_or_default().to_string());
+                    answer(200, "<DeregisterImageResponse><return>true</return></DeregisterImageResponse>")
+                }
+                other => panic!("{other}"),
+            }
+        });
+        with(&at, || assert_eq!(tidy_copies(&creds(), "eu-west-1").unwrap(), ["ubuntu24-full-x64"]));
+        let mut gone = removed.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, ["ami-0c000000000000001", "ami-0c000000000000003", "ami-0c000000000000004"]);
     }
 
     #[test]
@@ -975,7 +1221,7 @@ mod answers {
         let listed = "<DescribeImagesResponse><imagesSet><item><imageId>ami-0123456789abcdef0</imageId><name>runs-on-v2.2-ubuntu24-full-x64-20261006080949</name><imageState>available</imageState></item></imagesSet></DescribeImagesResponse>";
         for failing in ["DescribeImages", "DeregisterImage"] {
             let at = clouds::serve_aws(move |what, _| if what == failing { aws_error("query:InternalError") } else { answer(200, listed) });
-            with(&at, || assert!(delete_copied_images(&creds(), "eu-west-1").unwrap_err().starts_with("eu-west-1: InternalError"), "{failing}"));
+            with(&at, || assert!(delete_copied_images(&creds(), "eu-west-1", None).unwrap_err().starts_with("eu-west-1: InternalError"), "{failing}"));
         }
         let at = clouds::serve_aws(|_, _| aws_error("query:InternalError"));
         with(&at, || assert!(tidy_copies(&creds(), "eu-west-1").unwrap_err().starts_with("eu-west-1: InternalError")));
@@ -996,7 +1242,7 @@ mod look_tests {
     fn a_look_aws_did_not_answer_is_not_taken_for_an_account_with_nothing_refused() {
         // As AWS answered every region once the sign-in's credentials were over (13 October 2026).
         let said = "RequestExpired: Request has expired.";
-        let look = Look { regions: superci_core::page::REGIONS.iter().map(|r| (r.to_string(), Answer::Unknown(said.into()))).collect(), asked_in: None, spot: None, on_demand: None, spot_cpus: None, on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
+        let look = Look { regions: superci_core::page::REGIONS.iter().map(|r| (r.to_string(), Answer::Unknown(said.into()))).collect(), not_enabled: vec![], asked_in: None, spot: None, on_demand: None, spot_cpus: None, on_demand_cpus: None, images: vec![], organization_id: None, management_account: None };
         assert_eq!((look.kind(), look.unanswered()), (Kind::Unanswered, Some(said)));
         assert!(look.allowed_regions().is_empty());
         // That answer, and the one other services give, mean the credentials are over; a refusal does not.
@@ -1008,13 +1254,17 @@ mod look_tests {
 
     #[test]
     fn a_copy_of_an_older_build_is_known_as_behind() {
-        let copy = |name: &str, state: &str| aws::CopiedImage { id: "ami-00000000000000001".into(), name: name.into(), state: state.into(), snapshots: vec![] };
+        let copy = |name: &str, state: &str| images::Copy { id: "ami-00000000000000001".into(), name: name.into(), state: state.into(), snapshots: vec![], created_ms: 0, launched_ms: None };
+        let behind = |copies: &[images::Copy], newest: &str| behind(copies, "ubuntu24-full-x64", newest).map(str::to_string);
         assert_eq!((build_of("runs-on-v2.2-ubuntu24-full-x64-20261006080949"), build_of("runs-on-v2.2-ubuntu24-full-x64"), build_of("")), ("20261006080949", "", ""));
         let copies = [copy("runs-on-v2.2-ubuntu24-full-x64-20261006080949", "available")];
         // A newer build is out: the copy is behind, by the build it holds. The same build, or none known: it is not.
-        assert_eq!((behind(&copies, "20261013070000"), behind(&copies, "20261006080949"), behind(&copies, ""), behind(&[], "20261013070000")), (Some("20261006080949"), None, None, None));
+        assert_eq!((behind(&copies, "20261013070000"), behind(&copies, "20261006080949"), behind(&copies, ""), behind(&[], "20261013070000")), (Some("20261006080949".to_string()), None, None, None));
         // With the newer one already being copied in, the account holds that build.
         assert_eq!(behind(&[copies[0].clone(), copy("runs-on-v2.2-ubuntu24-full-x64-20261013070000", "pending")], "20261013070000"), None);
+        // Each kind by its own copies: a newer copy of another kind is not this kind's.
+        let kinds = [copies[0].clone(), copy("runs-on-v2.2-ubuntu24-full-arm64-20261013070000", "available")];
+        assert_eq!((behind(&kinds, "20261013070000"), super::behind(&kinds, "ubuntu24-full-arm64", "20261013070000"), super::behind(&kinds, "ubuntu26-full-x64", "20261013070000")), (Some("20261006080949".to_string()), None, None));
         assert_eq!((build_day("20261006080949"), build_day("20261113"), build_day("soon")), ("6 October 2026".to_string(), "13 November 2026".to_string(), "soon".to_string()));
     }
 
@@ -1100,21 +1350,54 @@ mod look_tests {
         ]);
     }
 
+    /// The same account having turned Spain on (a region AWS keeps off until the account's owner turns it on), and
+    /// not Milan: the regions asked about are the ones AWS lists for it, Spain in its place among them, where the
+    /// runner image is to be copied in; Milan is said as not turned on, and nothing is asked there.
+    #[test]
+    fn the_regions_asked_about_are_the_ones_aws_lists_for_the_account() {
+        let classic = include_str!("../fixtures/aws/classic/look.jsonl");
+        // (Spain answering as Stockholm did: the account's to use, with no runner image published there. AWS's list cut
+        // to the regions recorded, in no order of SuperCI's.)
+        let spain: String = classic.lines().filter(|l| l.contains("https://ec2.eu-north-1.amazonaws.com/")).map(|l| l.replace("eu-north-1", "eu-south-2") + "\n").collect();
+        let item = |name: &str, status: &str| format!("<item><regionName>{name}</regionName><regionEndpoint>ec2.{name}.amazonaws.com</regionEndpoint><optInStatus>{status}</optInStatus></item>");
+        let listed: String = superci_core::page::REGIONS.iter().rev().map(|r| item(r, "opt-in-not-required")).chain([item("eu-south-2", "opted-in"), item("eu-south-1", "not-opted-in")]).collect();
+        let answer = format!(r#"<?xml version="1.0" encoding="UTF-8"?><DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>00000000-0000-4000-8000-000000000000</requestId><regionInfo>{listed}</regionInfo></DescribeRegionsResponse>"#);
+        let regions = serde_json::json!({ "method": "POST", "url": "https://ec2.us-east-1.amazonaws.com/", "target": "", "asked": "Action=DescribeRegions&Version=2016-11-15&AllRegions=true", "status": 200, "answer": answer });
+        let l = look(format!("{classic}\n{spain}{regions}\n").leak());
+        assert_eq!(l.regions.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["us-east-1", "us-east-2", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-central-1", "eu-north-1", "eu-south-2", "ap-south-1", "ap-northeast-1", "ap-southeast-1", "ap-southeast-2"]);
+        assert_eq!((l.not_enabled.as_slice(), l.kind(), l.allowed_regions().len()), (&["eu-south-1".to_string()][..], Kind::Open, 13));
+        assert_eq!(l.regions_without_image(), ["ca-central-1", "eu-north-1", "eu-south-2"]);
+        assert_eq!(&l.offered()[6..10], ["eu-central-1", "eu-north-1", "eu-south-1", "eu-south-2"]);
+        let said = crate::commands::aws_look_lines("111111111111", "arn:aws:iam::111111111111:root", &l);
+        assert!(said.contains(&"              not turned on in this account: eu-south-1 (AWS's console: Account → AWS Regions)".to_string()), "{said:#?}");
+    }
+
+    /// AWS's list of regions as a real account answered it (29 November 2026, Spain turned on): split into the ones it
+    /// has turned on and the ones it has not, each region it lists named by SuperCI.
+    #[test]
+    fn a_real_accounts_list_of_regions_is_split_into_the_ones_it_has_turned_on_and_the_others() {
+        let listed = futures::executor::block_on(aws::regions(&Replay::of(include_str!("../fixtures/aws/regions/describe-regions.jsonl")), &creds(), 0)).unwrap();
+        let (on, off) = account_regions(&listed);
+        assert_eq!(on, ["us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "sa-east-1", "eu-west-1", "eu-west-2", "eu-west-3", "eu-central-1", "eu-north-1", "eu-south-2", "ap-south-1", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-southeast-1", "ap-southeast-2"]);
+        assert_eq!(off, ["ca-west-1", "mx-central-1", "eu-central-2", "eu-south-1", "il-central-1", "me-south-1", "me-central-1", "af-south-1", "ap-south-2", "ap-east-1", "ap-east-2", "ap-southeast-3", "ap-southeast-4", "ap-southeast-5", "ap-southeast-6", "ap-southeast-7"]);
+        assert!(listed.iter().all(|(r, _)| superci_core::page::AWS_REGIONS.iter().any(|n| n.id == r)), "{listed:?}");
+    }
+
     /// The image maker's public list as GitHub served it on 12 October 2026: the newest build of the image jobs run
     /// on, with its id in each of the eleven regions it is published in.
     #[test]
     fn the_image_to_copy_is_read_from_its_makers_public_list() {
         let github = Replay::of(include_str!("../fixtures/aws/public/image-list.jsonl"));
-        let (stamp, published) = published_image(&github).unwrap();
+        let (stamp, published) = published_image(&github, "ubuntu24-full-x64").unwrap();
         assert_eq!(stamp, "20261006080844");
         assert_eq!(published.len(), 11);
         assert!(published.contains(&("eu-west-1".to_string(), "ami-0b8d70b1c8eb9af4a".to_string())) && !published.iter().any(|(r, _)| r == "eu-north-1" || r == "ca-central-1"));
         // Stockholm's copy comes from Ireland, Canada's from N. Virginia; the copy is named as the maker's are.
         assert_eq!(aws::copy_source(&published, "eu-north-1"), Some(&("eu-west-1".to_string(), "ami-0b8d70b1c8eb9af4a".to_string())));
         assert_eq!(aws::copy_source(&published, "ca-central-1").map(|(r, _)| r.as_str()), Some("us-east-1"));
-        assert_eq!(copy_name(&stamp), "runs-on-v2.2-ubuntu24-full-x64-20261006080844");
+        assert_eq!(copy_name("ubuntu24-full-x64", &stamp), "runs-on-v2.2-ubuntu24-full-x64-20261006080844");
         // GitHub not answering, or answering something else, is said; nothing is guessed.
-        assert!(published_image(&Replay::of("")).unwrap_err().starts_with("The list of runner images could not be read from GitHub (it answered 599)"));
+        assert!(published_image(&Replay::of(""), "ubuntu24-full-x64").unwrap_err().starts_with("The list of runner images could not be read from GitHub (it answered 599)"));
     }
 
     /// What the project answered to further questions, each as AWS worded it.

@@ -80,16 +80,8 @@ fn fixture(name: &str) -> Value {
 }
 
 pub(crate) fn iso(ms: u64) -> String {
-    let (secs, days) = (ms / 1000, ms / 86_400_000);
-    // (Days since 1970 to a date: Howard Hinnant's civil_from_days.)
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let secs = ms / 1000;
+    let (y, m, d) = superci_core::plane::civil((ms / 86_400_000) as i64);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600 % 24, secs / 60 % 60, secs % 60)
 }
 
@@ -414,7 +406,8 @@ impl GitHub {
         if let (Some(h), Some(aws)) = (url.host_str().filter(|h| h.ends_with(".amazonaws.com")), self.aws.lock().unwrap().clone()) {
             let _ = h;
             let target = r.header("x-amz-target").unwrap_or_default().to_string();
-            let (status, headers, answer) = aws.handle_full(&r.method, &r.url, &target, &String::from_utf8_lossy(&r.body));
+            let who = crate::who(r.header("authorization").unwrap_or_default());
+            let (status, headers, answer) = crate::as_caller(who, || aws.handle_full(&r.method, &r.url, &target, &String::from_utf8_lossy(&r.body)));
             let mut res = Response::new(status, if answer.starts_with('<') { "text/xml" } else { "application/x-amz-json-1.1" }, answer);
             for (k, v) in headers { res = res.with_header(&k, &v) }
             return Some(res)

@@ -1,10 +1,17 @@
 name: Test
 
-# Builds everything the program carries inside it and the program, and runs the tests, on every push and pull request.
+# Builds the program and runs the tests and sweeps on every pull request and push to main.
+# By hand (Actions → Test), `only` runs the tests named by a nextest filter.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: A nextest filter (test(=name) | test(=other)); empty, every test and sweep
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -66,7 +73,7 @@ jobs:
           tool: cargo-zigbuild,cargo-nextest
       - name: worker-build
         if: steps.programs.outputs.cache-hit != 'true'
-        run: cargo install --locked worker-build --version 0.8.7
+        run: cargo install --locked worker-build@0.8.7
       - name: Build
         if: steps.programs.outputs.cache-hit != 'true'
         run: ./build.sh
@@ -140,17 +147,65 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tests
+      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
+      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
+      - name: Public resolvers
+        run: |
+          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
+          sudo systemctl restart systemd-resolved
+          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
       # (The layer store's tests make EROFS files as the converter does, and serve them as root.)
       - name: mkfs.erofs
-        run: sudo apt-get install -y -qq erofs-utils >/dev/null
+        run: sudo sh crates/layers/e2e/apt-mirrors.sh && sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq erofs-utils >/dev/null
       - name: Part ${{ matrix.part }} of the tests
-        run: cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --partition count:${{ matrix.part }}/4 --no-fail-fast
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -- --profile ci --partition count:${{ matrix.part }}/4 --no-fail-fast
+          if [ -n "$ONLY" ]; then set -- "$@" -E "$ONLY"; fi
+          cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite "$@"
+      # (Each test's time, for Coverage's parts: see `times`.)
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.only == ''
+        with:
+          name: junit-${{ matrix.part }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
+  # Each test's time from this run, over the last kept, kept for the Coverage workflow to deal its parts by (newest
+  # first, `.github/test-times.json` where none is kept): the parts stay of about the same length as tests come and go.
+  times:
+    needs: test
+    if: always() && needs.test.result != 'skipped' && inputs.only == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache/restore@v4
+        with:
+          path: test-times.json
+          key: test-times-${{ github.run_id }}
+          restore-keys: test-times-
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          path: junit
+      - name: Each test's time
+        run: |
+          [ -f test-times.json ] || cp .github/test-times.json test-times.json
+          python3 .github/test-times.py merge test-times.json junit/*/junit.xml > merged.json && mv merged.json test-times.json
+      - uses: actions/cache/save@v4
+        with:
+          path: test-times.json
+          key: test-times-${{ github.run_id }}
 
   # Each sweep again with each of its calls and store operations failing in turn, and the core's control plane tests
   # likewise (in process): six machines side by side, each making every sweep's n-th fault from its own (a sweep can
   # take longer than all the others together, so its faults are shared out, not the sweeps).
   sweeps:
     needs: build
+    if: github.event_name != 'workflow_dispatch' || inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -168,8 +223,35 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tests
+      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
+      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
+      - name: Public resolvers
+        run: |
+          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
+          sudo systemctl restart systemd-resolved
+          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
       - name: Slice ${{ matrix.part }} of every sweep's faults
         run: cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast -E 'binary(~sweep_) | test(~holds_with_each_call_and_store_operation_failing) | (package(superci-core) & binary(=plane) & test(every_test_here))'
+
+  tote-services:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Billing collector tests
+        working-directory: billing
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+          .venv/bin/python -m unittest discover
+      - name: GCP launcher tests
+        working-directory: launchers/gcp
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+          .venv/bin/pytest -q
 
   # superci-layers against containerd's own conformance suites for snapshotters and content stores (as root: the
   # snapshotter suite mounts overlays), directly and through containerd's metadata layer.
@@ -217,9 +299,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: superci-layers
         run: cargo build -p superci-layers
+      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
+      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
+      - name: Public resolvers
+        run: |
+          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
+          sudo systemctl restart systemd-resolved
+          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
       - name: Docker ${{ matrix.docker }} with containerd ${{ matrix.containerd }}
         run: |
-          docker build -q --build-arg DOCKER='${{ matrix.docker }}' --build-arg CONTAINERD='${{ matrix.containerd }}' -t e2e crates/layers/e2e
+          docker build --progress=plain --build-arg DOCKER='${{ matrix.docker }}' --build-arg CONTAINERD='${{ matrix.containerd }}' -t e2e crates/layers/e2e
           docker volume create e2e-lib
           docker run --rm --privileged -e IMAGES=mirror.gcr.io/library -v "$PWD/target/debug/superci-layers:/superci-layers:ro" -v e2e-lib:/var/lib e2e
       # One job failed: the rest of the run is cancelled, so a failure is known at once.

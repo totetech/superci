@@ -173,6 +173,8 @@ pages! {
     the_workflows_page_holds_with_each_call_and_store_operation_failing: "the workflows page", none, "/?p=workflows&fragment=1", "Workflows";
     the_runs_page_holds_with_each_call_and_store_operation_failing: "the runs page", with_run, "/?p=runs&fragment=1", "Runs";
     the_jobs_page_holds_with_each_call_and_store_operation_failing: "the jobs page", with_run, "/?p=jobs&fragment=1", "Jobs";
+    a_filtered_runs_page_holds_with_each_call_and_store_operation_failing: "a filtered runs page", with_run, "/?p=runs&filter=status%3Apassed&fragment=1", "Runs";
+    a_filtered_jobs_page_holds_with_each_call_and_store_operation_failing: "a filtered jobs page", with_run, "/?p=jobs&filter=status%3Apassed&after=1&fragment=1", "Jobs";
     the_control_planes_page_holds_with_each_call_and_store_operation_failing: "the control planes page", none, "/?p=planes&fragment=1", "Control plane";
     the_settings_page_holds_with_each_call_and_store_operation_failing: "the settings page", none, "/?p=settings&fragment=1", "Settings";
     the_changelog_holds_with_each_call_and_store_operation_failing: "the changelog", none, "/?p=changes&fragment=1", "Changelog";
@@ -224,7 +226,6 @@ fn anything(_: &Served) -> bool { true }
 forms! {
     the_longest_job_set_holds_with_each_call_and_store_operation_failing: "the longest job", none, "/routing", &[("action", "max_hours"), ("max_hours", "3")], |s| setting(s, "ROUTING").is_some_and(|r| r.contains("180"));
     a_monthly_limit_set_holds_with_each_call_and_store_operation_failing: "a monthly limit", none, "/routing", &[("action", "monthly_usd"), ("usd", "5")], |s| setting(s, "ROUTING").is_some_and(|r| r.contains("monthly_usd"));
-    a_repository_rule_added_holds_with_each_call_and_store_operation_failing: "a repository rule", none, "/routing", &[("action", "add"), ("repo", "acme/app"), ("cloud", "aws")], |s| setting(s, "ROUTING").is_some_and(|r| r.contains("acme/app"));
     a_provider_taken_out_holds_with_each_call_and_store_operation_failing: "a provider taken out", none, "/routing", &[("action", "take_out"), ("cloud", "aws"), ("current", "aws,aws-on-demand,cloudflare")], anything;
     a_public_repository_allowed_holds_with_each_call_and_store_operation_failing: "a public repository", none, "/routing", &[("action", "public_add"), ("repo", "acme/site")], anything;
     a_secret_added_holds_with_each_call_and_store_operation_failing: "a secret added", none, "/secrets/add", &[("name", "NPM_TOKEN"), ("value", "abc")], anything;

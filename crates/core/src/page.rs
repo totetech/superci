@@ -11,7 +11,7 @@ const STYLE: &str = r#":root{color-scheme:light;--bg:#f2f1ed;--bg-deep:#e9e8e3;-
 --rule:rgba(16,20,28,.12);--rule-soft:rgba(16,20,28,.07);--accent:#0071e3;--accent-hover:#0062c4;--accent-soft:#e6f0fd;--open:#e0680a;--open-ink:#b44f00;--open-soft:#fbead9;
 --good:#1f8a4c;--good-fill:#2fb35f;--good-soft:#e3f5ea;--bad:#c8321f;--bad-fill:#e5442f;--bad-soft:#fde9e6;--pick-last:#eaf2fd;--sk:#ecebe6;--sk-hi:rgba(255,255,255,.65);
 --shadow:0 1px 2px rgba(16,20,28,.05),0 14px 34px rgba(16,20,28,.07);
---sans:"SF Pro Display",-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;
+--sans:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Helvetica,Arial,sans-serif;
 --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0b0b0c;--bg-deep:#050506;--card:#141415;--card-2:#1c1c1e;--ink:#f5f5f7;--muted:#a1a1a6;--faint:#8e8e93;
 --rule:rgba(255,255,255,.15);--rule-soft:rgba(255,255,255,.09);--accent:#2997ff;--accent-hover:#52abff;--accent-soft:rgba(41,151,255,.16);--open:#ff9f0a;--open-ink:#ffb340;--open-soft:rgba(255,159,10,.15);
@@ -282,7 +282,6 @@ a.prompt-modal-copy{box-sizing:border-box;text-decoration:none}
 .button.danger,:root[data-theme=dark] .button.danger{color:var(--bad);background:var(--card);border:1px solid var(--rule)}.button.danger:hover{background:var(--bad-soft)}
 input[type=number]{height:32px;padding:0 10px;border:1px solid var(--rule);border-radius:9px;background:var(--card);color:var(--ink);font-variant-numeric:tabular-nums}
 /* Machines: pick one, get its label. */
-.rule{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .default-machine{display:grid;grid-template-columns:36px minmax(0,1fr) auto auto;gap:14px;align-items:center;padding:14px 14px 14px 12px;border:1px solid var(--rule-soft);border-radius:12px}
 .dm-main{display:grid;gap:2px;min-width:0}.dm-main strong{font-size:13.5px;letter-spacing:-.015em}.dm-main small{color:var(--muted);font-size:12px}.dm-spec{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
 .picker-head{display:grid;gap:4px;padding-top:6px}.picker-head h3{font-size:13.5px;letter-spacing:-.01em}
@@ -358,7 +357,7 @@ body.busy::before{content:"";position:fixed;z-index:50;top:0;left:0;height:2px;w
 .spark{display:block;width:100%;height:36px;margin:14px 0 2px;overflow:visible}.spark .base{stroke:var(--rule);stroke-width:1}.spark .a{fill:var(--accent);opacity:.8}.spark .b{fill:var(--bad-fill);opacity:.75}.spark .hit{fill:transparent}.spark g:hover .a{opacity:1}
 .jobs-card .card-head{align-items:baseline}.kpi-num{font-size:30px;font-weight:650;letter-spacing:-.04em;line-height:1.05;font-variant-numeric:tabular-nums}.kpi-cap{margin-top:4px;font-size:13.5px;color:var(--muted)}.kpi-sub{margin-top:8px;min-height:24px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12.5px;color:var(--muted)}
 .list-title{font-size:15px;font-weight:600;margin:28px 0 10px}.needs{list-style:none;margin:4px 0 0;padding:0;display:grid;gap:12px}.needs li{display:grid;gap:3px}.need-what{display:flex;align-items:center;gap:8px;justify-content:space-between}.needs small{color:var(--muted);font-size:12.5px;line-height:1.45}.side-update .asks{display:block;margin-top:4px;color:var(--muted)}.asks-list{border-bottom:1px solid var(--rule-soft);padding-bottom:14px;margin-bottom:6px}.limits{display:grid;gap:14px}.limits.out{margin-top:14px;padding:12px 12px 12px 14px;border:1px dashed var(--rule-soft);border-radius:12px}
-.log-card .card-head{flex-wrap:wrap}.log-tools{margin-left:auto;display:flex;gap:6px;align-items:center}.log-search{height:28px;width:160px;padding:0 10px;border:1px solid var(--rule-soft);border-radius:999px;background:var(--card-2);color:var(--ink);font-size:12.5px}.log-tools .chip.on{background:var(--ink);color:var(--card)}
+.list-filter{margin-left:auto;display:flex;gap:6px;align-items:center}.list-filter .log-search{width:300px;max-width:52vw}.log-card .card-head{flex-wrap:wrap}.log-tools{margin-left:auto;display:flex;gap:6px;align-items:center}.log-search{height:28px;width:160px;padding:0 10px;border:1px solid var(--rule-soft);border-radius:999px;background:var(--card-2);color:var(--ink);font-size:12.5px}.log-tools .chip.on{background:var(--ink);color:var(--card)}
 .log-steps{margin-top:10px;border:1px solid var(--rule-soft);border-radius:12px;overflow:hidden}.lstep+.lstep{border-top:1px solid var(--rule-soft)}.lstep>summary{display:flex;align-items:center;gap:10px;padding:9px 14px;cursor:pointer;list-style:none;font-size:13px}.lstep>summary::-webkit-details-marker{display:none}.lstep>summary:hover{background:var(--card-2)}.lstep[open]>summary{background:var(--card-2)}
 .lsn{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lsb{flex:1;display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
@@ -464,42 +463,70 @@ pub fn manifest_form(target: &str, manifest: &serde_json::Value) -> Response {
 <script>document.getElementById('f').submit()</script>"#, esc(target), esc(&manifest.to_string())))
 }
 
-/// A region the setup page offers for AWS: its id, its name as AWS's console writes it, its short name, and the
-/// regions to fall back to from it, nearest first (when it has no spot capacity left).
+/// An AWS region by its names: its id, its name as AWS's console writes it, its short name, and the regions to fall
+/// back to from it, nearest first (when it has no spot capacity left). Which regions an account has is AWS's to say
+/// (see `aws::regions`); this only names them, and a region missing here still works, called by its id.
 pub struct Region { pub id: &'static str, pub name: &'static str, pub short: &'static str, pub nearby: &'static [&'static str] }
 
-pub const AWS_REGIONS: [Region; 12] = [
+/// Every region of AWS's commercial partition, by continent: the order regions are offered in.
+pub const AWS_REGIONS: [Region; 34] = [
     Region { id: "us-east-1", name: "US East (N. Virginia)", short: "N. Virginia", nearby: &["us-east-2", "us-west-2"] },
     Region { id: "us-east-2", name: "US East (Ohio)", short: "Ohio", nearby: &["us-east-1", "us-west-2"] },
+    Region { id: "us-west-1", name: "US West (N. California)", short: "N. California", nearby: &["us-west-2", "us-east-2"] },
     Region { id: "us-west-2", name: "US West (Oregon)", short: "Oregon", nearby: &["us-east-2", "us-east-1"] },
     Region { id: "ca-central-1", name: "Canada (Central)", short: "Canada", nearby: &["us-east-1", "us-east-2"] },
+    Region { id: "ca-west-1", name: "Canada West (Calgary)", short: "Calgary", nearby: &["us-west-2", "ca-central-1"] },
+    Region { id: "mx-central-1", name: "Mexico (Central)", short: "Mexico", nearby: &["us-east-2", "us-west-2"] },
+    Region { id: "sa-east-1", name: "South America (Sao Paulo)", short: "Sao Paulo", nearby: &["us-east-1", "us-east-2"] },
     Region { id: "eu-west-1", name: "Europe (Ireland)", short: "Ireland", nearby: &["eu-west-2", "eu-central-1"] },
     Region { id: "eu-west-2", name: "Europe (London)", short: "London", nearby: &["eu-west-1", "eu-central-1"] },
+    Region { id: "eu-west-3", name: "Europe (Paris)", short: "Paris", nearby: &["eu-west-2", "eu-central-1"] },
     Region { id: "eu-central-1", name: "Europe (Frankfurt)", short: "Frankfurt", nearby: &["eu-west-1", "eu-north-1"] },
+    Region { id: "eu-central-2", name: "Europe (Zurich)", short: "Zurich", nearby: &["eu-central-1", "eu-west-2"] },
     Region { id: "eu-north-1", name: "Europe (Stockholm)", short: "Stockholm", nearby: &["eu-central-1", "eu-west-1"] },
+    Region { id: "eu-south-1", name: "Europe (Milan)", short: "Milan", nearby: &["eu-central-1", "eu-west-1"] },
+    Region { id: "eu-south-2", name: "Europe (Spain)", short: "Spain", nearby: &["eu-west-1", "eu-central-1"] },
+    Region { id: "il-central-1", name: "Israel (Tel Aviv)", short: "Tel Aviv", nearby: &["eu-central-1", "eu-west-1"] },
+    Region { id: "me-south-1", name: "Middle East (Bahrain)", short: "Bahrain", nearby: &["ap-south-1", "eu-central-1"] },
+    Region { id: "me-central-1", name: "Middle East (UAE)", short: "UAE", nearby: &["ap-south-1", "eu-central-1"] },
+    Region { id: "af-south-1", name: "Africa (Cape Town)", short: "Cape Town", nearby: &["eu-west-1", "eu-central-1"] },
     Region { id: "ap-south-1", name: "Asia Pacific (Mumbai)", short: "Mumbai", nearby: &["ap-southeast-1"] },
+    Region { id: "ap-south-2", name: "Asia Pacific (Hyderabad)", short: "Hyderabad", nearby: &["ap-south-1", "ap-southeast-1"] },
     Region { id: "ap-northeast-1", name: "Asia Pacific (Tokyo)", short: "Tokyo", nearby: &["ap-southeast-1"] },
+    Region { id: "ap-northeast-2", name: "Asia Pacific (Seoul)", short: "Seoul", nearby: &["ap-northeast-1", "ap-southeast-1"] },
+    Region { id: "ap-northeast-3", name: "Asia Pacific (Osaka)", short: "Osaka", nearby: &["ap-northeast-1", "ap-southeast-1"] },
+    Region { id: "ap-east-1", name: "Asia Pacific (Hong Kong)", short: "Hong Kong", nearby: &["ap-southeast-1", "ap-northeast-1"] },
+    Region { id: "ap-east-2", name: "Asia Pacific (Taipei)", short: "Taipei", nearby: &["ap-northeast-1", "ap-southeast-1"] },
     Region { id: "ap-southeast-1", name: "Asia Pacific (Singapore)", short: "Singapore", nearby: &["ap-northeast-1", "ap-southeast-2"] },
     Region { id: "ap-southeast-2", name: "Asia Pacific (Sydney)", short: "Sydney", nearby: &["ap-southeast-1"] },
+    Region { id: "ap-southeast-3", name: "Asia Pacific (Jakarta)", short: "Jakarta", nearby: &["ap-southeast-1", "ap-southeast-2"] },
+    Region { id: "ap-southeast-4", name: "Asia Pacific (Melbourne)", short: "Melbourne", nearby: &["ap-southeast-2", "ap-southeast-1"] },
+    Region { id: "ap-southeast-5", name: "Asia Pacific (Malaysia)", short: "Malaysia", nearby: &["ap-southeast-1", "ap-south-1"] },
+    Region { id: "ap-southeast-6", name: "Asia Pacific (New Zealand)", short: "New Zealand", nearby: &["ap-southeast-2", "ap-southeast-1"] },
+    Region { id: "ap-southeast-7", name: "Asia Pacific (Thailand)", short: "Thailand", nearby: &["ap-southeast-1", "ap-south-1"] },
 ];
 
-/// Regions the setup page offers for AWS, by id.
-pub const REGIONS: [&str; 12] = {
-    let (mut ids, mut i) = ([""; 12], 0);
-    while i < ids.len() { ids[i] = AWS_REGIONS[i].id; i += 1 }
-    ids
-};
+/// The regions offered where an account's own are not known (no sign-in yet, or AWS would not list them): ones every
+/// account has turned on, so a region to fall back to is always one of these.
+pub const REGIONS: [&str; 12] = ["us-east-1", "us-east-2", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-central-1", "eu-north-1", "ap-south-1", "ap-northeast-1", "ap-southeast-1", "ap-southeast-2"];
 
 fn aws_region(id: &str) -> Option<&'static Region> { AWS_REGIONS.iter().find(|r| r.id == id) }
 
-/// A region's name as AWS's console writes it (one not offered: nothing).
-pub fn region_name(region: &str) -> &'static str { aws_region(region).map_or("", |r| r.name) }
+/// A region's name as AWS's console writes it (one not named here: its id).
+pub fn region_name(region: &str) -> &str { aws_region(region).map_or(region, |r| r.name) }
 
-/// A region's short name: "N. Virginia" for us-east-1 (one not offered: its id).
+/// A region with its name, as pickers show it: "US East (N. Virginia) · us-east-1", with `between` between them (one
+/// not named here: its id, once).
+pub fn region_said(region: &str, between: &str) -> String { aws_region(region).map_or_else(|| region.to_string(), |r| format!("{}{between}{region}", r.name)) }
+
+/// A region's short name: "N. Virginia" for us-east-1 (one not named here: its id).
 pub fn region_short(region: &str) -> String { aws_region(region).map_or(region, |r| r.short).to_string() }
 
 /// The regions to fall back to from one, nearest first (when it has no spot capacity left).
 pub fn nearby_regions(region: &str) -> &'static [&'static str] { aws_region(region).map_or(&[], |r| r.nearby) }
+
+/// Regions put in the order they are offered in: by continent as `AWS_REGIONS` has them, then any not named there.
+pub fn sort_regions(regions: &mut [String]) { regions.sort_by_cached_key(|r| (AWS_REGIONS.iter().position(|x| x.id == r).unwrap_or(usize::MAX), r.clone())) }
 
 #[cfg(test)]
 mod tests {
@@ -518,14 +545,25 @@ mod tests {
     }
 
     #[test]
-    fn every_region_offered_has_its_names_and_falls_back_only_to_regions_offered() {
-        assert_eq!(REGIONS.len(), AWS_REGIONS.len());
-        for (id, r) in REGIONS.iter().zip(&AWS_REGIONS) {
-            assert_eq!((*id, region_name(id), region_short(id), nearby_regions(id)), (r.id, r.name, r.short.to_string(), r.nearby));
-            assert!(r.name.contains(r.short) || r.short == "Canada", "{id}");
-            assert!(!r.nearby.is_empty() && r.nearby.iter().all(|n| REGIONS.contains(n) && n != id), "{id}");
+    fn every_region_has_its_names_and_falls_back_only_to_regions_every_account_has() {
+        for r in &AWS_REGIONS {
+            assert_eq!((region_name(r.id), region_short(r.id), nearby_regions(r.id)), (r.name, r.short.to_string(), r.nearby));
+            assert!(r.name.contains(r.short) || r.short == "Canada", "{}", r.id);
+            assert!(!r.nearby.is_empty() && r.nearby.iter().all(|n| REGIONS.contains(n) && *n != r.id), "{}", r.id);
+            assert_eq!(AWS_REGIONS.iter().filter(|x| x.id == r.id).count(), 1, "{}", r.id);
         }
+        // (The ones offered without the account's own list are named, in the order they are offered in.)
+        assert!(REGIONS.iter().all(|r| aws_region(r).is_some()));
+        let mut offered: Vec<String> = REGIONS.iter().map(|r| r.to_string()).collect();
+        sort_regions(&mut offered);
+        assert_eq!(offered, REGIONS);
         assert_eq!((region_name("us-east-1"), region_short("eu-north-1"), nearby_regions("ap-south-1")), ("US East (N. Virginia)", "Stockholm".to_string(), &["ap-southeast-1"][..]));
-        assert_eq!((region_name("mars-1"), region_short("mars-1"), nearby_regions("mars-1")), ("", "mars-1".to_string(), &[][..]));
+        assert_eq!((region_name("eu-south-2"), region_short("eu-south-2"), nearby_regions("eu-south-2")), ("Europe (Spain)", "Spain".to_string(), &["eu-west-1", "eu-central-1"][..]));
+        // A region AWS opens after this was written is called by its id, and put after the ones named.
+        assert_eq!((region_name("mars-1"), region_short("mars-1"), nearby_regions("mars-1")), ("mars-1", "mars-1".to_string(), &[][..]));
+        assert_eq!((region_said("eu-south-2", " · "), region_said("mars-1", " · ")), ("Europe (Spain) · eu-south-2".to_string(), "mars-1".to_string()));
+        let mut listed = vec!["mars-1".to_string(), "eu-south-2".into(), "us-east-1".into(), "eu-west-1".into()];
+        sort_regions(&mut listed);
+        assert_eq!(listed, ["us-east-1", "eu-west-1", "eu-south-2", "mars-1"]);
     }
 }

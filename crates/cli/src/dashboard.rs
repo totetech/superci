@@ -19,9 +19,9 @@ use superci_core::github::{self, app_manifest, manifest_target, Owner};
 use superci_core::plane::AUDIENCE;
 use superci_core::io::Response;
 use superci_core::settings::Conflict;
-use superci_core::plane::{AwsBudget, Launcher, Pool, Routing, Rule, AWS_ON_DEMAND, CLOUDFLARE_LOCATIONS as CF_LOCATIONS, MAX_CPU, MAX_JOB_MINUTES};
+use superci_core::plane::{Account, AwsBudget, Launcher, Pool, Records, Routing, RunnerRecord, AWS_ON_DEMAND, MODAL_FUNCTIONS, CLOUDFLARE_LOCATIONS as CF_LOCATIONS, MAX_CPU, MAX_JOB_MINUTES};
 use superci_core::spec::{Capacity, Spec};
-use superci_core::page::{document, esc, manifest_form, nearby_regions, region_name, region_short, REGIONS};
+use superci_core::page::{document, esc, manifest_form, nearby_regions, region_name, region_said, region_short, REGIONS};
 
 use crate::aws;
 use crate::aws_plane;
@@ -80,6 +80,10 @@ pub struct Dashboard {
     /// takes its token): forgotten, and what the other sign-ins reach goes on (see `cf_over`).
     cf_ended: bool,
     modal_ended: bool,
+    /// Each AWS account and Modal workspace whose sign-in its cloud ended and that is not signed in to again: said by
+    /// its name, the others going on (see `aws_account_ended`).
+    aws_ended_in: Vec<String>,
+    modal_ended_in: Vec<String>,
     /// The clouds that did not answer when last looked in ("Modal: …"): said on the pages, asked again on the next.
     unanswered: Vec<String>,
     /// A sign-in to AWS came back in this run (what `superci login aws --add` waits for), and whether one is awaited
@@ -109,10 +113,16 @@ pub struct Dashboard {
     job_shown: (String, String),
     /// The run its page shows (`?p=run&repo=…&id=…&attempt=…`).
     run_shown: (String, String, String),
+    /// The Runs and Jobs pages' filter and the id to go on after, as their address says them.
+    list_shown: (String, String),
     aws_pending: Option<aws::Pending>,
     /// When the sign-in with AWS under way was started (see `aws_stuck`).
     aws_asked_ms: u64,
     modal: Option<modal::Session>,
+    /// The other Modal workspaces signed in to, and whether a sign-in came back in this run (what `superci login modal
+    /// --add` waits for). As AWS's: in hand (`modal`), the workspace of the control plane in use.
+    modal_others: Vec<modal::Session>,
+    modal_came: bool,
     modal_pending: Option<modal::Pending>,
     /// The page a sign-in started from, to come back to (`?p=…`).
     return_to: String,
@@ -142,8 +152,8 @@ pub struct Dashboard {
     aws_copying: HashMap<String, Vec<String>>,
     /// The AWS accounts being looked at again beside the pages just now (see `look_all`).
     aws_looking: std::collections::HashSet<String>,
-    /// Where an AWS account's own copy of the runner image is of an older build than its maker's newest, by account:
-    /// the region, the build held, the newest, and whether the newest is being copied in.
+    /// Where an AWS account's own copy of the runner image is of an older build than the one this SuperCI uses
+    /// (`aws::build_to_copy`), by account: the region, the build held, that one, and whether it is being copied in.
     aws_behind: HashMap<String, Vec<(String, String, String, bool)>>,
     /// When the rule of an AWS account's budget was last taken off a control plane's role here (by its id): what
     /// the control plane noted before that is no longer so.
@@ -167,7 +177,8 @@ pub struct Dashboard {
     /// This month as the clouds bill it (read with `measure`): Cloudflare's containers in the signed-in accounts (metered,
     /// billed after included usage), and Modal's workspace.
     cf_month: Option<(f64, f64)>,
-    modal_month: Option<modal::Month>,
+    /// Each Modal workspace's bill this month, as last read.
+    modal_months: HashMap<String, modal::Month>,
     /// Each control plane's AWS runner role, as read while signed in to its account: what it lacks of what this version
     /// asks for (or why it could not be read), and when it was read.
     aws_missing: Arc<Mutex<HashMap<String, (std::result::Result<Vec<&'static superci_core::permissions::Need>, String>, u64)>>>,
@@ -240,12 +251,12 @@ fn owners_said(owners: &str) -> String {
     owners.split(',').filter_map(|o| o.split_once(':')).map(|(kind, name)| format!("{} {name}", if kind == "gitlab" { "GitLab" } else { "GitHub" })).collect::<Vec<_>>().join(", ")
 }
 
-struct Writer { cf: Option<cloudflare::Cloudflare>, aws: Option<superci_core::aws::Credentials>, modal: Option<modal::Session>, own: Own }
+struct Writer { cf: Option<cloudflare::Cloudflare>, aws: Option<superci_core::aws::Credentials>, modal: Option<modal::Session>, modals: Vec<modal::Session>, aws_all: Vec<(String, superci_core::aws::Credentials)>, own: Own }
 
-/// Whose the sign-ins kept are: the AWS account, the Cloudflare accounts the login reaches (none: not asked yet), the
-/// Modal workspace.
+/// Whose the sign-ins kept are: every AWS account signed in to, the Cloudflare accounts the login reaches (none: not
+/// asked yet), every Modal workspace signed in to.
 #[derive(Clone, Default)]
-struct Own { aws: Option<String>, cf: Vec<String>, modal: Option<String> }
+struct Own { aws: Vec<String>, cf: Vec<String>, modal: Vec<String>, aws_ended: Vec<String>, modal_ended: Vec<String> }
 
 impl Own {
     /// A control plane is changed only with the sign-in of the account it lives in: with another account's the cloud
@@ -253,8 +264,11 @@ impl Own {
     fn check(&self, plane: &Plane) -> Result<()> {
         let other = |cloud: &str, its: &str, ours: &str| Err(format!("This control plane is in {cloud} {its}, and SuperCI is signed in to {ours}. Sign in to {its} to change it. Nothing has changed."));
         match plane {
-            Plane::Aws { account_id, .. } => match &self.aws { Some(a) if a != account_id => other("AWS account", account_id, a), _ => Ok(()) },
-            Plane::Modal { workspace, .. } => match &self.modal { Some(w) if w != workspace => other("the Modal workspace", workspace, w), _ => Ok(()) },
+            // (Its account's sign-in ended, others' going on: said as that, by its name.)
+            Plane::Aws { account_id, .. } if !self.aws.is_empty() && !self.aws.contains(account_id) && self.aws_ended.contains(account_id) => Err(format!("{} Nothing has changed.", aws_ended_in(account_id))),
+            Plane::Modal { workspace, .. } if !self.modal.is_empty() && !self.modal.contains(workspace) && self.modal_ended.contains(workspace) => Err(format!("{} Nothing has changed.", modal_ended_in(workspace))),
+            Plane::Aws { account_id, .. } if !self.aws.is_empty() && !self.aws.contains(account_id) => other("AWS account", account_id, &self.aws.join(", ")),
+            Plane::Modal { workspace, .. } if !self.modal.is_empty() && !self.modal.contains(workspace) => other("the Modal workspace", workspace, &self.modal.join(", ")),
             Plane::Cloudflare { account_id, account_name, .. } if !self.cf.is_empty() && !self.cf.contains(account_id) => {
                 Err(format!("This control plane is in the Cloudflare account {account_name}, which the Cloudflare sign-in kept does not reach. Sign in to it to change it. Nothing has changed."))
             }
@@ -268,17 +282,33 @@ impl Writer {
         self.own.check(plane)?;
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cf.as_ref().ok_or("Sign in with Cloudflare first.")?.put_secret(account_id, script, name, value),
-            Plane::Aws { region, plane_id, .. } => aws_plane::put_secret(self.aws.as_ref().ok_or("Sign in with AWS first.")?, region, plane_id, name, value),
-            Plane::Modal { plane_id, .. } => modal::put_setting(self.modal.as_ref().ok_or("Sign in with Modal first.")?, plane_id, name, value),
+            Plane::Aws { account_id, region, plane_id, .. } => aws_plane::put_secret(self.aws_of(account_id)?, region, plane_id, name, value),
+            Plane::Modal { workspace, plane_id, .. } => modal::put_setting(self.modal_of(workspace)?, plane_id, name, value),
             Plane::Seen { .. } => Err("Sign in where this control plane runs first.".into()),
         }
+    }
+
+    /// The sign-in to the AWS account a control plane is in, whichever is in hand: a move between accounts writes to
+    /// both, each with its own.
+    fn aws_of(&self, account: &str) -> Result<&superci_core::aws::Credentials> {
+        if self.aws.is_none() && self.aws_all.is_empty() { return Err("Sign in with AWS first.".into()) }
+        self.aws_all.iter().find(|(a, _)| a == account).map(|(_, c)| c).or(self.aws.as_ref().filter(|_| self.aws_all.is_empty()))
+            .ok_or_else(|| if self.own.aws_ended.iter().any(|a| a == account) { aws_ended_in(account) } else { format!("Sign in with AWS to account {account} first: `superci login aws --add`.") })
+    }
+
+    /// The sign-in to the Modal workspace a control plane is in, whichever is in hand (`superci login modal --add`): a
+    /// move from one workspace to another writes to both (Taras Kornichuk's #27).
+    fn modal_of(&self, workspace: &str) -> Result<&modal::Session> {
+        if self.modal.is_none() && self.modals.is_empty() { return Err("Sign in with Modal first.".into()) }
+        self.modals.iter().chain(&self.modal).find(|m| m.workspace == workspace)
+            .ok_or_else(|| if self.own.modal_ended.iter().any(|w| w == workspace) { modal_ended_in(workspace) } else { format!("Sign in with Modal to the workspace {workspace} first: `superci login modal --add`.") })
     }
 
     /// The names of a control plane's settings, where its cloud lists them (Modal's Dict is not listed: none).
     fn names(&self, plane: &Plane) -> Vec<String> {
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cf.as_ref().and_then(|c| c.secret_names(account_id, script).ok()).unwrap_or_default(),
-            Plane::Aws { region, plane_id, .. } => self.aws.as_ref().and_then(|c| aws_plane::secret_names(c, region, plane_id).ok()).unwrap_or_default(),
+            Plane::Aws { account_id, region, plane_id, .. } => self.aws_of(account_id).ok().and_then(|c| aws_plane::secret_names(c, region, plane_id).ok()).unwrap_or_default(),
             _ => vec![],
         }
     }
@@ -288,8 +318,8 @@ impl Writer {
         self.own.check(plane)?;
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cf.as_ref().ok_or("Sign in with Cloudflare first.")?.delete_secret(account_id, script, name),
-            Plane::Aws { region, plane_id, .. } => aws_plane::delete_secret(self.aws.as_ref().ok_or("Sign in with AWS first.")?, region, plane_id, name),
-            Plane::Modal { plane_id, .. } => modal::put_setting(self.modal.as_ref().ok_or("Sign in with Modal first.")?, plane_id, name, ""),
+            Plane::Aws { account_id, region, plane_id, .. } => aws_plane::delete_secret(self.aws_of(account_id)?, region, plane_id, name),
+            Plane::Modal { workspace, plane_id, .. } => modal::put_setting(self.modal_of(workspace)?, plane_id, name, ""),
             Plane::Seen { .. } => Err("Sign in where this control plane runs first.".into()),
         }
     }
@@ -438,7 +468,7 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
 
 /// The dashboard's time. In a debug build, `SUPERCI_LATER` names a file holding how many milliseconds a test moved it
 /// on: what it does after minutes is tested without waiting them.
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     #[cfg(debug_assertions)]
     if let Some(file) = std::env::var_os("SUPERCI_LATER") { return now + std::fs::read_to_string(file).ok().and_then(|ms| ms.trim().parse::<u64>().ok()).unwrap_or(0) }
@@ -468,38 +498,42 @@ pub enum Background { Deploy, Update, Move }
 /// job itself ended, as its code host said: Passed, or Failed when its own steps failed. Done, when that was not
 /// said (a job from before it was kept). Failed is also a job SuperCI could not run or finish; its row says why.
 fn job_ended(j: &serde_json::Value) -> (&'static str, &'static str) {
-    match (j["state"].as_str().unwrap_or_default(), j["conclusion"].as_str()) {
-        ("done", Some("success")) => ("good", "Passed"),
-        ("done", Some("failure" | "timed_out" | "startup_failure")) => ("bad", "Failed"),
-        ("done", Some("cancelled")) => ("", "Cancelled"),
-        ("done", Some("skipped" | "neutral")) => ("", "Skipped"),
-        ("done", _) => ("good", "Done"),
-        ("failed" | "swept", _) => ("bad", "Failed"),
-        // (An orphan is a job cancelled while its machine came up: that machine is ended unless it takes another job.)
-        ("cancelled" | "orphan", _) => ("", "Cancelled"),
-        ("running", _) => ("accent", "Running"),
-        ("waiting", _) => ("open", "Waiting"),
-        _ => ("open", "Starting"),
+    match superci_core::records::job_status(j) {
+        "passed" => ("good", "Passed"), "failed" => ("bad", "Failed"), "cancelled" => ("", "Cancelled"), "skipped" => ("", "Skipped"), "done" => ("good", "Done"),
+        "running" => ("accent", "Running"), "waiting" => ("open", "Waiting"), _ => ("open", "Starting"),
     }
 }
 
-/// A job as commands say it: how it stands, what it is (its name, repository and workflow), the runner it got, how
-/// long it ran, what it cost, and why (when it failed or waits): the words the Jobs page has.
+/// A job as commands give it: its record (`superci_core::records::job`, what a filter reads), and words for people:
+/// its machine in words, why it failed or waits (or went off spot), the choice made for it, its Docker images, its
+/// disk, how its start went, and where its code host shows it.
 pub fn job_words(j: &serde_json::Value) -> serde_json::Value {
-    let state = match j["state"].as_str().unwrap_or_default() { "done" => "done", "failed" | "swept" => "failed", "cancelled" | "orphan" => "cancelled", "running" => "running", "waiting" => "waiting", _ => "starting" };
-    let (title, sub) = job_names(j);
-    let why = if ["failed", "waiting"].contains(&state) { plain_reason(j) } else { off_spot(j).map(|(why, _)| why).unwrap_or_default() };
-    // (How the job itself ended, where a machine ran it to its end: `passed`, `failed`, …; apart from `state`.)
-    let ended = Some(job_ended(j).1.to_lowercase()).filter(|_| state == "done" && j["conclusion"].is_string());
-    serde_json::json!({ "id": j["job_id"], "state": state, "ended": ended, "job": title, "in": sub, "runner": runner_text(j).1, "disk": job_disk(j), "choice": choice_said(j), "images": images_said(j), "start": job_start(j), "cloud": j["cloud"], "took": duration(j), "usd": job_cost(j).filter(|c| *c > 0.0), "why": why, "link": job_link(j), "at_ms": j["at_ms"] })
+    let mut r = superci_core::records::job(j, now_ms());
+    let why = if ["failed", "waiting"].contains(&r["status"].as_str().unwrap_or_default()) && j["state"] != "done" { plain_reason(j) } else { off_spot(j).map(|(why, _)| why).unwrap_or_default() };
+    let said = [("machine_words", runner_text(j).1), ("why", why), ("link", job_link(j))];
+    said.into_iter().filter(|(_, v)| !v.is_empty()).for_each(|(k, v)| r[k] = v.into());
+    for (k, v) in [("choice", choice_said(j)), ("images", images_said(j))] { if let Some(v) = v { r[k] = v.into() } }
+    for (k, v) in [("disk", job_disk(j)), ("start", job_start(j))] { if !v.is_null() { r[k] = v } }
+    r
 }
 
-/// A run as commands say it: how it stands, what it is, how many of its jobs ran here, how long it took (ms, from its
-/// first job queued to its last one over), what it cost, and the job that was over last.
+/// A job's name for people and the line under it, from its record: "four" with "superci-bench · sizes".
+pub fn job_title(r: &serde_json::Value) -> (String, String) {
+    let repo = r["repo"].as_str().unwrap_or_default();
+    let short = repo.rsplit('/').next().unwrap_or(repo).to_string();
+    match (r["job"].as_str(), r["workflow"].as_str()) {
+        (None, _) => (short, repo.split('/').next().unwrap_or_default().to_string()),
+        (Some(name), Some(w)) => (name.to_string(), format!("{short} · {w}")),
+        (Some(name), None) => (name.to_string(), short),
+    }
+}
+
+/// A run as commands give it: its record (`superci_core::records::runs`, what a filter reads), and the job it waited
+/// for, in words.
 pub fn run_words(r: &serde_json::Value) -> serde_json::Value {
-    let (title, sub) = run_names(r);
-    serde_json::json!({ "id": r["id"], "attempt": r["attempt"], "state": r["state"], "run": title, "in": sub, "jobs": r["jobs"], "job_ids": r["job_ids"], "took": r["took_ms"].as_u64().map(span), "took_ms": r["took_ms"],
-        "usd": r["usd"], "last": r["last"], "last_said": Some(run_last(r)).filter(|l| !l.is_empty()), "link": r["link"], "at_ms": r["at_ms"] })
+    let mut w = r.clone();
+    if let Some(last) = Some(run_last(r)).filter(|l| !l.is_empty()) { w["last_said"] = last.into() }
+    w
 }
 
 /// A control plane as commands say it.
@@ -530,15 +564,16 @@ pub const AWS_ENDED: &str = "SuperCI's AWS sign-in has ended (AWS ends one after
 pub const CF_ENDED: &str = "SuperCI's Cloudflare sign-in has expired. Run `superci login cloudflare` to sign in again.";
 pub const MODAL_ENDED: &str = "Modal no longer accepts SuperCI's sign-in. Run `superci login modal` to sign in again.";
 
+/// The same of one AWS account's sign-in beside others still signed in to, by its account.
+fn aws_ended_in(account: &str) -> String { format!("SuperCI's AWS sign-in to account {account} has ended (AWS ends one after twelve hours at most): what is there was not looked at. Run `superci login aws --add` to sign in to it again.") }
+
+/// The same of one Modal workspace's, by its name.
+fn modal_ended_in(workspace: &str) -> String { format!("Modal no longer accepts SuperCI's sign-in to the workspace {workspace}: what is there was not looked at. Run `superci login modal --add` to sign in to it again.") }
+
 /// A day, as 2026-10-07 (UTC), from unix seconds.
 fn day(unix: u64) -> String {
-    let z = unix as i64 / 86_400 + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + if m <= 2 { 1 } else { 0 })
+    let (y, m, d) = superci_core::plane::civil(unix as i64 / 86_400);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// When a key ends, from the name it is stored under in a control plane (`DEVICE_KEY_<unix seconds>_<random>`).
@@ -571,6 +606,20 @@ fn renames(status: &serde_json::Value, names: &[String]) -> (Vec<(String, String
     (puts, drops)
 }
 
+/// What a control plane from before steers jobs by and the new version no longer has, from its status: its repository
+/// rules, and the one default provider of a control plane with no order. Said with the update: its jobs may go elsewhere.
+fn steered_before(status: &serde_json::Value) -> String {
+    let routing = &status["routing"];
+    let label = status["label"].as_str().unwrap_or("superci");
+    let rule = |repo: &str, provider: &str| format!("{repo} only used {}: a workflow says that now with `runs-on: {label}/provider={provider}`.", cloud_name(provider));
+    let mut said: Vec<String> = routing["rules"].as_array().into_iter().flatten().filter_map(|r| Some(rule(r["repo"].as_str()?, r["cloud"].as_str()?))).collect();
+    if let (Some(d), false) = (routing["default"].as_str(), routing["order"].as_array().is_some_and(|o| !o.is_empty())) { said.push(rule("Every repository", d)) }
+    if said.is_empty() { String::new() } else { format!("Repository rules are gone. {}", said.join(" ")) }
+}
+
+/// A record's time (ISO 8601) in milliseconds; 0 for none.
+fn time_ms(v: &serde_json::Value) -> u64 { v.as_str().and_then(superci_core::aws::parse_iso_ms).unwrap_or_default() }
+
 fn ago(at_ms: u64) -> String {
     let s = now_ms().saturating_sub(at_ms) / 1000;
     match s { 0..=59 => "just now".into(), 60..=3599 => format!("{}m ago", s / 60), 3600..=86399 => format!("{}h ago", s / 3600), _ => format!("{}d ago", s / 86400) }
@@ -579,9 +628,10 @@ fn ago(at_ms: u64) -> String {
 fn region_options() -> String { region_select_options("us-east-1", &HashMap::new(), &closest(None), None) }
 
 /// The same, of the regions an account can use: the first of them chosen (N. Virginia when it is one).
-fn region_options_among(usable: &[&str]) -> String {
+fn region_options_among(usable: &[&str], without_image: &[&str]) -> String {
     let best = closest(None);
-    usable.iter().enumerate().map(|(i, r)| format!(r#"<option value="{r}"{}>{} · {r}{}</option>"#, if i == 0 { " selected" } else { "" }, region_name(r), if *r == "us-east-1" { format!(" · {best}") } else { String::new() })).collect()
+    usable.iter().enumerate().map(|(i, r)| format!(r#"<option value="{r}"{}>{}{}{}</option>"#, if i == 0 { " selected" } else { "" }, region_said(r, " · "), if *r == "us-east-1" { format!(" · {best}") } else { String::new() },
+        if without_image.contains(r) { " · its runner image is copied in" } else { "" })).collect()
 }
 
 /// Why one place is best for runners: where the code hosts connected are (GitHub's Actions and gitlab.com both run
@@ -594,26 +644,32 @@ fn closest(v: Option<&PlaneView>) -> String {
 
 /// Regions by their full names, with what this account may run there when known.
 fn region_select_options(selected: &str, quotas: &HashMap<String, Result<u32>>, best: &str, look: Option<&aws::Look>) -> String {
+    let offered = offered_regions(look);
     // The one chosen to begin with: the one asked for, or the first the account can use when it cannot use that.
-    let selected = if region_unusable(look, selected).is_some() { REGIONS.iter().find(|r| region_unusable(look, r).is_none()).copied().unwrap_or(selected) } else { selected };
-    REGIONS.iter().map(|r| {
-        if let Some(why) = region_unusable(look, r) { return format!(r#"<option value="{r}" disabled>{} · {r} · {why}</option>"#, region_name(r)) }
-        let quota = match quotas.get(*r) { Some(Ok(n)) => format!(" · up to {n} CPUs"), _ => String::new() };
-        let best = if *r == "us-east-1" { format!(" · {best}") } else { String::new() };
-        format!(r#"<option value="{r}"{}>{} · {r}{best}{quota}</option>"#, if *r == selected { " selected" } else { "" }, region_name(r))
+    let selected = if region_unusable(look, selected).is_some() { offered.iter().find(|r| region_unusable(look, r).is_none()).map_or(selected, String::as_str) } else { selected };
+    offered.iter().map(|r| {
+        if let Some(why) = region_unusable(look, r) { return format!(r#"<option value="{r}" disabled>{} · {why}</option>"#, region_said(r, " · ")) }
+        let quota = match quotas.get(r) { Some(Ok(n)) => format!(" · up to {n} CPUs"), _ => String::new() };
+        let best = if r == "us-east-1" { format!(" · {best}") } else { String::new() };
+        let copied = if look.is_some_and(|l| l.regions_without_image().contains(&r.as_str())) { " · its runner image is copied in" } else { "" };
+        format!(r#"<option value="{r}"{}>{}{best}{quota}{copied}</option>"#, if r == selected { " selected" } else { "" }, region_said(r, " · "))
     }).collect()
 }
 
+/// The regions offered for the AWS account in hand, in the order they are offered in: the ones AWS lists for it, once
+/// it has been looked at (see `aws::Look::offered`); before, the ones every account has.
+fn offered_regions(look: Option<&aws::Look>) -> Vec<String> { look.map_or_else(|| REGIONS.iter().map(|r| r.to_string()).collect(), |l| l.offered()) }
+
 /// Why the AWS account in hand cannot run jobs in a region, in a few words (None: it can, or it has not been looked
-/// at): its organization or its sign-in does not allow the region, or the image jobs run on is not there. A region
-/// AWS gave no clear answer for (an error that is no refusal, as while a policy changes) is not taken as allowed,
-/// unless AWS answered for none (it could not be reached: nothing is known of any).
+/// at): it has not turned the region on, or its organization or its sign-in does not allow the region. (One without
+/// the runner image can be chosen: the image is copied in as it is set up, see `aws::copy_images_in`.) A region AWS gave no clear answer for (an error that is no refusal, as while a policy
+/// changes) is not taken as allowed, unless AWS answered for none (it could not be reached: nothing is known of any).
 fn region_unusable(look: Option<&aws::Look>, region: &str) -> Option<&'static str> {
     let look = look?;
+    if look.not_enabled.iter().any(|r| r == region) { return Some("not turned on in this AWS account") }
     match look.regions.iter().find(|(r, _)| r == region) {
         Some((_, aws::Answer::Refused(r))) => Some(if matches!(r.by, superci_core::aws::By::Organization | superci_core::aws::By::OrganizationResources) { "not allowed by your AWS organization" } else { "not allowed for this sign-in" }),
         Some((_, aws::Answer::Unknown(_))) if look.unanswered().is_none() => Some("AWS did not say: Refresh under Control plane"),
-        _ if look.regions_without_image().contains(&region) => Some("copy the runner image in first"),
         _ => None,
     }
 }
@@ -624,7 +680,7 @@ pub fn plain_refusal(e: &str) -> Option<String> {
     use superci_core::aws::By;
     let r = superci_core::aws::refusal(e)?;
     // (A region's errors start with its name: "us-east-1: UnauthorizedOperation: …".)
-    let region = e.split(": ").next().filter(|r| REGIONS.contains(r)).map(|r| format!(" in {} ({r})", region_short(r))).unwrap_or_default();
+    let region = e.split(": ").next().filter(|r| superci_core::spec::aws_region(r)).map(|r| format!(" in {} ({r})", region_short(r))).unwrap_or_default();
     let what = if r.action.is_empty() { "this".to_string() } else { format!("this ({})", r.action) };
     let policy = r.policy_id().map(|p| format!(" Its policy is {p}{}.", r.management_account().map(|a| format!(", managed from account {a}")).unwrap_or_default())).unwrap_or_default();
     Some(match r.by {
@@ -668,21 +724,7 @@ fn pill(kind: &str, text: &str) -> String {
 }
 
 /// A job's machine cost (estimated, the control plane's own estimate): its price per hour over the time it was paid for.
-fn job_cost(j: &serde_json::Value) -> Option<f64> {
-    j["machine_id"].as_str()?;
-    let mut job: superci_core::plane::Job = serde_json::from_value(j.clone()).ok()?;
-    // Jobs recorded before prices were: the price of the machines started then.
-    if job.usd_per_hour.is_none() {
-        job.usd_per_hour = match job.cloud.as_str() { "cloudflare" => Some(superci_core::plane::CLOUDFLARE_CONTAINER_USD_PER_HOUR), "modal" => Some(superci_core::plane::MODAL_SANDBOX_USD_PER_HOUR), _ => None };
-        job.started_ms = job.started_ms.or(Some(job.at_ms));
-    }
-    // A Cloudflare container while its runner waits: memory and disk only (CPU is billed as used).
-    if job.cloud == "cloudflare" && job.waiting_usd_per_hour.is_none() {
-        job.waiting_usd_per_hour = job.usd_per_hour.map(|p| (p - job.cpu.unwrap_or(4) as f64 * 0.000020 * 3600.0).max(0.0));
-    }
-    job.usd_per_hour?;
-    Some(superci_core::plane::job_usd(&job, now_ms()))
-}
+fn job_cost(j: &serde_json::Value) -> Option<f64> { superci_core::records::job_cost(j, now_ms()) }
 
 /// What the same job would have cost on GitHub's hosted runner of its size (from when it began, in whole minutes).
 fn github_cost(j: &serde_json::Value) -> Option<f64> {
@@ -690,6 +732,29 @@ fn github_cost(j: &serde_json::Value) -> Option<f64> {
     let cpu = j["cpu"].as_u64().unwrap_or(2) as u32;
     let arm64 = j["label"].as_str().is_some_and(|l| l.split('-').any(|p| p == "arm64"));
     Some((end.saturating_sub(start) as f64 / 60_000.0).ceil().max(1.0) * superci_core::plane::github_usd_per_minute(cpu, arm64))
+}
+
+/// Each account's bill a computer read, by the word this control plane has for it. Cloudflare's accounts with no record
+/// of their own are the first's, together.
+fn bills_of(v: &PlaneView, status: &serde_json::Value, modal_months: &[(String, modal::Month)], cf_months: &[(String, (f64, f64))]) -> serde_json::Map<String, serde_json::Value> {
+    let records = view::records_in(status);
+    let mut bills = serde_json::Map::new();
+    let own = status["containers"] == true;
+    for (workspace, m) in modal_months {
+        let word = v.launchers().into_iter().find(|a| launcher_workspace(&a.url) == workspace && records.provider_of(&a.cloud) == "modal").map(|a| records.account_of(&a.cloud).to_string())
+            .or_else(|| (own && v.plane.workspace() == Some(workspace.as_str()) && status["own_cloud"] == "modal").then(|| "modal".to_string()));
+        if let Some(word) = word { bills.insert(word, serde_json::json!({ "metered": m.metered, "billed": m.billed, "superci": m.superci })); }
+    }
+    let first = v.launchers().iter().any(|a| a.cloud == "cloudflare") || (own && status["own_cloud"] == "cloudflare");
+    let mut rest = (0.0, 0.0);
+    for (id, m) in cf_months {
+        match records.accounts.iter().find(|a| a.provider == "cloudflare" && a.cloud_id.as_deref() == Some(id.as_str())) {
+            Some(a) => { bills.insert(a.name.clone(), serde_json::json!({ "metered": m.0, "billed": m.1 })); }
+            None => rest = (rest.0 + m.0, rest.1 + m.1),
+        }
+    }
+    if first && !cf_months.is_empty() { bills.insert("cloudflare".into(), serde_json::json!({ "metered": rest.0, "billed": rest.1 })); }
+    bills
 }
 
 /// A provider's month, as its cloud bills it when that is known: what SuperCI's jobs cost there, and what is
@@ -773,7 +838,7 @@ fn job_table(jobs: &[serde_json::Value]) -> String {
 }
 
 /// A span of time in words: "45s", "6m 12s", "25m".
-fn span(ms: u64) -> String {
+pub fn span(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 { format!("{s}s") } else if s % 60 == 0 || s >= 600 { format!("{}m", s / 60) } else { format!("{}m {}s", s / 60, s % 60) }
 }
@@ -782,44 +847,7 @@ fn span(ms: u64) -> String {
 /// control plane kept which), newest first. Each with how it stands, how long it took from its first job queued to
 /// its last one over, what its machines cost together, and the job that was over last: the one the run waited for.
 /// Only the jobs SuperCI ran are counted: a run's jobs on other runners are not known here.
-pub fn runs_of(jobs: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    let key = |j: &serde_json::Value| (j["repo"].as_str().unwrap_or_default().to_string(), j["run_id"].as_u64().unwrap_or_default(), j["attempt"].as_u64().unwrap_or_default());
-    let mut order: Vec<(String, u64, u64)> = vec![];
-    let mut by: HashMap<(String, u64, u64), Vec<&serde_json::Value>> = HashMap::new();
-    for j in jobs.iter().filter(|j| j["run_id"].as_u64().is_some_and(|r| r > 0)) {
-        let k = key(j);
-        if !by.contains_key(&k) { order.push(k.clone()) }
-        by.entry(k).or_default().push(j);
-    }
-    let now = now_ms();
-    let mut runs: Vec<serde_json::Value> = order.into_iter().map(|k| {
-        let rows = &by[&k];
-        let n = |j: &serde_json::Value, f: &str| j[f].as_u64();
-        let words: Vec<&str> = rows.iter().map(|j| job_ended(j).1).collect();
-        let going = words.iter().any(|w| ["Running", "Waiting", "Starting"].contains(w));
-        let state = if going { "running" } else if words.contains(&"Failed") { "failed" } else if words.contains(&"Cancelled") { "cancelled" }
-            else if words.iter().all(|w| ["Passed", "Skipped"].contains(w)) { "passed" } else { "done" };
-        let at = rows.iter().filter_map(|j| n(j, "at_ms")).min().unwrap_or_default();
-        // (A job that never got a machine has no end of its own: the run is over when its last machine was.)
-        let end = if going { None } else { rows.iter().filter_map(|j| n(j, "ended_ms")).max() };
-        let took_ms = match end { Some(end) => Some(end.saturating_sub(at)), None if going => Some(now.saturating_sub(at)), None => None };
-        let usd: f64 = rows.iter().filter_map(|j| job_cost(j)).sum::<f64>() + 0.0;
-        // The one over last, with how long it waited for a machine and how long it ran.
-        let last = rows.iter().filter(|j| n(j, "ended_ms").is_some() && n(j, "started_ms").is_some()).max_by_key(|j| n(j, "ended_ms")).map(|j| {
-            let (queued, started, ended) = (n(j, "at_ms").unwrap_or_default(), n(j, "started_ms").unwrap_or_default(), n(j, "ended_ms").unwrap_or_default());
-            serde_json::json!({ "id": j["job_id"], "job": job_names(j).0, "waited_ms": started.saturating_sub(queued), "ran_ms": ended.saturating_sub(started) })
-        });
-        let mut ids: Vec<u64> = rows.iter().filter_map(|j| n(j, "job_id")).collect();
-        ids.sort_unstable(); ids.dedup();
-        let first = rows[0];
-        let link = if first["provider"] == "local" { String::new() } else if first["provider"] == "gitlab" { format!("{}/{}/-/pipelines/{}", first["gitlab_url"].as_str().unwrap_or("https://gitlab.com"), k.0, k.1) }
-            else { format!("{}/{}/actions/runs/{}{}", first["github_web"].as_str().unwrap_or("https://github.com"), k.0, k.1, if k.2 > 1 { format!("/attempts/{}", k.2) } else { String::new() }) };
-        serde_json::json!({ "id": k.1, "attempt": Some(k.2).filter(|a| *a > 0), "repo": k.0, "workflow": first["workflow"], "provider": first["provider"], "state": state, "jobs": ids.len(), "job_ids": ids,
-            "took_ms": took_ms, "usd": Some(usd).filter(|c| *c > 0.0), "last": last, "link": link, "at_ms": at })
-    }).collect();
-    runs.sort_by_key(|r| std::cmp::Reverse(r["at_ms"].as_u64().unwrap_or_default()));
-    runs
-}
+pub fn runs_of(jobs: &[serde_json::Value]) -> Vec<serde_json::Value> { superci_core::records::runs(jobs, now_ms()) }
 
 /// What is said of the job a run waited for: "Last to end: E2E (1/2), 6m 12s after 1m 5s waiting for a machine".
 pub fn run_last(r: &serde_json::Value) -> String {
@@ -834,21 +862,26 @@ pub fn run_names(r: &serde_json::Value) -> (String, String) {
     let short = repo.rsplit('/').next().unwrap_or(repo).to_string();
     let again = r["attempt"].as_u64().filter(|a| *a > 1).map(|a| format!(" · attempt {a}")).unwrap_or_default();
     // (A GitLab job keeps its stage where a GitHub job keeps its workflow: a pipeline goes by its number.)
-    if r["provider"] == "gitlab" { return (format!("Pipeline {}", r["id"].as_u64().unwrap_or_default()), format!("{short}{again}")) }
+    if r["host"] == "gitlab" { return (format!("Pipeline {}", r["id"].as_u64().unwrap_or_default()), format!("{short}{again}")) }
     match r["workflow"].as_str().filter(|w| !w.is_empty()) { Some(w) => (w.to_string(), format!("{short}{again}")), None => (short, format!("{}{again}", repo.split('/').next().unwrap_or_default())) }
+}
+
+/// How a run stands, as its row and its page say it: the dot's kind and the word.
+fn run_state(r: &serde_json::Value) -> (&'static str, &'static str) {
+    match r["status"].as_str().unwrap_or_default() { "passed" => ("good", "Passed"), "failed" => ("bad", "Failed"), "cancelled" => ("", "Cancelled"), "running" => ("accent", "Running"), _ => ("good", "Done") }
 }
 
 /// Runs as a table, like the jobs': what the run is, how many jobs of it ran here, how long it took, what it cost,
 /// how it stands, and when. Each row opens the run's page here.
 fn run_table(runs: &[serde_json::Value]) -> String {
     let rows = runs.iter().map(|r| {
-        let (kind, word) = match r["state"].as_str().unwrap_or_default() { "passed" => ("good", "Passed"), "failed" => ("bad", "Failed"), "cancelled" => ("", "Cancelled"), "running" => ("accent", "Running"), _ => ("good", "Done") };
+        let (kind, word) = run_state(r);
         let (title, sub) = run_names(r);
-        let host = if r["provider"] == "gitlab" { logo("gitlab", 14) } else { logo("github", 14) };
+        let host = if r["host"] == "gitlab" { logo("gitlab", 14) } else { logo("github", 14) };
         let last = Some(run_last(r)).filter(|l| !l.is_empty()).map(|l| format!(r#"<small class="jt-why held">{}</small>"#, esc(&l))).unwrap_or_default();
         let count = r["jobs"].as_u64().unwrap_or_default();
         format!(r#"<a class="jt-row" href="{}"><span class="jt-job"><strong>{}</strong><small>{host}{}</small>{last}</span><span class="jt-runner count">{count} {}</span><span class="jt-num">{}</span><span class="jt-num">{}</span><span class="jt-state {kind}"><i></i>{word}</span><span class="jt-when">{}</span></a>"#,
-            esc(&run_page_link(r)), esc(&title), esc(&sub), if count == 1 { "job" } else { "jobs" }, r["took_ms"].as_u64().map(span).unwrap_or_default(), r["usd"].as_f64().map(usd_fine).unwrap_or_default(), ago(r["at_ms"].as_u64().unwrap_or_default()))
+            esc(&run_page_link(r)), esc(&title), esc(&sub), if count == 1 { "job" } else { "jobs" }, r["duration_ms"].as_u64().map(span).unwrap_or_default(), r["cost_usd"].as_f64().map(usd_fine).unwrap_or_default(), ago(time_ms(&r["created_at"])))
     }).collect::<String>();
     format!(r#"<div class="jt"><div class="jt-head"><span>Run</span><span>Jobs here</span><span class="jt-num">Time</span><span class="jt-num">Cost</span><span>Status</span><span class="jt-when"></span></div>{rows}</div>"#)
 }
@@ -878,7 +911,7 @@ fn asks_said(j: &serde_json::Value) -> String {
         let (kind, spot, what) = (a["kind"].as_str().unwrap_or_default(), a["spot"] == true, a["said"].as_str().unwrap_or_default());
         let market = if spot { "spot " } else { "on-demand " };
         // One request for any of several pools (see `Ask::pools`): what AWS chose among them, or that none had one.
-        if let Some(pools) = a["pools"].as_u64().filter(|p| *p > 0) {
+        if let Some(pools) = a["pools"].as_u64().filter(|p| *p != 0) {
             said.push(match what {
                 "started" => format!("{market}{kind}{}, AWS's choice of {pools} pools", a["zone"].as_str().filter(|z| !z.is_empty()).map(|z| format!(" in {z}")).unwrap_or_default()),
                 "MaxSpotInstanceCountExceeded" | "VcpuLimitExceeded" => format!("your account's limit refused {pools} other pools"),
@@ -957,7 +990,7 @@ pub fn choice_said(j: &serde_json::Value) -> Option<String> {
 /// making the job to the job running, with how long each step took (ms). What the control plane kept is all that is
 /// said: a job from before, or a machine that could not say its part, has fewer steps.
 pub fn job_start(j: &serde_json::Value) -> serde_json::Value {
-    let n = |v: &serde_json::Value| v.as_u64().filter(|t| *t > 0);
+    let n = |v: &serde_json::Value| v.as_u64().filter(|t| *t != 0);
     let (Some(heard), started) = (n(&j["at_ms"]), n(&j["started_ms"])) else { return serde_json::Value::Null };
     let mut steps: Vec<(String, u64, String)> = vec![];
     let mut step = |what: &str, from: u64, to: u64, more: String| if to >= from && to - from < 86_400_000 { steps.push((what.to_string(), to - from, more)) };
@@ -971,7 +1004,7 @@ pub fn job_start(j: &serde_json::Value) -> serde_json::Value {
     let asked = asks_said(j);
     // (A wait for room under the account's spot limit first: said apart, as SuperCI's, not AWS's.)
     let asked_at = match n(&j["spot_waited_ms"]) { Some(w) if heard + w <= launched => { step("waited for room under your AWS spot limit", heard, heard + w, String::new()); heard + w } _ => heard };
-    step(if j["cloud"] == "aws" { "AWS gave a machine" } else { "its machine was asked for" }, asked_at, launched, asked.clone());
+    step(if j["cloud"] == "aws" || j["region"].is_string() { "AWS gave a machine" } else { "its machine was asked for" }, asked_at, launched, asked.clone());
     let m = &j["machine"];
     match (n(&m["script_ms"]), m["boot_s"].as_f64()) {
         (Some(script), Some(boot)) => {
@@ -1032,7 +1065,7 @@ pub fn runner_log_lines(log: &str, local: bool) -> Vec<String> {
 /// 3,000 IOPS; the IOPS a speed needs when only the speed was), and whether its files were in memory or on a local
 /// disk. Nothing for a job with no disk kept (another cloud's, or one that never got a machine).
 fn job_disk(j: &serde_json::Value) -> serde_json::Value {
-    let Some(gb) = j["disk_gb"].as_u64().filter(|_| j["cloud"] == "aws") else { return serde_json::Value::Null };
+    let Some(gb) = j["disk_gb"].as_u64().filter(|_| j["cloud"] == "aws" || j["region"].is_string()) else { return serde_json::Value::Null };
     let mibs = j["disk_mibs"].as_u64().unwrap_or(superci_core::spec::DISK_MIBS_INCLUDED as u64);
     let iops = j["disk_iops"].as_u64().unwrap_or((mibs * 4).max(superci_core::spec::DISK_IOPS_INCLUDED as u64));
     serde_json::json!({ "gb": gb, "mibs": mibs, "iops": iops, "ramdisk": j["ramdisk"] == true, "local_disk": j["local_disk"] == true })
@@ -1072,7 +1105,8 @@ fn aws_machine(j: &serde_json::Value) -> Option<(String, String, String)> {
         Some(c) => format!("{kind} · {c} CPU{}", text.strip_prefix(&format!("{c} CPU · {kind}")).unwrap_or_default().trim_end_matches(" · on-demand")),
         None => text.trim_end_matches(" · on-demand").to_string(),
     };
-    let market = if j["on_demand"] == true { on_demand_said(j) } else if j["spot_again"] == true { "Spot · an on-demand machine did not fit your AWS account's on-demand limit".to_string() } else {
+    let market = if j["on_demand"] == true { on_demand_said(j) } else if j["spot_again"] == true { "Spot · an on-demand machine did not fit your AWS account's on-demand limit".to_string()
+    } else if j["after_reclaim"] == true { "Spot · run again after AWS took back its spot machine, with nothing else in the order to run it".to_string() } else {
         // Why this one: its price, and the cheaper choice it was not, when that had no machine; and what was not asked
         // for at all, priced over an on-demand machine.
         let asks = j["asks"].as_array().cloned().unwrap_or_default();
@@ -1120,6 +1154,8 @@ fn gcp_machine(j: &serde_json::Value) -> Option<(String, String)> {
 fn off_spot(j: &serde_json::Value) -> Option<(String, Option<String>)> {
     // (Or why one kept off spot machines is on one after all: its on-demand machine did not fit the account's limit.)
     if j["spot_again"] == true && j["on_demand"] != true && (j["cloud"] == "aws" || j["cloud"] == "") { return Some(("On a spot machine again: an on-demand one does not fit your AWS account's on-demand limit".into(), None)) }
+    // (Or run again after AWS took its spot machine back, where nothing else in the order could run it.)
+    if j["after_reclaim"] == true && j["on_demand"] != true && j["cloud"] == "aws" { return Some(("On a spot machine again: run again after AWS took back its spot machine, with nothing else in the order to run it".into(), None)) }
     if j["on_demand"] != true { return None }
     // Run again after its cloud took its spot machine back (AWS, or a launcher's: GCP): SuperCI's own choice, whatever spot machines there were.
     let cloud = j["cloud"].as_str().unwrap_or_default();
@@ -1142,7 +1178,7 @@ fn off_spot(j: &serde_json::Value) -> Option<(String, Option<String>)> {
 /// was reached: how many, and where to ask AWS for more.
 fn spot_limit_notice(jobs: &[serde_json::Value]) -> String {
     let since = now_ms().saturating_sub(86_400_000);
-    let hit: Vec<String> = jobs.iter().filter(|j| j["at_ms"].as_u64().is_some_and(|at| at > since)).filter_map(|j| off_spot(j)?.1).collect();
+    let hit: Vec<String> = jobs.iter().filter(|j| j["at_ms"].as_u64().is_some_and(|at| superci_core::io::before(since, at))).filter_map(|j| off_spot(j)?.1).collect();
     let Some(region) = hit.first() else { return String::new() };
     format!(r#"<div class="notice warn"><span>{} in the last day ran on on-demand machines, at about twice the price: your AWS account's spot limit in {} was reached. <a href="{}" target="_blank" rel="noopener">Request more from AWS ↗</a></span></div>"#,
         jobs_word(hit.len() as u32), esc(&region_short(region)), esc(&superci_core::aws::spot_quota_link(region)))
@@ -1182,8 +1218,8 @@ impl Dashboard {
         let cf = std::env::var("SUPERCI_CLOUDFLARE_TOKEN").ok().filter(|t| !t.trim().is_empty()).map(|t| cloudflare::Session::from_token(&t));
         let modal = modal::Session::from_env();
         Dashboard { key: random_token(24), base: format!("http://localhost:{}", oauth_port()), planes: vec![], selected: 0, looked_cf: false, looked_aws: false, looked_modal: false,
-            status_key: folder_key(), status_secret: format!("DEVICE_KEY_{}_{}", now_ms() / 1000 + 12 * 3600, superci_core::crypto::random_id(6).to_uppercase()), keyed: HashSet::new(), cf_given: cf.is_some(), modal_given: modal.is_some(), store: None, named: String::new(), about: Default::default(), picture_asked_ms: 0, picture_owner: String::new(), kept_as: String::new(), kept_plane: None, found: vec![], found_about: HashMap::new(), owners_written: HashMap::new(), hello_sent: HashSet::new(), keep_failed: false, aws_ended: false, cf_ended: false, modal_ended: false, unanswered: vec![], aws_came: false, adding: false, aws_others: vec![], task: None, commanding: false, preloaded: None, notice: None, cf, cf_pending: None, cf_accounts: vec![], aws: None, aws_pending: None, aws_asked_ms: 0, gitlab_shown: String::new(), job_shown: Default::default(), run_shown: Default::default(), modal, modal_pending: None, return_to: String::new(), show_setup: false,
-            manifest_state: None, github_for: None, github_expected: None, deploying: Arc::new(Mutex::new(None)), deployed: Arc::new(Mutex::new(false)), deployed_to: Arc::new(Mutex::new(None)), moving: Arc::new(Mutex::new(None)), updating: Arc::new(Mutex::new(None)), quotas: HashMap::new(), quotas_for: None, aws_looks: HashMap::new(), aws_copying: HashMap::new(), aws_looking: Default::default(), aws_behind: HashMap::new(), budget_lifted: HashMap::new(), seen: HashMap::new(), flash: None, views: None, refreshing: false, measured_at: 0, measuring: false, cf_month: None, modal_month: None, aws_missing: Arc::new(Mutex::new(HashMap::new())), answered: HashSet::new(), first_asked: HashMap::new(), last_good: HashMap::new() }
+            status_key: folder_key(), status_secret: format!("DEVICE_KEY_{}_{}", now_ms() / 1000 + 12 * 3600, superci_core::crypto::random_id(6).to_uppercase()), keyed: HashSet::new(), cf_given: cf.is_some(), modal_given: modal.is_some(), modal_others: vec![], modal_came: false, store: None, named: String::new(), about: Default::default(), picture_asked_ms: 0, picture_owner: String::new(), kept_as: String::new(), kept_plane: None, found: vec![], found_about: HashMap::new(), owners_written: HashMap::new(), hello_sent: HashSet::new(), keep_failed: false, aws_ended: false, cf_ended: false, modal_ended: false, aws_ended_in: vec![], modal_ended_in: vec![], unanswered: vec![], aws_came: false, adding: false, aws_others: vec![], task: None, commanding: false, preloaded: None, notice: None, cf, cf_pending: None, cf_accounts: vec![], aws: None, aws_pending: None, aws_asked_ms: 0, gitlab_shown: String::new(), job_shown: Default::default(), run_shown: Default::default(), list_shown: Default::default(), modal, modal_pending: None, return_to: String::new(), show_setup: false,
+            manifest_state: None, github_for: None, github_expected: None, deploying: Arc::new(Mutex::new(None)), deployed: Arc::new(Mutex::new(false)), deployed_to: Arc::new(Mutex::new(None)), moving: Arc::new(Mutex::new(None)), updating: Arc::new(Mutex::new(None)), quotas: HashMap::new(), quotas_for: None, aws_looks: HashMap::new(), aws_copying: HashMap::new(), aws_looking: Default::default(), aws_behind: HashMap::new(), budget_lifted: HashMap::new(), seen: HashMap::new(), flash: None, views: None, refreshing: false, measured_at: 0, measuring: false, cf_month: None, modal_months: HashMap::new(), aws_missing: Arc::new(Mutex::new(HashMap::new())), answered: HashSet::new(), first_asked: HashMap::new(), last_good: HashMap::new() }
     }
 
     /// A dashboard that remembers: with SuperCI's own sign-ins from its folder, kept there again as they change. A
@@ -1198,9 +1234,16 @@ impl Dashboard {
         let its = match &kept.plane { Some(Plane::Aws { account_id, .. }) => accounts.iter().position(|a| &a.account_id == account_id), _ => None };
         if !accounts.is_empty() { d.aws = Some(accounts.remove(its.unwrap_or(0))) }
         d.aws_others = accounts;
-        if d.modal.is_none() { d.modal = kept.modal }
+        // Every Modal workspace kept; in hand, the kept control plane's own (else the first).
+        let mut workspaces: Vec<modal::Session> = kept.modal.into_iter().chain(kept.modal_more).collect();
+        let its = match &kept.plane { Some(Plane::Modal { workspace, .. }) => workspaces.iter().position(|m| &m.workspace == workspace), _ => None };
+        if d.modal.is_none() && !workspaces.is_empty() { d.modal = Some(workspaces.remove(its.unwrap_or(0))) }
+        d.modal_others = workspaces.into_iter().filter(|m| Some(&m.workspace) != d.modal.as_ref().map(|h| &h.workspace)).collect();
         d.aws_ended = kept.aws_ended && d.aws.is_none();
         (d.cf_ended, d.modal_ended) = (kept.cloudflare_ended && d.cf.is_none(), kept.modal_ended && d.modal.is_none());
+        // (One signed in to again since, by another SuperCI, is not ended.)
+        d.aws_ended_in = kept.aws_ended_in.into_iter().filter(|a| !d.aws.iter().chain(&d.aws_others).any(|s| &s.account_id == a)).collect();
+        d.modal_ended_in = kept.modal_ended_in.into_iter().filter(|w| d.modal_for(w).is_none()).collect();
         // The key the control planes were handed, while it lasts another day; else a new one, good for thirty days.
         match kept.key.filter(|k| key_until(&k.name) > now_ms() / 1000 + 86_400) {
             // (One from before each control plane had a key of its own goes on working until it can be replaced
@@ -1232,6 +1275,7 @@ impl Dashboard {
         let kept = || self.store.as_ref().map(|s| s.path().display().to_string()).unwrap_or_else(|| "nothing (no home folder)".into());
         match self.task.as_ref()? {
             Task::Login(Some("aws")) if self.adding && !self.aws_came => None,
+            Task::Login(Some("modal")) if self.adding && !self.modal_came => None,
             Task::Login(cloud) if cloud.is_none_or(|c| self.signed_in_with(c)) => self.signed_in_as().map(|now| format!("Signed in: {now}. Kept in {}; `superci logout` removes it.", kept())),
             Task::GitHub { login, done: true, .. } => Some(format!("GitHub is connected for {login}: its App is installed. Jobs with `runs-on: superci` in its repositories now come here.")),
             _ => None,
@@ -1333,7 +1377,11 @@ impl Dashboard {
     pub fn ended_notes(&self) -> Vec<String> {
         let mut notes = vec![];
         if self.cf_still_ended() { notes.push("The Cloudflare sign-in has expired: what is in Cloudflare was not looked at. `superci login cloudflare` signs in again.".to_string()) }
-        if self.modal_still_ended() { notes.push("Modal no longer accepts the sign-in: what is in Modal was not looked at. `superci login modal` signs in again.".to_string()) }
+        // (With no other Modal workspace signed in to, as one; beside others, each by its name.)
+        let modal_on = self.modal.is_some() || !self.modal_others.is_empty();
+        if self.modal_still_ended() && !modal_on { notes.push("Modal no longer accepts the sign-in: what is in Modal was not looked at. `superci login modal` signs in again.".to_string()) }
+        if modal_on { for w in &self.modal_ended_in { notes.push(modal_ended_in(w)) } }
+        if self.aws.is_some() || !self.aws_others.is_empty() { for a in &self.aws_ended_in { notes.push(aws_ended_in(a)) } }
         for u in &self.unanswered { let (cloud, why) = u.split_once(": ").unwrap_or((u, "")); notes.push(format!("{cloud} did not answer ({why}): what is there was not looked at.")) }
         notes
     }
@@ -1356,17 +1404,66 @@ impl Dashboard {
             else { e }
     }
 
+    /// Deploys the jobs' Modal Functions in the workspace a launcher is in, with its sign-in.
+    fn deploy_jobs(&self, plane: &Plane, url: &str, images: &std::collections::BTreeMap<String, superci_core::plane::RunnerImage>) -> Result<()> {
+        let workspace = launcher_workspace(url);
+        let session = self.modal_of_launcher(url).ok_or_else(|| self.modal_needed(&workspace))?;
+        eprintln!("Deploying the jobs' Modal Functions in {} (the first time builds their images there)…", session.workspace);
+        modal::deploy_jobs(session, plane.plane_id(), images)
+    }
+
     /// The same of Modal's.
     fn modal_over(&mut self) {
+        if let Some(w) = self.modal.as_ref().map(|m| m.workspace.clone()) { self.modal_workspace_ended(&w) }
         (self.modal, self.modal_ended, self.views) = (None, true, None);
+    }
+
+    /// An AWS account's sign-in that AWS ended (twelve hours at most): kept as ended by its account, and said by it
+    /// while other sign-ins go on (`ended_notes`), until it is signed in to again (`add_account`).
+    fn aws_account_ended(&mut self, account: &str) {
+        if !self.aws_ended_in.iter().any(|a| a == account) { self.aws_ended_in.push(account.to_string()) }
+    }
+
+    /// Several AWS accounts or Modal workspaces signed in to and none named for what is made: which one is asked,
+    /// never guessed (`how`: the command that names it). None: one or none signed in to, or one named.
+    fn which_aws(&self, named: &str, how: &str) -> Option<Response> {
+        let all: Vec<String> = self.aws_accounts().into_iter().map(|a| a.account_id).collect();
+        (named.is_empty() && all.len() > 1).then(|| message(409, "Which AWS account?", &format!("SuperCI is signed in to {}. Say which one: {}. Nothing has changed.", esc(&all.join(", ")), esc(how))))
+    }
+
+    fn which_modal(&self, named: &str, how: &str) -> Option<Response> {
+        let all: Vec<String> = self.modal_accounts().into_iter().map(|m| m.workspace).collect();
+        (named.is_empty() && all.len() > 1).then(|| message(409, "Which Modal workspace?", &format!("SuperCI is signed in to {}. Say which one: {}. Nothing has changed.", esc(&all.join(", ")), esc(how))))
+    }
+
+    /// The Modal workspaces signed in to, by name.
+    pub fn modal_workspaces(&self) -> Vec<String> { self.modal_accounts().into_iter().map(|m| m.workspace).collect() }
+
+    /// AWS's sign-in to `account` is needed and not here: said as ended, by its account, when AWS ended it; else as
+    /// `why` says.
+    fn aws_needed(&self, account: &str, why: &str) -> Response {
+        if self.aws_ended_in.iter().any(|a| a == account) { return message(403, &format!("Sign in to AWS account {} again", esc(account)), &esc(&aws_ended_in(account))) }
+        message(403, "Sign in with AWS first", why)
+    }
+
+    /// A Modal workspace's sign-in is needed and not here: said as ended, by its name, when Modal stopped taking it.
+    pub(crate) fn modal_needed(&self, workspace: &str) -> String {
+        if self.modal_ended_in.iter().any(|w| w == workspace) { modal_ended_in(workspace) } else { format!("Sign in with Modal to the workspace {workspace} first: `superci login modal --add`.") }
+    }
+
+    /// The same of a Modal workspace whose sign-in Modal no longer takes.
+    fn modal_workspace_ended(&mut self, workspace: &str) {
+        if !self.modal_ended_in.iter().any(|w| w == workspace) { self.modal_ended_in.push(workspace.to_string()) }
     }
 
     /// For a command that changes a setting of the control plane in use: when that one is known from the last run and
     /// its cloud is signed in to, nothing more is looked for (finding control planes asks a cloud in every region);
     /// else as `ready`.
     pub fn ready_for_settings(&mut self) -> Result<()> {
+        // (Another one named, `--plane=ID`: looked for as `ready` does, never refused for not being the one known.)
+        let other_named = view::named().is_some_and(|n| !self.planes.get(self.selected).is_some_and(|p| view::is(p, &n)));
         match self.planes.get(self.selected).map(|p| p.cloud()) {
-            Some(cloud) if self.preloaded.is_some() && self.signed_in_with(cloud) => Ok(()),
+            Some(cloud) if !other_named && self.preloaded.is_some() && self.signed_in_with(cloud) => Ok(()),
             _ => self.ready(),
         }
     }
@@ -1485,12 +1582,19 @@ impl Dashboard {
         let said = cloudflare::refused(v.plane.url(), &self.status_key)?;
         // (Online, it said a version: one from before versions were said reads as the first.)
         if view::older(v.version.as_deref(), NAMES_SINCE) {
-            return Some(format!("The control plane runs SuperCI {}, which reads this computer's key under its old name. Sign in again where it runs (`superci login`) so it is handed that way, or update the control plane (`superci planes update`).", v.version.as_deref().unwrap_or("of an older version")))
+            return Some(format!("The control plane runs SuperCI {}, which reads this computer's key under its old name. Sign in again where it runs (`{}`) so it is handed that way, or update the control plane (`superci planes update`).", v.version.as_deref().unwrap_or("of an older version"), self.login_command()))
         }
         if said.starts_with(superci_core::plane::KEY_REFUSED) && view::older(Some(DASHBOARD_VERSION), v.version.as_deref().unwrap_or_default()) {
             return Some(format!("The control plane runs SuperCI {}, newer than this SuperCI ({DASHBOARD_VERSION}), and does not take its key: update SuperCI (npx @superci/cli@latest).", v.version.as_deref().unwrap_or_default()))
         }
-        Some("The control plane does not take this computer's key (it expired or was replaced). Sign in again where it runs (`superci login`) to hand it a new one.".to_string())
+        Some(format!("The control plane does not take this computer's key (it expired or was replaced). Sign in again where it runs (`{}`) to hand it a new one.", self.login_command()))
+    }
+
+    /// The sign-in to give: with several workspaces kept on this computer, `superci login` alone refuses until it
+    /// is told which, so the workspace is named.
+    fn login_command(&self) -> String {
+        let several = self.store.as_ref().and_then(|s| s.root()).is_some_and(|r| crate::store::listed(&r, Some(&self.workspace())).len() > 1);
+        if several { format!("superci login --workspace={}", self.workspace()) } else { "superci login".to_string() }
     }
 
     /// Every control plane found in the clouds signed in to, the one in use marked.
@@ -1512,12 +1616,18 @@ impl Dashboard {
     pub fn plane_in_use(&self) -> Option<Plane> { self.plane().ok() }
     pub fn cloudflare_accounts(&self) -> &[(String, String)] { &self.cf_accounts }
 
+    /// The Modal workspace a control plane would be deployed in: the one named, when it is signed in to (None: not
+    /// signed in to), else the one in hand.
+    pub fn modal_workspace(&self, asked: Option<&str>) -> Option<String> {
+        match asked { Some(a) => self.modal_for(a).map(|m| m.workspace.clone()), None => self.modal.as_ref().map(|m| m.workspace.clone()) }
+    }
+
     /// Where SuperCI is signed in, in words (nothing: nowhere).
     pub fn signed_in_as(&self) -> Option<String> {
         let mut at = vec![];
         for a in self.aws_accounts() { at.push(format!("AWS account {}", a.account_id)) }
         if self.cf.is_some() { at.push(if self.cf_given { "Cloudflare (a token given for this run)".to_string() } else { "Cloudflare".to_string() }) }
-        if let Some(m) = &self.modal { at.push(format!("Modal workspace {}", m.workspace)) }
+        for m in self.modal_accounts() { at.push(format!("Modal workspace {}", m.workspace)) }
         if at.is_empty() { None } else { Some(at.join(", ")) }
     }
 
@@ -1643,7 +1753,7 @@ impl Dashboard {
             let mut have: Vec<Plane> = self.planes.iter().filter(|p| !matches!(p, Plane::Seen { .. })).cloned().collect();
             if let Some(k) = self.kept_plane.clone().filter(|k| !have.iter().any(|p| p.plane_id() == k.plane_id())) { have.push(k) }
             have.retain(|p| self.keyed.contains(p.plane_id()));
-            let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), own: self.own() };
+            let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
             for p in have {
                 if before_names(p.url()) { let _ = writer.drop(&p, &old_key_name(&self.status_secret)); }
                 match writer.drop(&p, &self.status_secret) {
@@ -1655,12 +1765,13 @@ impl Dashboard {
         if let Some(refresh) = self.cf.as_ref().filter(|_| !self.cf_given).and_then(|s| s.refresh_token()) {
             said.push(if cloudflare::end_sign_in(refresh) { "Cloudflare ended SuperCI's sign-in.".into() } else { "Cloudflare did not confirm ending SuperCI's sign-in; it is removed here.".to_string() });
         }
-        if self.modal.is_some() && !self.modal_given { said.push("SuperCI's Modal token is removed here; it stays listed in Modal (Settings → API tokens) until deleted there.".into()) }
+        if (self.modal.is_some() && !self.modal_given) || !self.modal_others.is_empty() { said.push("SuperCI's Modal token is removed here; it stays listed in Modal (Settings → API tokens) until deleted there.".into()) }
         if self.aws.is_some() { said.push("SuperCI's AWS sign-in is removed here; AWS ends it by itself within twelve hours of when it was made.".into()) }
         said.push(if store.remove()? { format!("Removed {}.", store.path().display()) } else { "Nothing was kept on this machine.".into() });
         // As on a first start: no sign-in (but one given by name for this run), no control plane, a new key.
         if !self.cf_given { self.cf = None }
         if !self.modal_given { self.modal = None }
+        self.modal_others.clear();
         self.aws = None;
         self.aws_others.clear();
         // (Signed out, the workspace is still called what it was; whose jobs it ran is not known any more.)
@@ -1669,6 +1780,7 @@ impl Dashboard {
         self.set_about(about);
         (self.picture_owner, self.picture_asked_ms) = (String::new(), 0);
         (self.aws_ended, self.cf_ended, self.modal_ended, self.looked_cf, self.looked_aws, self.looked_modal) = (false, false, false, false, false, false);
+        (self.aws_ended_in, self.modal_ended_in) = (vec![], vec![]);
         (self.planes, self.selected, self.kept_plane, self.preloaded, self.views) = (vec![], 0, None, None, None);
         (self.found, self.found_about) = (vec![], HashMap::new());
         self.cf_accounts.clear();
@@ -1683,17 +1795,22 @@ impl Dashboard {
     fn kept(&self) -> Kept {
         let mut planes: Vec<String> = self.keyed.iter().cloned().collect();
         planes.sort();
+        // (One named for this command alone, `--plane=ID`, is not kept as the one in use: the one kept stays.)
+        let used = view::named().and(self.kept_plane.as_ref()).and_then(|k| self.planes.iter().position(|p| p.plane_id() == k.plane_id())).unwrap_or(self.selected);
         Kept {
             cloudflare: if self.cf_given { None } else { self.cf.clone() },
             aws: self.aws_accounts().into_iter().next(),
             aws_more: self.aws_accounts().into_iter().skip(1).collect(),
             modal: if self.modal_given { None } else { self.modal.clone() },
+            modal_more: self.modal_others.clone(),
             key: Some(Key { name: self.status_secret.clone(), value: self.status_key.clone(), planes }),
-            plane: self.planes.get(self.selected).filter(|p| !matches!(p, Plane::Seen { .. })).cloned().or_else(|| self.kept_plane.clone()),
-            planes_more: self.planes.iter().enumerate().filter(|(i, p)| *i != self.selected && !matches!(p, Plane::Seen { .. })).map(|(_, p)| p.clone()).collect(),
+            plane: self.planes.get(used).filter(|p| !matches!(p, Plane::Seen { .. })).cloned().or_else(|| self.kept_plane.clone()),
+            planes_more: self.planes.iter().enumerate().filter(|(i, p)| *i != used && !matches!(p, Plane::Seen { .. })).map(|(_, p)| p.clone()).collect(),
             aws_ended: self.aws_ended && self.aws.is_none() && self.aws_others.is_empty(),
             cloudflare_ended: self.cf_still_ended(),
             modal_ended: self.modal_still_ended(),
+            aws_ended_in: self.aws_ended_in.clone(),
+            modal_ended_in: self.modal_ended_in.clone(),
         }
     }
 
@@ -1721,7 +1838,7 @@ impl Dashboard {
         // is in it: what a workspace picking among an account's CIs shows), once it changes.
         let owners = about.hosts.iter().map(|(kind, name)| format!("{kind}:{name}")).collect::<Vec<_>>().join(",");
         if !owners.is_empty() && self.owners_written.get(v.plane.plane_id()) != Some(&owners) {
-            let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), own: self.own() };
+            let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
             // (Tried once a session: without its cloud's sign-in here, the next session that has it writes it.)
             let _ = writer.put(&v.plane, "OWNERS", &owners);
             self.owners_written.insert(v.plane.plane_id().to_string(), owners);
@@ -1788,7 +1905,7 @@ impl Dashboard {
     pub fn other_accounts_signed_in(&self) -> Vec<(&'static str, String)> {
         let mut out = vec![];
         if self.cf.is_some() { out.push(("cloudflare", if self.cf_given { "a token given for this run".to_string() } else { "signed in".to_string() })) }
-        if let Some(m) = &self.modal { out.push(("modal", m.workspace.clone())) }
+        for m in self.modal_accounts() { out.push(("modal", m.workspace)) }
         out
     }
 
@@ -1829,6 +1946,14 @@ impl Dashboard {
 
     /// What the AWS account in hand allows, as last looked at (see `aws::Look`).
     fn aws_look(&self) -> Option<&aws::Look> { self.aws.as_ref().and_then(|a| self.aws_looks.get(&a.account_id)).map(|(_, look)| look) }
+
+    /// A region the AWS account in hand has not turned on (an opt-in region, as its look found): said with what to
+    /// do, before anything is made there.
+    fn not_turned_on(&self, region: &str) -> Option<Response> {
+        let (account, look) = (self.aws.as_ref()?, self.aws_look()?);
+        look.not_enabled.iter().any(|r| r == region).then(|| message(409, &format!("AWS account {} has not turned on {}", account.account_id, region_short(region)),
+            &format!("AWS keeps {} ({region}) off until the account's owner turns it on: in AWS's console, Account → AWS Regions. Then Refresh under Control plane.", region_short(region))))
+    }
 
     /// The AWS account in hand, as a section of the pages where a control plane or runners are set up: what it
     /// allows of what SuperCI does there (its regions, spot and on-demand machines, how many CPUs at once, the image
@@ -1935,7 +2060,7 @@ impl Dashboard {
         if let (Some(region), true) = (look.asked_in.as_deref(), look.spot_cpus.is_some() || look.on_demand_cpus.is_some()) {
             let n = |cpus: Option<u32>| cpus.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
             let (limit, code) = if spot_refused { (look.on_demand_cpus, superci_core::aws::ON_DEMAND_CPU_QUOTA) } else { (look.spot_cpus, superci_core::aws::SPOT_CPU_QUOTA) };
-            let jobs = limit.map(|c| if c < 8 { "One job of the default size at a time".to_string() } else { format!("{} jobs of the default size at a time", c / 4) }).unwrap_or_default();
+            let jobs = limit.map(default_jobs_at_once).unwrap_or_default();
             // Spot and on-demand are raised apart: one button, each in its menu (only the one jobs can use, when the
             // other is refused).
             let on_demand_refused = matches!(look.on_demand, Some(aws::Answer::Refused(_)));
@@ -1966,15 +2091,15 @@ impl Dashboard {
         let (usable, without) = (look.usable_regions(), look.regions_without_image());
         if !usable.is_empty() || !without.is_empty() {
             let copying = self.aws_copying.get(&account).cloned().unwrap_or_default();
-            // The account's own copy, of an older build than its maker's newest: said, with copying the new one in.
+            // The account's own copy, of an older build than the one this SuperCI uses: said, with copying that one in.
             let behind = self.aws_behind.get(&account).and_then(|b| b.first()).cloned();
             let being_copied = |r: &&str| copying.iter().any(|c| c == *r);
             let (more, end) = match (&behind, usable.is_empty()) {
                 // In none of its regions: nothing can run until it is copied in (setting up offers that first).
                 (_, true) if without.iter().any(being_copied) => ("It is being copied in: about ten minutes.".to_string(), String::new()),
-                (_, true) => (esc("No job can start there until it is copied in: about ten minutes, and about $1.50 a month for the copy's storage in your account."), String::new()),
+                (_, true) => (esc("It is copied in as a control plane or its runners are set up there: about seven minutes, and about $1.50 a month for the copy's storage in your account."), String::new()),
                 (Some((region, _, newest, true)), _) => (esc(&format!("The build of {} is being copied into {}: about ten minutes. Jobs start from your older copy until it is there.", aws::build_day(newest), region_short(region))), String::new()),
-                (Some((region, have, newest, false)), _) => (esc(&format!("Your copy in {} is the build of {}. Its maker has one of {} out.", region_short(region), aws::build_day(have), aws::build_day(newest))),
+                (Some((region, have, newest, false)), _) => (esc(&format!("Your copy in {} is the build of {}. This SuperCI uses the build of {}.", region_short(region), aws::build_day(have), aws::build_day(newest))),
                     format!(r#"<form method="post" action="/aws/image"><input type="hidden" name="account" value="{}"><input type="hidden" name="region" value="{}"><input type="hidden" name="newer" value="1"><button class="button secondary sm">Copy the new one in</button></form>"#, esc(&account), esc(region))),
                 // Where jobs run it is there. A region the account may also use lacks it: nothing is wrong, and it
                 // is copied in at a press by whoever wants jobs there too.
@@ -1993,6 +2118,14 @@ impl Dashboard {
             // when there is more to say, or nowhere to run.)
             let said_by_regions = !in_use.is_empty() && behind.is_none() && !usable.is_empty() && !without.iter().any(being_copied);
             if !said_by_regions { rows.push(row("Runner image", value, more, if end.is_empty() { String::new() } else { format!(r#"<span class="acct-do">{end}</span>"#) })) }
+        }
+        // Kinds of runner image jobs asked for in a region that has none (arm64, GPU, Windows): the jobs ran elsewhere,
+        // or waited; copied in at a press, with this sign-in (the control plane makes no copies).
+        for (_, region, kind, last) in v.map(|v| v.images_asked()).unwrap_or_default().into_iter().filter(|(a, ..)| *a == account) {
+            let copy = format!(r#"<form method="post" action="/aws/image"><input type="hidden" name="account" value="{}"><input type="hidden" name="region" value="{}"><input type="hidden" name="kind" value="{}"><input type="hidden" name="next"><button class="button secondary sm">Copy into {}</button></form>"#,
+                esc(&account), esc(&region), esc(&kind), esc(&region_short(&region)));
+            rows.push(row("Image asked for", format!("{} in {}", esc(&kind), esc(&region_short(&region))),
+                esc(&format!("Jobs asked for it there (the last {}) and ran elsewhere or waited: it is not published there. Copying it in takes about seven minutes, and about $1.50 a month for its storage.", ago(last))), format!(r#"<span class="acct-do">{copy}</span>"#)));
         }
         if let (Some(org), Some(managed)) = (&look.organization_id, look.management_account.as_deref().filter(|m| *m != account)) {
             rows.push(row("Organization", esc(org), esc(&format!("Managed from account {managed}: its policies are not this account's to read or change.")), String::new()));
@@ -2026,7 +2159,8 @@ impl Dashboard {
         match plane {
             Plane::Aws { account_id, .. } => self.aws.iter().chain(self.aws_others.iter()).any(|a| &a.account_id == account_id),
             Plane::Cloudflare { .. } => self.cf.is_some(),
-            Plane::Modal { .. } => self.modal.is_some(),
+            // (Signed in to Modal at all: one of another workspace is said by `Own::check`, with which.)
+            Plane::Modal { .. } => self.modal.is_some() || !self.modal_others.is_empty(),
             Plane::Seen { .. } => false,
         }
     }
@@ -2044,12 +2178,50 @@ impl Dashboard {
     /// Makes one of the control planes listed the one that pages and changes act on, with its own account's sign-in.
     fn select(&mut self, i: usize) {
         self.selected = i;
-        if let Some(Plane::Aws { account_id, .. }) = self.planes.get(i).cloned() { self.hold_account(&account_id); }
+        match self.planes.get(i).cloned() {
+            Some(Plane::Aws { account_id, .. }) => { self.hold_account(&account_id); }
+            Some(Plane::Modal { workspace, .. }) => self.hold_workspace(&workspace),
+            _ => {}
+        }
+    }
+
+    /// Every AWS account signed in to whose sign-in still gives credentials, with them.
+    fn aws_all(&mut self) -> Vec<(String, superci_core::aws::Credentials)> {
+        self.aws.iter_mut().chain(self.aws_others.iter_mut()).filter_map(|s| Some((s.account_id.clone(), s.credentials().ok()?))).collect()
+    }
+
+    /// Every Modal workspace signed in to, in one order (by workspace) whichever is in hand.
+    fn modal_accounts(&self) -> Vec<modal::Session> {
+        let mut all: Vec<modal::Session> = self.modal.iter().chain(&self.modal_others).cloned().collect();
+        all.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        all
+    }
+
+    /// The sign-in to a Modal workspace, when it is kept.
+    fn modal_for(&self, workspace: &str) -> Option<&modal::Session> { self.modal.iter().chain(&self.modal_others).find(|m| m.workspace == workspace) }
+
+    /// The sign-in to the workspace a Modal launcher is in (its address says which).
+    fn modal_of_launcher(&self, url: &str) -> Option<&modal::Session> { self.modal.iter().chain(&self.modal_others).find(|m| url.starts_with(&format!("https://{}--", m.workspace))) }
+
+    /// Takes the sign-in to a Modal workspace in hand, when it is kept.
+    fn hold_workspace(&mut self, workspace: &str) {
+        let Some(i) = self.modal_others.iter().position(|m| m.workspace == workspace) else { return };
+        let theirs = self.modal_others.remove(i);
+        if let Some(was) = self.modal.replace(theirs) { self.modal_others.push(was) }
+    }
+
+    /// A sign-in to Modal that just came back: a new workspace is added beside the others, a known one is renewed.
+    fn came_modal(&mut self, session: modal::Session) {
+        self.modal_others.retain(|m| m.workspace != session.workspace);
+        self.modal_ended_in.retain(|w| *w != session.workspace);
+        if let Some(was) = self.modal.replace(session) { if self.modal.as_ref().is_some_and(|now| now.workspace != was.workspace) { self.modal_others.push(was) } }
+        (self.modal_ended, self.modal_pending, self.looked_modal, self.modal_came) = (false, None, false, true);
     }
 
     /// A sign-in to AWS that just came back: a new account is added beside the others, a known one is renewed.
     fn add_account(&mut self, session: aws::Session) {
         self.aws_others.retain(|a| a.account_id != session.account_id);
+        self.aws_ended_in.retain(|a| *a != session.account_id);
         if let Some(was) = self.aws.replace(session) { if self.aws.as_ref().is_some_and(|now| now.account_id != was.account_id) { self.aws_others.push(was) } }
         (self.aws_ended, self.looked_aws, self.aws_came) = (false, false, true);
     }
@@ -2059,7 +2231,8 @@ impl Dashboard {
     /// changed itself meanwhile. Without it the next write here would put the old state back and undo that sign-in.
     fn take_in(&mut self) {
         let Some(store) = self.store.clone() else { return };
-        let on_disk = store.read();
+        // (A file half-written by another program: taken in once it is whole, not as every sign-in ended.)
+        let Some(on_disk) = store.read_whole() else { return };
         let value = |k: &Kept| serde_json::to_value(k).unwrap_or_default();
         let (disk, last, mine) = (value(&on_disk), serde_json::from_str::<serde_json::Value>(&self.kept_as).unwrap_or_default(), value(&self.kept()));
         if disk == last { return }
@@ -2075,7 +2248,15 @@ impl Dashboard {
             (self.aws_others, self.aws_ended, self.looked_aws, took) = (all, on_disk.aws_ended, false, true);
         }
         if theirs("cloudflare") && !self.cf_given { (self.cf, self.cf_ended, self.looked_cf, took) = (on_disk.cloudflare, on_disk.cloudflare_ended, false, true); self.cf_accounts.clear(); }
-        if theirs("modal") && !self.modal_given { (self.modal, self.modal_ended, self.looked_modal, took) = (on_disk.modal, on_disk.modal_ended, false, true) }
+        if (theirs("modal") || theirs("modal_more")) && !self.modal_given {
+            let held = self.modal.as_ref().map(|m| m.workspace.clone());
+            let mut all: Vec<modal::Session> = on_disk.modal.into_iter().chain(on_disk.modal_more).collect();
+            let at = held.and_then(|h| all.iter().position(|m| m.workspace == h)).unwrap_or(0);
+            self.modal = if all.is_empty() { None } else { Some(all.remove(at)) };
+            (self.modal_others, self.modal_ended, self.looked_modal, took) = (all, on_disk.modal_ended, false, true);
+        }
+        if theirs("aws_ended_in") { (self.aws_ended_in, took) = (on_disk.aws_ended_in.clone(), true) }
+        if theirs("modal_ended_in") { (self.modal_ended_in, took) = (on_disk.modal_ended_in.clone(), true) }
         if theirs("key") { if let Some(k) = on_disk.key { (self.status_key, self.status_secret, self.keyed, took) = (k.value, k.name, k.planes.into_iter().collect(), true) } }
         if took {
             self.views = None;
@@ -2083,7 +2264,7 @@ impl Dashboard {
             // too (it was taken for this one's own, and the write put it back as it was).
             let mut known = last.clone();
             let now = value(&self.kept());
-            ["aws", "aws_more", "aws_ended", "cloudflare", "cloudflare_ended", "modal", "modal_ended", "key"].into_iter().filter(|f| now[*f] == disk[*f]).for_each(|field| {
+            ["aws", "aws_more", "aws_ended", "cloudflare", "cloudflare_ended", "modal", "modal_more", "modal_ended", "aws_ended_in", "modal_ended_in", "key"].into_iter().filter(|f| now[*f] == disk[*f]).for_each(|field| {
                 // (One the file leaves out, as it leaves out what is not there: left out too.)
                 match (&disk[field], known.as_object_mut()) { (serde_json::Value::Null, Some(o)) => { o.remove(field); } (v, _) => known[field] = v.clone() }
             });
@@ -2162,7 +2343,7 @@ impl Dashboard {
                 if let Some(pending) = asked {
                     if let Ok(Some(session)) = modal::wait(&pending, 2.0) {
                         let mut d = lock(&shared);
-                        (d.modal, d.modal_pending, d.looked_modal) = (Some(session), None, false);
+                        d.came_modal(session);
                     }
                 }
                 let mut d = lock(&shared);
@@ -2207,6 +2388,13 @@ impl Dashboard {
         self.cf.as_mut().ok_or_else(|| "Sign in with Cloudflare first.".to_string())?.client()
     }
 
+    /// The kept Cloudflare sign-in, made sure of where its time is up: renewed as any command would, or, where
+    /// Cloudflare no longer renews it, said as ended (see `cloudflare`). One not due yet is taken as it is: nothing is
+    /// asked of Cloudflare for it. (A token given by name is never due: see `Session::from_token`.)
+    pub fn check_cloudflare(&mut self) {
+        if self.cf.as_ref().is_some_and(|s| s.due()) { let _ = self.cloudflare(); }
+    }
+
     pub(crate) fn cloudflare(&mut self) -> Result<Cloudflare> {
         let ended = self.cf_ended;
         if self.cf.is_none() { return Err(if ended { CF_ENDED } else { "Sign in with Cloudflare first." }.into()) }
@@ -2227,7 +2415,8 @@ impl Dashboard {
 
     /// Whose the sign-ins kept are (see `Own`).
     fn own(&self) -> Own {
-        Own { aws: self.aws.as_ref().map(|a| a.account_id.clone()), cf: self.cf_accounts.iter().map(|(id, _)| id.clone()).collect(), modal: self.modal.as_ref().map(|m| m.workspace.clone()) }
+        Own { aws: self.aws_accounts().into_iter().map(|a| a.account_id).collect(), cf: self.cf_accounts.iter().map(|(id, _)| id.clone()).collect(), modal: self.modal_accounts().into_iter().map(|m| m.workspace).collect(),
+            aws_ended: self.aws_ended_in.clone(), modal_ended: self.modal_ended_in.clone() }
     }
 
     /// Writes the control plane's settings that are not secrets (where jobs run, its launchers): what changed from
@@ -2246,6 +2435,28 @@ impl Dashboard {
         Ok(None)
     }
 
+    /// Writes a launcher just deployed: the launchers, and for a further runner its account and its record, in one write.
+    /// Waits for the control plane to show it.
+    #[allow(clippy::too_many_arguments)]
+    fn put_runner(&mut self, plane: &Plane, status: &serde_json::Value, records: &Records, launchers: &[Launcher], word: &str, provider: &str, cloud_id: &str) -> Result<()> {
+        let (mut before, mut after) = (launchers_in(status), settings_doc(None, Some(launchers)));
+        if word != provider {
+            let mut now = records.clone();
+            if !now.accounts.iter().any(|a| a.name == word) { now.accounts.push(Account { name: word.to_string(), provider: provider.to_string(), cloud_id: Some(cloud_id.to_string()) }) }
+            // (Modal's Functions, beside its sandboxes: a row of their own, taken out until someone puts them in.)
+            let functions = format!("{word}-functions");
+            now.runners.retain(|r| r.name != word && r.name != functions);
+            now.runners.push(RunnerRecord { name: word.to_string(), account: word.to_string(), gone: false, on_demand: false, function: false });
+            if provider == "modal" { now.runners.push(RunnerRecord { name: functions, account: word.to_string(), gone: false, on_demand: false, function: true }) }
+            (before["accounts"], before["runners"]) = (json_value(&records.accounts), json_value(&records.runners));
+            (after["accounts"], after["runners"]) = (json_value(&now.accounts), json_value(&now.runners));
+        }
+        self.put_as_said(plane, status, before, after)?;
+        let word = word.to_string();
+        wait_for(plane.url(), &self.status_key, move |s| s["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == word.as_str())));
+        Ok(())
+    }
+
     /// `put_settings` of changes meant as said, not made from what a page showed: one whose way is gone (an item another
     /// computer took out meanwhile) stops what was asked here, saying so.
     fn put_as_said(&mut self, plane: &Plane, status: &serde_json::Value, before: serde_json::Value, after: serde_json::Value) -> Result<()> {
@@ -2257,8 +2468,8 @@ impl Dashboard {
         self.own().check(plane)?;
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cloudflare()?.put_secret(account_id, script, name, value),
-            Plane::Aws { region, plane_id, .. } => aws_plane::put_secret(&self.aws_creds()?, region, plane_id, name, value),
-            Plane::Modal { plane_id, .. } => modal::put_setting(self.modal.as_ref().ok_or("Sign in with Modal first.")?, plane_id, name, value),
+            Plane::Aws { account_id, region, plane_id, .. } => aws_plane::put_secret(&self.aws_creds_of(account_id)?, region, plane_id, name, value),
+            Plane::Modal { workspace, plane_id, .. } => modal::put_setting(self.modal_session_of(workspace)?, plane_id, name, value),
             Plane::Seen { .. } => Err("This control plane is known only from AWS: sign in where it runs to change it.".into()),
         }
     }
@@ -2268,8 +2479,8 @@ impl Dashboard {
         self.own().check(plane)?;
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cloudflare()?.delete_secret(account_id, script, name),
-            Plane::Aws { region, plane_id, .. } => aws_plane::delete_secret(&self.aws_creds()?, region, plane_id, name),
-            Plane::Modal { plane_id, .. } => modal::put_setting(self.modal.as_ref().ok_or("Sign in with Modal first.")?, plane_id, name, ""),
+            Plane::Aws { account_id, region, plane_id, .. } => aws_plane::delete_secret(&self.aws_creds_of(account_id)?, region, plane_id, name),
+            Plane::Modal { workspace, plane_id, .. } => modal::put_setting(self.modal_session_of(workspace)?, plane_id, name, ""),
             Plane::Seen { .. } => Err("This control plane is known only from AWS: sign in where it runs to change it.".into()),
         }
     }
@@ -2286,18 +2497,56 @@ impl Dashboard {
         self.take_in();
         if !due(self) { return }
         if let Some(s) = self.aws.as_mut().filter(|s| s.due()) {
-            if let Err(e) = s.credentials() { if e.starts_with(aws::ENDED) { (self.aws, self.aws_ended, self.views) = (None, true, None) } }
+            if let Err(e) = s.credentials() { if e.starts_with(aws::ENDED) { let a = s.account_id.clone(); self.aws_account_ended(&a); (self.aws, self.aws_ended, self.views) = (None, true, None) } }
         }
-        // (Another account's that AWS no longer renews: left out, as the one in hand is.)
-        self.aws_others.retain_mut(|s| !s.due() || !s.credentials().is_err_and(|e| e.starts_with(aws::ENDED)));
+        // (Another account's that AWS no longer renews: left out, as the one in hand is, and said by its account.)
+        for i in (0..self.aws_others.len()).rev() { if self.aws_others[i].due() { let _ = self.other_credentials(i); } }
         self.keep();
+    }
+
+    /// The credentials of a further AWS account's sign-in (`aws_others[i]`), renewed when due. One AWS no longer renews
+    /// is left out, as the one in hand is, and said by its account.
+    fn other_credentials(&mut self, i: usize) -> Result<superci_core::aws::Credentials> {
+        let creds = self.aws_others[i].credentials();
+        if creds.as_ref().is_err_and(|e| e.starts_with(aws::ENDED)) {
+            let a = self.aws_others.remove(i).account_id;
+            self.aws_account_ended(&a);
+            self.views = None;
+            return Err(aws_ended_in(&a))
+        }
+        creds
+    }
+
+    /// The credentials of an AWS account signed in to, whichever is in hand: what is done for a control plane is done
+    /// with its own account's (a move between accounts, a delete or update of one not selected).
+    fn aws_creds_of(&mut self, account: &str) -> Result<superci_core::aws::Credentials> {
+        // (The one in hand; or, signed in nowhere, as that says.)
+        if self.aws.as_ref().is_some_and(|a| a.account_id == account) || (self.aws.is_none() && self.aws_others.is_empty()) { return self.aws_creds() }
+        // (Each due renewed as the one in hand is, one SuperCI at a time: one AWS no longer renews is left out.)
+        self.aws_renewed();
+        if self.aws.as_ref().is_some_and(|a| a.account_id == account) { return self.aws_creds() }
+        let Some(i) = self.aws_others.iter().position(|a| a.account_id == account) else {
+            return Err(if self.aws_ended_in.iter().any(|a| a == account) { aws_ended_in(account) } else { format!("Sign in with AWS to account {account} first: `superci login aws --add`.") })
+        };
+        self.other_credentials(i)
+    }
+
+    /// The sign-in to a Modal workspace signed in to, whichever is in hand.
+    fn modal_session_of(&self, workspace: &str) -> Result<&modal::Session> {
+        if self.modal.is_none() && self.modal_others.is_empty() { return Err("Sign in with Modal first.".into()) }
+        self.modal_for(workspace).ok_or_else(|| self.modal_needed(workspace))
     }
 
     fn aws_creds(&mut self) -> Result<superci_core::aws::Credentials> {
         self.aws_renewed();
-        match self.aws.as_mut().ok_or("Sign in with AWS first.")?.credentials() {
+        let session = self.aws.as_mut().ok_or("Sign in with AWS first.")?;
+        match session.credentials() {
             // Over on AWS's side (they last twelve hours at most): forgotten here, so the pages ask for it again.
-            Err(e) if e.starts_with(aws::ENDED) => { self.aws = None; self.aws_ended = true; self.views = None; Err(format!("{}. Sign in with AWS again.", aws::ENDED)) }
+            Err(e) if e.starts_with(aws::ENDED) => {
+                let a = session.account_id.clone();
+                self.aws_account_ended(&a);
+                self.aws = None; self.aws_ended = true; self.views = None; Err(format!("{}. Sign in with AWS again.", aws::ENDED))
+            }
             r => r,
         }
     }
@@ -2339,7 +2588,7 @@ impl Dashboard {
                 Some((Ok(creds), account)) => aws.push((creds, account)),
                 // Over on AWS's side (a sign-in lasts twelve hours at most, and one kept from yesterday has ended):
                 // forgotten, so the pages ask for it again.
-                Some((Err(e), _)) if e.starts_with(aws::ENDED) => { self.aws = None; self.aws_ended = true }
+                Some((Err(e), account)) if e.starts_with(aws::ENDED) => { self.aws_account_ended(&account); self.aws = None; self.aws_ended = true }
                 Some((Err(e), _)) => unanswered.push(format!("AWS: {e}")),
                 None => {}
             }
@@ -2352,33 +2601,50 @@ impl Dashboard {
                 }
             }
             self.aws_others.retain(|s| !ended.contains(&s.account_id));
+            for a in ended { self.aws_account_ended(&a) }
         }
-        let modal = if self.looked_modal { None } else { self.modal.clone() };
+        // (Every Modal workspace signed in to, as every AWS account: a control plane in a further one is found too.)
+        let modals: Vec<modal::Session> = if self.looked_modal { vec![] } else { self.modal_accounts() };
         // (Cloudflare is looked in again only after a sign-in changed, which forgets the accounts it reached: asked anew.)
-        let (cf_found, aws_found, modal_found) = std::thread::scope(|s| {
+        let (cf_found, aws_found, modal_found_all) = std::thread::scope(|s| {
             let c = cf.as_ref().map(|cf| s.spawn(move || -> Result<(Vec<(String, String)>, Vec<Plane>)> {
                 let accounts = timed("Cloudflare: accounts", || cf.accounts())?;
                 let planes = timed("Cloudflare: find control planes", || cf.find_planes(&accounts))?;
                 Ok((accounts, planes))
             }));
             let a: Vec<_> = aws.iter().map(|(creds, _)| s.spawn(move || timed("AWS: find control planes", || aws::connected_planes(creds)))).collect();
-            let m = modal.as_ref().map(|session| s.spawn(move || -> Result<Vec<Plane>> {
+            // (Each found with whether its address answered: see the merge below.)
+            let m: Vec<_> = modals.iter().map(|session| s.spawn(move || -> Result<Vec<(Plane, bool)>> {
                 let found = timed("Modal: find control planes", || modal::find_planes(session))?;
                 Ok(std::thread::scope(|s| {
                     let hs: Vec<_> = found.into_iter().map(|(plane_id, url)| s.spawn(move || {
-                        let label = cloudflare::health(&url).and_then(|h| h["label"].as_str().map(str::to_string)).unwrap_or_else(|| "superci".into());
-                        Plane::Modal { workspace: session.workspace.clone(), url, plane_id, label }
+                        let health = cloudflare::health(&url);
+                        let label = health.as_ref().and_then(|h| h["label"].as_str().map(str::to_string)).unwrap_or_else(|| "superci".into());
+                        (Plane::Modal { workspace: session.workspace.clone(), url, plane_id, label }, health.is_some())
                     })).collect();
                     hs.into_iter().filter_map(|h| h.join().ok()).collect()
                 }))
-            }));
-            (c.map(|h| searched(h, "Cloudflare")), a.into_iter().map(|h| searched(h, "AWS")).collect::<Vec<_>>(), m.map(|h| searched(h, "Modal")))
+            })).collect();
+            (c.map(|h| searched(h, "Cloudflare")), a.into_iter().map(|h| searched(h, "AWS")).collect::<Vec<_>>(), m.into_iter().map(|h| searched(h, "Modal")).collect::<Vec<_>>())
         });
         // Where the kept control plane was looked for, and what was found there.
         let (mut looked, mut there): (Vec<String>, Vec<String>) = (vec![], vec![]);
         // Cloudflare took the token no more (ended there, where renewing it still worked a moment ago): the same.
         let cf_found = match cf_found { Some(Err(e)) if cloudflare::over(&e) && !self.cf_given => { self.cf_over(); None } found => found };
-        let modal_found = match modal_found { Some(Err(e)) if e.contains(modal::ENDED) && !self.modal_given => { self.modal_over(); None } found => found };
+        // (The workspace in hand's sign-in that Modal took no more is ended, as before; another's is said unanswered.)
+        let in_hand = self.modal.as_ref().map(|m| m.workspace.clone());
+        let mut modal_found: Vec<(String, Result<Vec<(Plane, bool)>>)> = vec![];
+        for (session, found) in modals.iter().zip(modal_found_all) {
+            match found {
+                Err(e) if e.contains(modal::ENDED) && !self.modal_given && in_hand.as_deref() == Some(session.workspace.as_str()) => self.modal_over(),
+                // (Another workspace's that Modal no longer takes: left out as the one in hand's is, said by its name.)
+                Err(e) if e.contains(modal::ENDED) && in_hand.as_deref() != Some(session.workspace.as_str()) => {
+                    self.modal_others.retain(|m| m.workspace != session.workspace);
+                    self.modal_workspace_ended(&session.workspace);
+                }
+                found => modal_found.push((session.workspace.clone(), found)),
+            }
+        }
         match cf_found {
             Some(Err(e)) => unanswered.push(format!("Cloudflare: {e}")),
             Some(Ok((accounts, planes))) => {
@@ -2418,18 +2684,33 @@ impl Dashboard {
         }
         // (Every account looked in, or looked in again next time.)
         if asked_aws && !unanswered.iter().any(|u| u.starts_with("AWS: ")) { self.looked_aws = true }
-        match modal_found {
-            Some(Err(e)) => unanswered.push(format!("Modal: {e}")),
-            Some(Ok(found)) => {
-                looked.extend(modal.as_ref().map(|m| format!("modal:{}", m.workspace)));
-                self.found.retain(|p| !matches!(p, Plane::Modal { .. }));
-                for found in found {
-                    there.push(found.plane_id().to_string());
-                    match self.planes.iter().position(|x| x.plane_id() == found.plane_id()) { Some(i) => self.planes[i] = found, None => self.found.push(found) }
-                }
-                self.looked_modal = true;
+        let asked_modal = !modal_found.is_empty();
+        let mut all: Vec<(Plane, bool)> = vec![];
+        for (workspace, found) in modal_found {
+            match found {
+                Err(e) => unanswered.push(format!("Modal: {}{e}", if modals.len() > 1 { format!("{workspace}: ") } else { String::new() })),
+                Ok(found) => { looked.push(format!("modal:{workspace}")); all.extend(found) }
             }
-            None => {}
+        }
+        if asked_modal {
+            // One control plane is in one workspace; a listing that gives the same id in two (as a stand-in may) keeps
+            // the one whose address answered.
+            all.sort_by_key(|(_, answered)| !answered);
+            let mut seen_ids: Vec<String> = vec![];
+            self.found.retain(|p| !matches!(p, Plane::Modal { .. }));
+            for (found, answered) in all {
+                if seen_ids.iter().any(|id| id == found.plane_id()) { continue }
+                seen_ids.push(found.plane_id().to_string());
+                there.push(found.plane_id().to_string());
+                // (Nor does one that did not answer take the place of one known in another workspace.)
+                let elsewhere = |x: &Plane| matches!((x, &found), (Plane::Modal { workspace: a, .. }, Plane::Modal { workspace: b, .. }) if a != b);
+                match self.planes.iter().position(|x| x.plane_id() == found.plane_id()) {
+                    Some(i) if !answered && elsewhere(&self.planes[i]) => {}
+                    Some(i) => self.planes[i] = found,
+                    None => self.found.push(found),
+                }
+            }
+            if !unanswered.iter().any(|u| u.starts_with("Modal")) { self.looked_modal = true }
         }
         // A control plane kept from the last run: looked for where it lives and not there any more, it is gone.
         let home = |p: &Plane| match p {
@@ -2553,7 +2834,7 @@ impl Dashboard {
             return;
         }
         let (new, name) = (folder_key(), format!("DEVICE_KEY_{}_{}", now_ms() / 1000 + 30 * 86_400, superci_core::crypto::random_id(6).to_uppercase()));
-        let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), own: self.own() };
+        let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
         let before: Vec<bool> = planes.iter().map(|p| before_names(p.url())).collect();
         if !planes.iter().zip(&before).all(|(p, b)| writer.put(p, &name, &cloudflare::plane_key(&new, p.url())).is_ok() && (!b || writer.put(p, &old_key_name(&name), &cloudflare::plane_key(&new, p.url())).is_ok())) { return }
         planes.iter().for_each(|p| say_device(p.url(), &new));
@@ -2570,7 +2851,7 @@ impl Dashboard {
         let unkeyed = |d: &Dashboard| -> Vec<Plane> { d.planes.iter().filter(|p| !matches!(p, Plane::Seen { .. }) && !d.keyed.contains(p.plane_id())).cloned().collect() };
         if unkeyed(self).is_empty() { return }
         // (Its sign-ins renewed first: that takes the lock below too.)
-        let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), own: self.own() };
+        let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
         // One SuperCI at a time on this computer (commands run side by side): a key made meanwhile by another one, and
         // written, is taken instead of handing one more; this one's is written before the next goes on.
         let held = self.store.clone().and_then(|s| s.renewing());
@@ -2599,12 +2880,13 @@ impl Dashboard {
         let mut tidy: Vec<Box<dyn FnOnce() + Send>> = vec![];
         unkeyed.iter().for_each(|p| {
             // (And the keys an older SuperCI on another device hands under the old name, which nothing here reads.)
-            let expired = |names: Vec<String>| { let now = now_ms() / 1000; names.into_iter().filter(move |n| n.strip_prefix("DEVICE_KEY_").or_else(|| n.strip_prefix("DASHBOARD_KEY_")).and_then(|r| r.split('_').next().unwrap_or_default().parse::<u64>().ok()).is_some_and(|until| until < now)) };
+            let expired = |names: Vec<String>| { let now = now_ms() / 1000; names.into_iter().filter(move |n| n.strip_prefix("DEVICE_KEY_").or_else(|| n.strip_prefix("DASHBOARD_KEY_")).and_then(|r| r.split('_').next().unwrap_or_default().parse::<u64>().ok()).is_some_and(|until| superci_core::io::before(until, now))) };
             match p.clone() {
                 Plane::Cloudflare { account_id, script, .. } => if let Ok(cf) = self.cloudflare() {
                     tidy.push(Box::new(move || for old in expired(cf.secret_names(&account_id, &script).unwrap_or_default()) { let _ = cf.delete_secret(&account_id, &script, &old); }));
                 },
-                Plane::Aws { region, plane_id, .. } => if let Ok(creds) = self.aws_creds() {
+                // (With its own account's sign-in, whichever is in hand.)
+                Plane::Aws { account_id, region, plane_id, .. } => if let Ok(creds) = self.aws_creds_of(&account_id) {
                     tidy.push(Box::new(move || for old in expired(aws_plane::secret_names(&creds, &region, &plane_id).unwrap_or_default()) { let _ = aws_plane::delete_secret(&creds, &region, &plane_id, &old); }));
                 },
                 // Modal keeps expired keys; the control plane ignores them. (One only seen has no key: not among these.)
@@ -2762,12 +3044,18 @@ impl Dashboard {
             }
             ("POST", "/plane/modal") => {
                 if self.deploy_running() { return Ok(Response::redirect("/?p=plane")) }
-                let session = self.modal.clone().ok_or("Sign in with Modal first.")?;
+                // In the workspace named (one of those signed in to), else the only one; with several, which is asked.
+                let asked = field("account");
+                if let Some(r) = self.which_modal(&asked, "`superci planes create modal --account=WORKSPACE`") { return Ok(r) }
+                let session = if asked.is_empty() { self.modal.clone().ok_or("Sign in with Modal first.")? }
+                    else { self.modal_for(&asked).cloned().ok_or_else(|| self.modal_needed(&asked))? };
                 // Every control plane answers to the same label (one is in use at a time; workflows do not change on a move).
                 let label = "superci".to_string();
                 let again = field("plane");
                 let plane_id = if again.len() == 12 && again.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) { again } else { cloudflare::new_plane_id() };
-                self.start_deploy("modal", format!("workspace {}", session.workspace), &modal::DEPLOY_STEPS, vec![("plane", plane_id.clone())], move |step| {
+                // (Try again goes to the same workspace.)
+                let form = std::iter::once(("plane", plane_id.clone())).chain((!asked.is_empty()).then(|| ("account", asked.clone()))).collect();
+                self.start_deploy("modal", format!("workspace {}", session.workspace), &modal::DEPLOY_STEPS, form, move |step| {
                     let url = modal::deploy_plane(&session, &plane_id, &label, false, step)?;
                     step(2);
                     wait_online(&url);
@@ -2780,7 +3068,7 @@ impl Dashboard {
             ("POST", "/runners/aws-own") => {
                 let plane = self.plane()?;
                 let Plane::Aws { account_id, region, .. } = &plane else { return Ok(message(400, "Not a control plane in AWS", "")) };
-                if !self.hold_account(account_id) { return Ok(message(403, "Sign in with AWS first", &format!("Sign in to account {}.", esc(account_id)))) }
+                if !self.hold_account(account_id) { return Ok(self.aws_needed(account_id, &format!("Sign in to account {}.", esc(account_id)))) }
                 let creds = self.aws_creds()?;
                 // With its runners off its status lists no regions: its own, then (its network is made in each).
                 let mut regions = status_soon(plane.url(), &self.status_key).map(|s| status_regions(&s)).unwrap_or_default();
@@ -2798,11 +3086,51 @@ impl Dashboard {
                 // The control plane the dialog was shown for (another may be in use since).
                 if form_has("plane") && field("plane") != plane.plane_id() { return Ok(message(409, "Another control plane is in use now", "Open Runners again and remove it there.")) }
                 let cloud = field("cloud");
-                if !["aws", "cloudflare", "modal", "gcp"].contains(&cloud.as_str()) { return Ok(message(400, "Unknown provider", "")) }
                 let only = field("only") == "on";
                 let Some(status) = status_soon(plane.url(), &self.status_key) else {
                     return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
                 };
+                let records = view::records_in(&status);
+                let further = records.runners.iter().any(|r| r.name == cloud && !r.gone);
+                if !further && !["aws", "cloudflare", "modal", "gcp"].contains(&cloud.as_str()) { return Ok(message(400, "Unknown provider", "")) }
+                let is_modal = records.provider_of(&cloud) == "modal";
+                // (A runner's Functions go with it; to stop using them, they are taken out of the order.)
+                if records.modal_function(&cloud) { return Ok(message(400, "Take it out of the order, or remove its runner", &format!("{} goes with {}.", esc(&cloud), esc(records.launcher_word(&cloud))))) }
+                if further && records.provider_of(&cloud) == "aws" {
+                    // Removed by its spot word, its on-demand one with it (as `aws`'s).
+                    if records.aws_on_demand(&cloud) { return Ok(message(400, "Remove it by its account's word", &format!("{} goes with {}.", esc(&cloud), esc(records.account_of(&cloud))))) }
+                    let sibling = format!("{cloud}-on-demand");
+                    let running = running_on(&status, &cloud) + running_on(&status, &sibling);
+                    if running > 0 && field("stop") != "on" { return Ok(message(409, &format!("{running} job{} running on {cloud}", if running == 1 { " is" } else { "s are" }), "Remove it when they finish, or stop them as you remove it.")) }
+                    let id = records.accounts.iter().find(|a| a.name == cloud).and_then(|a| a.cloud_id.clone()).unwrap_or_default();
+                    let only = field("only") == "on";
+                    if !only && !self.hold_account(&id) { return Ok(self.aws_needed(&id, &format!("Sign in to account {} to delete what SuperCI made there, or remove it from SuperCI only.", esc(&id)))) }
+                    let creds = if only { None } else { Some(self.aws_creds()?) };
+                    let was: Routing = serde_json::from_value(status["routing"].clone()).unwrap_or_default();
+                    let mut routing = was.clone();
+                    routing.order.retain(|p| p.cloud != cloud && p.cloud != sibling);
+                    let mut kept = records.clone();
+                    kept.runners.iter_mut().filter(|r| r.account == cloud).for_each(|r| r.gone = true);
+                    let (mut before, mut after) = (settings_doc(Some(&was), None), settings_doc(Some(&routing), None));
+                    (before["runners"], after["runners"]) = (json_value(&records.runners), json_value(&kept.runners));
+                    self.put_as_said(&plane, &status, before, after)?;
+                    cloudflare::plane_post(plane.url(), &self.status_key, "/aws/forget", &serde_json::json!({ "account": cloud }))?;
+                    // (Once no instance of the control plane still reads it as there.)
+                    aws::pause(superci_core::plane::SETTINGS_READ_MS);
+                    let plane_id = plane.plane_id().to_string();
+                    let mut left = vec![];
+                    match &creds {
+                        Some(creds) => {
+                            if let Err(e) = aws::disconnect_runners(creds, &id, plane.url(), &plane_id) { left.push(format!("its role ({e})")) }
+                            if let Err(e) = aws::delete_further_networks(creds, &plane_id, &REGIONS).or_else(|_| aws::delete_further_networks(creds, &plane_id, &REGIONS)) { left.push(format!("its machines' network ({e})")) }
+                        }
+                        None => left.push(format!("in AWS account {id}: the role superci-plane-{plane_id}, and its machines' network (none cost anything)")),
+                    }
+                    self.views = None;
+                    self.flash = Some(format!("Removed {cloud}.{}", if left.is_empty() { String::new() } else { format!(" Left: {}.", left.join("; ")) }));
+                    return Ok(Response::redirect("/?p=runners"))
+                }
+                let launcher_url = status["launchers"].as_array().into_iter().flatten().find(|a| a["cloud"] == cloud.as_str()).and_then(|a| a["url"].as_str()).unwrap_or_default().to_string();
                 let name = cloud_name(&cloud).to_string();
                 let running = running_on(&status, &cloud);
                 if running > 0 && field("stop") != "on" {
@@ -2821,31 +3149,41 @@ impl Dashboard {
                         _ if own_containers => true,
                         // (A GCP launcher is one you deployed: SuperCI made nothing there to delete.)
                         "gcp" => true,
-                        "modal" => self.modal.is_some(),
+                        // (No launcher to find a workspace by: nothing of its own to delete.)
+                        _ if is_modal && launcher_url.is_empty() => self.modal.is_some(),
+                        _ if is_modal => self.modal_of_launcher(&launcher_url).is_some(),
+                        // (A further one's account within this sign-in's reach.)
+                        _ if further => self.cf.is_some() && records.accounts.iter().find(|a| a.name == records.account_of(&cloud)).and_then(|a| a.cloud_id.as_ref()).is_some_and(|id| self.cf_accounts.iter().any(|c| c.0 == *id)),
                         _ => self.cf.is_some(),
                     };
                     if !signed_in {
-                        let whom = if cloud == "aws" { format!(" to account {}", account.as_deref().unwrap_or("")) } else { String::new() };
+                        let whom = if cloud == "aws" { format!(" to account {}", account.as_deref().unwrap_or("")) } else if is_modal && !launcher_url.is_empty() { format!(" to the Modal workspace {}", launcher_workspace(&launcher_url)) } else { String::new() };
                         return Ok(message(403, &format!("Sign in with {name} first"), &format!("Sign in{} to delete what SuperCI made there, or remove it from SuperCI only.", esc(&whom))))
                     }
                 }
                 // What deleting its part needs, read now: a sign-in that ended is said before anything changes.
                 let aws_creds = if cloud == "aws" && !only { Some(self.aws_creds()?) } else { None };
-                let cf = if cloud == "cloudflare" && !only && !own_containers { Some(self.cloudflare()?) } else { None };
+                let cf = if records.provider_of(&cloud) == "cloudflare" && !only && !own_containers { Some(self.cloudflare()?) } else { None };
                 // (Signed in to Modal, above, for its part.)
-                let md = if cloud == "modal" && !only && !own_containers { self.modal.clone() } else { None };
-                // 1. Forgotten: out of the order (and any rule naming it), then its connection.
+                let md = if is_modal && !only && !own_containers { if launcher_url.is_empty() { self.modal.clone() } else { self.modal_of_launcher(&launcher_url).cloned() } } else { None };
+                // 1. Forgotten: out of the order, then its connection.
                 let was: Routing = serde_json::from_value(status["routing"].clone()).unwrap_or_default();
                 let mut routing = was.clone();
-                routing.order.retain(|p| p.cloud != cloud && !(cloud == "aws" && p.cloud == AWS_ON_DEMAND));
-                routing.rules.retain(|r| r.cloud != cloud);
-                if routing.default.as_deref() == Some(cloud.as_str()) { routing.default = None }
+                let functions = format!("{cloud}-functions");
+                routing.order.retain(|p| p.cloud != cloud && p.cloud != functions && !(cloud == "aws" && p.cloud == AWS_ON_DEMAND));
                 // (AWS's own budget for the account goes with AWS: see below.)
                 let had_budget = cloud == "aws" && routing.aws_budget.take().is_some();
                 // (Its launcher, when it has one, out of the launchers in the same write.)
                 let launchers_were: Vec<Launcher> = serde_json::from_value(status["launchers"].clone()).unwrap_or_default();
                 let launchers = (cloud != "aws" && !own_containers).then(|| launchers_were.iter().filter(|a| a.cloud != cloud).cloned().collect::<Vec<_>>());
-                let (before, after) = (settings_doc(Some(&was), launchers.as_ref().map(|_| launchers_were.as_slice())), settings_doc(Some(&routing), launchers.as_deref()));
+                let (mut before, mut after) = (settings_doc(Some(&was), launchers.as_ref().map(|_| launchers_were.as_slice())), settings_doc(Some(&routing), launchers.as_deref()));
+                // (A further runner's record stays, marked gone: see `Records`.)
+                if further {
+                    let mut kept = records.clone();
+                    kept.runners.iter_mut().filter(|r| r.name == cloud || r.name == functions).for_each(|r| r.gone = true);
+                    before["runners"] = json_value(&records.runners);
+                    after["runners"] = json_value(&kept.runners);
+                }
                 self.put_as_said(&plane, &status, before, after)?;
                 if cloud == "aws" {
                     if matches!(plane, Plane::Aws { .. }) { self.put_secret(&plane, "AWS_RUNNERS", "off")? } else { cloudflare::plane_post(plane.url(), &self.status_key, "/aws/forget", &serde_json::json!({}))?; }
@@ -2882,9 +3220,14 @@ impl Dashboard {
                     ("aws", true, ..) => left.push(format!("in AWS account {}: the role superci-plane-{id}{}, and its machines' network (none cost anything; add AWS again and remove it while signed in to delete them)",
                         account.as_deref().unwrap_or(""), if matches!(plane, Plane::Aws { .. }) { "'s machines policy" } else { " and its identity provider" })),
                     (_, _, _, _, Some(session)) => if let Err(e) = modal::delete_runners(session, &id) { left.push(format!("its Modal app superci-runners-{id} ({e})")) },
-                    (_, _, _, Some(cf), _) => for (a, _) in self.cf_accounts.clone() { if let Err(e) = cf.delete_runners(&a, &id) { left.push(format!("its Cloudflare launcher ({e})")) } },
+                    // (Each account's launcher has the same name: only this runner's account's is deleted.)
+                    (_, _, _, Some(cf), _) => {
+                        let its = records.accounts.iter().find(|a| a.name == records.account_of(&cloud)).and_then(|a| a.cloud_id.clone());
+                        let others: Vec<&str> = records.runners.iter().filter(|r| !r.gone && r.name != cloud && records.provider_of(&r.name) == "cloudflare").filter_map(|r| records.accounts.iter().find(|a| a.name == r.account).and_then(|a| a.cloud_id.as_deref())).collect();
+                        for (a, _) in self.cf_accounts.clone().iter().filter(|(a, _)| its.as_ref().map_or(!others.contains(&a.as_str()), |i| i == a)) { if let Err(e) = cf.delete_runners(a, &id) { left.push(format!("its Cloudflare launcher ({e})")) } }
+                    }
                     (_, _, _, None, None) if own_containers => {}
-                    ("modal", ..) => left.push(format!("the Modal app superci-runners-{id} in your workspace")),
+                    _ if is_modal => left.push(format!("the Modal app superci-runners-{id} in your workspace")),
                     _ => left.push(format!("the Cloudflare launcher superci-runners-{id}")),
                 }
                 self.views = None;
@@ -2894,6 +3237,8 @@ impl Dashboard {
             // A Modal control plane starts sandboxes itself: switching them on is one setting.
             ("POST", "/runners/modal-own") => {
                 let plane = self.plane()?;
+                // (Its Functions, when they are in the order: again, for the images there are now.)
+                if let Some(r) = status_soon(plane.url(), &self.status_key).and_then(|s| serde_json::from_value::<Routing>(s["routing"].clone()).ok()).filter(|r| r.pool(MODAL_FUNCTIONS).is_some_and(|p| !p.off)) { self.deploy_jobs(&plane, plane.url(), &r.images)? }
                 self.put_secret(&plane, "CONTAINERS", "on")?;
                 wait_for(plane.url(), &self.status_key, |s| s["containers"] == true);
                 Ok(Response::redirect("/?p=runners"))
@@ -2924,7 +3269,8 @@ impl Dashboard {
                 if !which.is_empty() { setting["id"] = which.clone().into() }
                 self.put_secret(&plane, &if which.is_empty() { "GITLAB".to_string() } else { format!("GITLAB_{which}") }, &setting.to_string())?;
                 let (w, u) = (which.clone(), url.clone());
-                wait_for(plane.url(), &self.status_key, move |s| if w.is_empty() { s["gitlab"]["url"] == u.as_str() } else { s["gitlabs"].as_array().is_some_and(|l| l.iter().any(|g| g["id"] == w.as_str() && g["url"] == u.as_str())) });
+                // (Shown by the control plane, or said as not: never taken as connected when it did not take it.)
+                self.shown(&plane, move |s| if w.is_empty() { s["gitlab"]["url"] == u.as_str() } else { s["gitlabs"].as_array().is_some_and(|l| l.iter().any(|g| g["id"] == w.as_str() && g["url"] == u.as_str())) })?;
                 // Connected again: its webhooks get the new secret.
                 if before { let _ = cloudflare::plane_post(plane.url(), &self.status_key, "/gitlab/projects", &serde_json::json!({ "refresh": true, "gitlab": which })); }
                 eprintln!("GitLab connected as {me}");
@@ -3045,24 +3391,25 @@ impl Dashboard {
             ("POST", "/plane/aws") => {
                 if self.deploy_running() { return Ok(Response::redirect("/?p=plane")) }
                 let region = field("region");
-                if !REGIONS.contains(&region.as_str()) { return Ok(message(400, "Choose a region from the list", "")) }
-                // In the account named (one of those signed in to), else the one in hand.
-                if !field("account").is_empty() && !self.hold_account(&field("account")) { return Ok(message(403, "Sign in with AWS first", &format!("Sign in to account {}.", esc(&field("account"))))) }
+                if !superci_core::spec::aws_region(&region) { return Ok(message(400, "Choose a region from the list", "")) }
+                // In the account named (one of those signed in to), else the only one; with several, which is asked.
+                if let Some(r) = self.which_aws(&field("account"), &format!("`superci planes create aws --account=ID --region={region}`")) { return Ok(r) }
+                if !field("account").is_empty() && !self.hold_account(&field("account")) { return Ok(self.aws_needed(&field("account"), &format!("Sign in to account {}.", esc(&field("account"))))) }
                 let account_id = self.aws.as_ref().ok_or("Sign in with AWS first.")?.account_id.clone();
                 // (It is called what the workspace is: another CI in the account called that first gets a name of its own.)
                 let named = self.about.name.clone();
                 if !named.is_empty() { if let Some(other) = self.name_taken(&Plane::Aws { account_id: account_id.clone(), region: region.clone(), url: String::new(), plane_id: String::new(), label: String::new() }, &named) {
                     return Ok(message(409, "Another CI is called that", &format!("{} in this AWS account is called {}, as this workspace is. Rename this workspace (Settings) first: each CI in an account has a name of its own. Nothing was set up.", esc(&other), esc(&named))))
                 } }
-                // A region the account is known not to have (refused to it, or without the image jobs run on):
-                // said before anything is made there.
+                // A region the account is known not to have (not turned on, refused to it, or without the image jobs
+                // run on): said before anything is made there.
+                if let Some(said) = self.not_turned_on(&region) { return Ok(said) }
                 if let Some(look) = self.aws_look() {
                     if let Some((_, aws::Answer::Refused(r))) = look.regions.iter().find(|(name, _)| *name == region) {
                         let allowed = look.allowed_regions();
                         let whose = if r.by == superci_core::aws::By::Organization { "The AWS organization the account is in does not allow it there" } else { "The sign-in is not allowed there" };
                         return Ok(message(409, &format!("AWS account {account_id} cannot use {}", region_short(&region)), &format!("{whose}. {}", if allowed.is_empty() { "It allows none of the regions SuperCI works in.".to_string() } else { format!("It can use: {}.", allowed.iter().map(|r| format!("{} ({r})", region_short(r))).collect::<Vec<_>>().join(", ")) })))
                     }
-                    if look.regions_without_image().contains(&region.as_str()) { return Ok(message(409, &format!("No job could start in {}", region_short(&region)), &format!("The image SuperCI's jobs run on is not in {region} yet. Choose another region."))) }
                 }
                 let label = "superci".to_string();
                 // Trying again after a stop reuses what the first try created (same id, same names).
@@ -3079,20 +3426,22 @@ impl Dashboard {
                 });
                 Ok(Response::redirect(if self.planes.is_empty() { "/?p=plane" } else { "/?p=planes" }))
             }
-            // The image jobs run on, copied into a region of the account in hand that lacks it (see `aws::copy_image`).
+            // The image jobs run on (or the kind named), copied into a region of the account in hand that lacks it (see
+            // `aws::copy_image_into`).
             ("POST", "/aws/image") => {
                 let region = field("region");
-                if !REGIONS.contains(&region.as_str()) { return Ok(message(400, "Choose a region from the list", "")) }
-                if !field("account").is_empty() && !self.hold_account(&field("account")) { return Ok(message(403, "Sign in with AWS first", &format!("Sign in to account {}.", esc(&field("account"))))) }
+                if !superci_core::spec::aws_region(&region) { return Ok(message(400, "Choose a region from the list", "")) }
+                if !field("account").is_empty() && !self.hold_account(&field("account")) { return Ok(self.aws_needed(&field("account"), &format!("Sign in to account {}.", esc(&field("account"))))) }
                 let account = self.aws.as_ref().ok_or("Sign in with AWS first.")?.account_id.clone();
                 let creds = self.aws_creds()?;
                 // (One copy is enough: with one there or on its way, nothing more is asked for. But for a newer
                 // build, asked for where the copy is of an older one: copied in beside it, which then goes.)
-                let copies = aws::copied_images(&creds, &region)?;
-                let newer = field("newer") == "1" && !copies.iter().any(|c| c.state == "pending") && aws::newest_build().is_some_and(|newest| aws::behind(&copies, &newest).is_some());
+                let kind = match field("kind") { k if k.is_empty() => aws::default_kind(), k if aws::image_kinds().contains(&k.as_str()) => k, _ => return Ok(message(400, "Choose a kind of image from the list", "")) };
+                let copies: Vec<superci_core::images::Copy> = aws::copied_images(&creds, &region)?.into_iter().filter(|c| c.kind() == kind && c.live()).collect();
+                let newer = field("newer") == "1" && !copies.iter().any(|c| c.state == "pending") && aws::build_to_copy(&kind).is_some_and(|newest| aws::behind(&copies, &kind, &newest).is_some());
                 if copies.is_empty() || newer {
-                    let source = aws::copy_source_for(&region, None)?;
-                    aws::copy_image_into(&creds, &region, &source)?;
+                    let source = aws::copy_source_for(&region, &kind, None)?;
+                    aws::copy_image_into(&creds, &region, &kind, &source)?;
                 }
                 if field("newer") == "1" {
                     if let Some(b) = self.aws_behind.get_mut(&account).and_then(|b| b.iter_mut().find(|b| b.0 == region)) { b.3 = true }
@@ -3159,16 +3508,35 @@ impl Dashboard {
                     return Ok(message(409, "That control plane serves a code host of its own", "A move would replace its GitHub App and its settings. Move to one that serves nothing yet; to bring an organization there, add it on its Repositories page. Nothing has changed."))
                 }
                 let plan = self.carry_plan(&from_view, &to_view);
-                if let Some(Carry::NeedsSignIn(p)) = plan.iter().find(|c| matches!(c, Carry::NeedsSignIn(_))) { return Ok(message(409, &format!("Sign in with {} first", provider_name(p)), "Its runners come along with the move.")) }
-                let writer = Writer { cf: if self.cf.is_some() { Some(self.cf_client()?) } else { None }, aws: self.aws.as_mut().map(|s| s.credentials()).transpose()?, modal: self.modal.clone(), own: self.own() };
-                let aws_account = self.aws.as_ref().map(|a| a.account_id.clone());
-                let cf_account = match &from { Plane::Cloudflare { account_id, .. } => Some(account_id.clone()), _ => self.cf_accounts.first().map(|a| a.0.clone()) };
+                // (The account its AWS runners are in, by its id; whichever is in hand.)
+                let aws_account = from_view.status.as_ref().and_then(|s| s["aws"]["account_id"].as_str()).filter(|a| !a.is_empty()).map(str::to_string);
+                if let Some(Carry::NeedsSignIn(p)) = plan.iter().find(|c| matches!(c, Carry::NeedsSignIn(_))) {
+                    // (AWS runners in an account whose sign-in AWS ended: said by that account.)
+                    if let (&"aws", Some(a)) = (p, &aws_account) { if self.aws_ended_in.contains(a) { return Ok(self.aws_needed(a, "")) } }
+                    return Ok(message(409, &format!("Sign in with {} first", provider_name(p)), "Its runners come along with the move."))
+                }
+                // (Each sign-in that still gives credentials: one that ended stops what needs it, an AWS control plane's
+                // move here before anything moves, and nothing else.)
+                if let Plane::Aws { account_id, .. } = &from { self.aws_creds_of(account_id)?; }
+                if let Plane::Aws { account_id, .. } = &to { self.aws_creds_of(account_id)?; }
+                // (Its AWS runners' account's sign-in, when they come along to a Cloudflare control plane: one AWS does
+                // not renew now stops the move here, before anything moves.)
+                let aws_runners = match (plan.contains(&Carry::Comes("aws")), &to, aws_account) {
+                    (true, Plane::Cloudflare { .. }, Some(account)) => { let creds = self.aws_creds_of(&account)?; Some((account, creds)) }
+                    _ => None,
+                };
+                let writer = Writer { cf: if self.cf.is_some() { Some(self.cf_client()?) } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
+                // (The Cloudflare account its Cloudflare runners are in, never another the sign-in reaches in its place.)
+                let cf_account = cf_runners_account(&from, from_view.status.as_ref().unwrap_or(&serde_json::Value::Null), &self.cf_accounts, |a| writer.cf.as_ref().and_then(|cf| cf.subdomain(a).ok()));
+                if plan.contains(&Carry::Comes("cloudflare")) && cf_account.is_none() {
+                    return Ok(message(409, "Its Cloudflare runners' account is not one this sign-in reaches", "Sign in with Cloudflare to the account its Cloudflare launcher is in, then move. Nothing has changed."))
+                }
                 let state = self.moving.clone();
                 *lock(&state) = Some(Move { to: to.plane_id().to_string(), at: 0, result: None, ended_ms: 0 });
                 std::thread::spawn(move || {
                     // (Its state is set before this thread starts, and nothing takes it away.)
                     let step = |n: usize| lock(&state).as_mut().expect("a move under way").at = n;
-                    let result = move_plane(&writer, &key, &from, &to, from_view.status.unwrap_or_default(), &plan, cf_account, aws_account, &step);
+                    let result = move_plane(&writer, &key, &from, &to, from_view.status.unwrap_or_default(), &plan, cf_account, aws_runners, &step);
                     let mut m = lock(&state);
                     let m = m.as_mut().expect("a move under way");
                     (m.result, m.ended_ms) = (Some(result), now_ms());
@@ -3253,13 +3621,23 @@ impl Dashboard {
                 // Which: its id (or, from before, its place in the list); none: the one in use.
                 let which = field("plane");
                 // Updating another one does not make it the one that later pages and commands act on.
-                let was = self.selected;
-                if let Some(i) = self.planes.iter().position(|p| p.plane_id() == which).or_else(|| which.parse::<usize>().ok().filter(|i| *i < self.planes.len())) { self.select(i) }
-                let plane = self.plane();
-                self.selected = was;
-                let plane = plane?;
+                // (One found in a signed-in cloud but not kept here is updated too, as one is deleted; one named that is
+                // not known at all is refused: never the one in use in its place.)
+                let found = self.found.iter().find(|p| p.plane_id() == which).cloned();
+                let plane = match self.planes.iter().position(|p| p.plane_id() == which).or_else(|| which.parse::<usize>().ok().filter(|i| *i < self.planes.len())) {
+                    // (Taken as it is: its account's sign-in is taken for what is done to it, and the one in hand, which
+                    // pages and later changes act with, stays as it was.)
+                    Some(i) => self.planes[i].clone(),
+                    None => match found {
+                        Some(plane) => plane,
+                        None if !which.is_empty() => return Err("That control plane is not known here: its id is in `superci planes list`.".into()),
+                        None => self.plane()?,
+                    },
+                };
                 // Its cloud's sign-in ended (AWS ends one after 12 hours): said, with what to do.
                 if !self.signed_in_at(&plane) && !matches!(plane, Plane::Seen { .. }) {
+                    // (Its own account's, by its account, beside others still signed in to.)
+                    if let Plane::Aws { account_id, .. } = &plane { if self.aws_ended_in.contains(account_id) && !self.aws_accounts().is_empty() { return Ok(self.aws_needed(account_id, "")) } }
                     let name = provider_name(plane.cloud());
                     return Ok(message(403, &format!("Sign in with {name} to update it"), &format!("Updating changes the control plane in {name}: sign in there (the sign-in kept here has ended), then press Update again.")))
                 }
@@ -3270,6 +3648,10 @@ impl Dashboard {
                     if let Some(why) = self.key_refused(&view::plane_view(&plane, Some(&self.status_key))) { return Ok(message(403, "The control plane does not take this computer's key", &esc(&why))) }
                     return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
                 };
+                // (One a newer SuperCI put there is not put back to this one: a page loaded before it was, say.)
+                if let Some(v) = cloudflare::health(plane.url()).and_then(|h| h["version"].as_str().map(str::to_string)).filter(|v| view::older(Some(DASHBOARD_VERSION), v)) {
+                    return Ok(message(409, "The control plane is newer than this SuperCI", &esc(&crate::commands::newer_plane(&v))))
+                }
                 let running = status["jobs"].as_array().into_iter().flatten().filter(|j| j["cloud"] == "cloudflare" && ["launching", "launched", "running"].contains(&j["state"].as_str().unwrap_or_default())).count();
                 if running > 0 {
                     return Ok(message(409, &format!("{running} job{} running on Cloudflare", if running == 1 { " is" } else { "s are" }), "Update when they finish: the update gives Cloudflare's containers a new setup, which would stop them."))
@@ -3280,11 +3662,13 @@ impl Dashboard {
                 let before = before_names(plane.url());
                 let launchers = if before { status["agents"].clone() } else { status["launchers"].clone() };
                 // In the background, its steps shown where its Update button was (the sidebar, the Control plane page).
-                let cf = if matches!(plane, Plane::Cloudflare { .. }) || launchers.as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == "cloudflare")) { self.cloudflare().ok() } else { None };
+                let cf = if matches!(plane, Plane::Cloudflare { .. }) || launchers.as_array().is_some_and(|a| a.iter().any(|a| a["cloud"].as_str().is_some_and(|w| view::records_in(&status).provider_of(w) == "cloudflare"))) { self.cloudflare().ok() } else { None };
                 // What deploys it, with its cloud's sign-in (a Modal control plane's is there: checked above).
-                let (steps, deploying): (&'static [&'static str], Deploying) = match (plane.clone(), self.modal.clone()) {
+                // (Each with its own account's or workspace's sign-in, whichever is in hand.)
+                let modal_session = match &plane { Plane::Modal { workspace, .. } => self.modal_for(workspace).cloned(), _ => None };
+                let (steps, deploying): (&'static [&'static str], Deploying) = match (plane.clone(), modal_session) {
                     (Plane::Cloudflare { account_id, script, label, .. }, _) => (&UPDATE_CLOUDFLARE, Deploying::Cloudflare { account_id, script, label }),
-                    (Plane::Aws { account_id, region, plane_id, label, .. }, _) => (&UPDATE_AWS, Deploying::Aws { creds: self.aws_creds()?, account_id, region, plane_id, label }),
+                    (Plane::Aws { account_id, region, plane_id, label, .. }, _) => (&UPDATE_AWS, Deploying::Aws { creds: self.aws_creds_of(&account_id)?, account_id, region, plane_id, label }),
                     // (Its old container stopped as the new one starts, where no job runs in its own app: see
                     // `modal::deploy_plane`.)
                     (Plane::Modal { plane_id, label, .. }, Some(session)) => (&UPDATE_MODAL, Deploying::Modal { session, plane_id, label, recreate: true }),
@@ -3293,30 +3677,61 @@ impl Dashboard {
                 let cf_account = self.cf_accounts.first().map(|a| a.0.clone());
                 let state = self.updating.clone();
                 let containers = status["containers"] == true;
-                let cf_launcher = launchers.as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == "cloudflare"));
+                let records_now = view::records_in(&status);
+                // Its Cloudflare launchers' accounts: a further one's as kept; the first's, the one account reached, or
+                // of several the one whose subdomain its address has (never just the first: another's would get one).
+                let typed: Vec<Launcher> = serde_json::from_value(launchers.clone()).unwrap_or_default();
+                let cf_launchers: Vec<(String, String)> = typed.iter().map(|a| (a.cloud.clone(), a.url.clone())).filter(|(word, _)| records_now.provider_of(word) == "cloudflare").collect();
+                let cf_launcher = !cf_launchers.is_empty();
+                let mut cf_accounts_of: Vec<String> = vec![];
+                let mut cf_missing: Vec<String> = vec![];
+                if let (Some(cf), false) = (&cf, matches!(plane, Plane::Cloudflare { .. }) && cf_launchers.iter().all(|(w, _)| w == "cloudflare")) {
+                    // (There is one at least: a sign-in to Cloudflare is asked for only then.)
+                    cf_launchers.iter().for_each(|(word, url)| {
+                        let id = records_now.accounts.iter().find(|a| a.name == records_now.account_of(word)).and_then(|a| a.cloud_id.clone())
+                            .or_else(|| if self.cf_accounts.len() == 1 { cf_account.clone() } else { self.cf_accounts.iter().find(|(a, _)| cf.subdomain(a).is_ok_and(|s| url.contains(&format!(".{s}.workers.dev")))).map(|(a, _)| a.clone()) });
+                        match id.filter(|id| self.cf_accounts.iter().any(|c| c.0 == *id)) { Some(id) => cf_accounts_of.push(id), None => cf_missing.push(word.clone()) }
+                    });
+                }
                 // Its launcher in Cloudflare is updated with it, when Cloudflare is signed in to: a sign-in
                 // that is over stops nothing else, and is said with the result.
                 // Its Modal launcher likewise, with Modal's sign-in: it keeps the Modal client it was deployed with, and
                 // Modal stops taking old ones (see `modal::heard`).
-                let modal_launcher = launchers.as_array().into_iter().flatten().find(|a| a["cloud"] == "modal").and_then(|a| a["url"].as_str()).map(str::to_string);
-                // (Signed in to the workspace it is in: another's would get a second one.)
-                let modal_for_launcher = self.modal.clone().filter(|m| modal_launcher.as_deref().is_some_and(|u| u.starts_with(&format!("https://{}--", m.workspace))));
-                let modal_note = if modal_launcher.is_some() && modal_for_launcher.is_none() { "Its Modal launcher was not updated: Modal is not signed in to here, or to another workspace. Sign in to its own (`superci login modal`) and update once more." } else { "" };
+                let records = view::records_in(&status);
+                let modal_launchers: Vec<(String, String)> = typed.iter().map(|a| (a.cloud.clone(), a.url.clone())).filter(|(word, _)| records.provider_of(word) == "modal").collect();
+                // (Each with a sign-in to the workspace it is in: another's would get a second one.)
+                // Each further AWS account's role gets what this version asks for, with its own sign-in.
+                let aws_all = self.aws_all();
+                let connections: Vec<superci_core::plane::AwsConnection> = serde_json::from_value(status["aws_further"].clone()).unwrap_or_default();
+                let further_aws: Vec<(String, superci_core::aws::Credentials, Vec<String>)> = connections.into_iter()
+                    .filter_map(|a| Some((a.account_id.clone(), aws_all.iter().find(|(s, _)| *s == a.account_id)?.1.clone(), a.regions))).collect();
+                let first_creds = aws_all.iter().find(|(id, _)| status["aws"]["account_id"].as_str() == Some(id.as_str())).map(|(_, c)| c.clone());
+                let further_given: Vec<String> = status["aws_further"].as_array().into_iter().flatten().filter(|a| further_aws.iter().any(|(id, _, _)| a["account_id"].as_str() == Some(id.as_str()))).filter_map(|a| a["name"].as_str().map(str::to_string)).collect();
+                let aws_missing_further: Vec<&str> = status["aws_further"].as_array().into_iter().flatten().filter(|a| !further_aws.iter().any(|(id, _, _)| a["account_id"].as_str() == Some(id.as_str()))).filter_map(|a| a["name"].as_str()).collect();
+                let modal_sessions: Vec<modal::Session> = modal_launchers.iter().filter_map(|(_, url)| self.modal_of_launcher(url).cloned()).collect();
+                let modal_missing: Vec<&str> = modal_launchers.iter().filter(|(_, url)| self.modal_of_launcher(url).is_none()).map(|(word, _)| word.as_str()).collect();
+                let modal_note = match modal_missing.as_slice() {
+                    [] => String::new(),
+                    ["modal"] => "Its Modal launcher was not updated: Modal is not signed in to here, or to another workspace. Sign in to its own (`superci login modal`) and update once more.".to_string(),
+                    words => format!("Its Modal launchers {} were not updated: sign in to their workspaces (`superci login modal --add`) and update again.", words.join(", ")),
+                };
                 let note = if cf_launcher && !matches!(plane, Plane::Cloudflare { .. }) && cf.is_none() { format!("Its Cloudflare launcher was not updated: {}", if self.cf_ended { "the Cloudflare sign-in has expired. Sign in again (`superci login cloudflare`) and update once more." } else { "Cloudflare is not signed in to here. Sign in (`superci login cloudflare`) and update once more." }) } else { String::new() };
-                let note = [note.as_str(), modal_note].iter().filter(|n| !n.is_empty()).copied().collect::<Vec<_>>().join(" ");
+                let gone = steered_before(&status);
+                let aws_note = if aws_missing_further.is_empty() { String::new() } else { format!("The roles of {} were not updated: sign in to their AWS accounts (`superci login aws --add`) and update once more.", aws_missing_further.join(", ")) };
+                let cf_note = if cf_missing.is_empty() { String::new() } else { format!("Its Cloudflare launchers {} were not updated: this sign-in does not reach their accounts, or Cloudflare did not say which they are in.", cf_missing.join(", ")) };
+                let note = [note.as_str(), aws_note.as_str(), cf_note.as_str(), modal_note.as_str(), gone.as_str()].iter().filter(|n| !n.is_empty()).copied().collect::<Vec<_>>().join(" ");
                 *lock(&state) = Some(Update { plane: plane.plane_id().to_string(), steps, at: 0, result: None, ended_ms: 0, note });
                 // Signed in to the AWS account its machines run in: the update also gives its runner role what this
                 // version asks for (an AWS control plane's own update does that already).
-                if let (Some(account), false) = (status["aws"]["account_id"].as_str(), matches!(plane, Plane::Aws { .. })) { self.hold_account(account); }
-                let aws_give = match (&self.aws, status["aws"]["account_id"].as_str()) {
-                    (Some(a), Some(account)) if a.account_id == account && !matches!(plane, Plane::Aws { .. }) && status["aws"]["connected"] == true => Some((self.aws_creds()?, account.to_string())),
+                let aws_give = match status["aws"]["account_id"].as_str() {
+                    Some(account) if self.aws_accounts().iter().any(|a| a.account_id == account) && !matches!(plane, Plane::Aws { .. }) && status["aws"]["connected"] == true => Some((self.aws_creds_of(account)?, account.to_string())),
                     _ => None,
                 };
                 let regions = status_regions(&status);
                 // An AWS control plane whose AWS runners were removed keeps them off.
                 let aws_runners = !status["aws"].is_null();
                 let (aws_missing, key) = (self.aws_missing.clone(), self.status_key.clone());
-                let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), own: self.own() };
+                let writer = Writer { cf: if self.cf.is_some() { self.cf_client().ok() } else { None }, aws: self.aws.as_mut().and_then(|s| s.credentials().ok()), modal: self.modal.clone(), modals: self.modal_accounts(), aws_all: self.aws_all(), own: self.own() };
                 let (puts, drops) = if before {
                     // (Modal's settings are not listed: its old names are taken out by name.)
                     let names = if matches!(plane, Plane::Modal { .. }) { vec!["AGENTS".to_string(), old_key_name(&self.status_secret)] } else { writer.names(&plane) };
@@ -3333,9 +3748,14 @@ impl Dashboard {
                             Deploying::Modal { session, plane_id, label, recreate } => modal::deploy_plane(session, plane_id, label, *recreate, &step)?,
                         };
                         // A separate Cloudflare launcher (for a control plane elsewhere) is updated with it.
-                        if let (true, Some(cf), Some(account)) = (cf_launcher && !matches!(plane, Plane::Cloudflare { .. }), &cf, &cf_account) { cf.deploy_runners(account, plane.url(), plane.plane_id())?; }
+                        for (account, creds, regions) in &further_aws { aws::give_further_role(creds, account, plane.plane_id(), regions)?; }
+                        // (The cache in their regions, in the first account, when that one is signed in to; and the
+                        // refusals noted of each role just given what it lacked go.)
+                        if let Some(c) = &first_creds { let regions: Vec<String> = further_aws.iter().flat_map(|(_, _, r)| r.clone()).collect(); if !regions.is_empty() { let _ = aws::make_caches(c, plane.plane_id(), &regions); } }
+                        for word in &further_given { let _ = cloudflare::plane_post(&url, &key, "/permissions/given", &serde_json::json!({ "cloud": word })); }
+                        if let Some(cf) = &cf { for account in &cf_accounts_of { cf.deploy_runners(account, plane.url(), plane.plane_id())?; } }
                         // (And a Modal launcher, at the address it has: its name stays.)
-                        if let Some(session) = &modal_for_launcher { plane_keys(&url).and_then(|keys| modal::deploy_runners(session, plane.url(), plane.plane_id(), &keys))?; }
+                        for session in &modal_sessions { plane_keys(&url).and_then(|keys| modal::deploy_runners(session, plane.url(), plane.plane_id(), &keys))?; }
                         // An AWS control plane's machines get their own network in each of its regions too.
                         if let (Deploying::Aws { creds, .. }, true) = (&deploying, aws_runners) { aws::make_networks(creds, plane.plane_id(), &regions)?; }
                         if let Some((creds, account)) = &aws_give {
@@ -3406,7 +3826,7 @@ impl Dashboard {
                 let same = apps.iter().position(|a| a["owner"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(&app.owner)) && a["host"].as_str() == app.host.as_deref());
                 let name = match same { Some(0) => "GITHUB_APP".to_string(), None if apps.is_empty() => "GITHUB_APP".to_string(), _ => format!("GITHUB_APP_{}", app.id) };
                 self.put_secret(&plane, &name, &json_text(&app))?;
-                if let Some(old) = same.filter(|n| *n > 0).and_then(|n| apps[n]["id"].as_u64()).filter(|old| *old != app.id) { let _ = self.drop_secret(&plane, &format!("GITHUB_APP_{old}")); }
+                if let Some(old) = same.filter(|n| *n != 0).and_then(|n| apps[n]["id"].as_u64()).filter(|old| *old != app.id) { let _ = self.drop_secret(&plane, &format!("GITHUB_APP_{old}")); }
                 self.views = None;
                 self.manifest_state = None;
                 self.github_expected = Some(now_ms() + 600_000);
@@ -3448,7 +3868,12 @@ impl Dashboard {
             ("POST", "/aws/connect") => {
                 let plane = self.plane()?;
                 let region = field("region");
-                if !REGIONS.contains(&region.as_str()) { return Ok(message(400, "Choose a region from the list", "")) }
+                if !superci_core::spec::aws_region(&region) { return Ok(message(400, "Choose a region from the list", "")) }
+                // (In the account named; with several signed in to and none named, which is asked.)
+                let named = field("account");
+                if let Some(r) = self.which_aws(&named, &format!("`superci runners create aws --account=ID --region={region}`")) { return Ok(r) }
+                if !named.is_empty() && !self.hold_account(&named) { return Ok(self.aws_needed(&named, &format!("Sign in to account {} (`superci login aws --add`).", esc(&named)))) }
+                if let Some(said) = self.not_turned_on(&region) { return Ok(said) }
                 let session = self.aws.as_mut().ok_or("Sign in with AWS first")?;
                 let creds = session.credentials()?;
                 let account_id = session.account_id.clone();
@@ -3472,21 +3897,77 @@ impl Dashboard {
                 Ok(Response::redirect(&link))
             }
             ("GET", "/oauth/modal") => Ok(back_to("Signed in with Modal", "Back to where you were…", &self.back_url(&self.return_to))),
+            // A further AWS account signed in to: the role its control plane may assume there (as for a control plane
+            // outside AWS), its machines' networks, and its two runners under one word.
+            ("POST", "/runners/aws") => {
+                let plane = self.plane()?;
+                let (account_id, region) = (field("account"), field("region"));
+                if !superci_core::spec::aws_region(&region) { return Ok(message(400, "Choose a region from the list", "")) }
+                let Some(status) = status_soon(plane.url(), &self.status_key) else {
+                    return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
+                };
+                if status["settings"] != true { return Ok(message(409, "Update the control plane first", "A further runner needs a newer control plane: update it on the Control plane page (or `superci planes update`).")) }
+                if status["aws"].is_null() { return Ok(message(409, "Add AWS first", "A further account comes after the first: `superci runners create aws --region=us-east-1`.")) }
+                if status["aws"]["account_id"].as_str() == Some(account_id.as_str()) { return Ok(message(400, "That word cannot be this runner's", "This AWS account runs jobs as aws: a word is for good.")) }
+                if !self.hold_account(&account_id) { return Ok(self.aws_needed(&account_id, &format!("Sign in to account {} (`superci login aws --add`).", esc(&account_id)))) }
+                let records = view::records_in(&status);
+                let word = match runner_word("aws", "AWS account", "\0", &[], &records, true, &account_id, &account_id, &field("name")) { Ok(word) => word, Err(e) => return Ok(message(400, "That word cannot be this runner's", &esc(&e))) };
+                let on_demand = format!("{word}-on-demand");
+                let creds = self.aws_creds()?;
+                aws::connect_runners(&creds, &account_id, plane.url(), plane.plane_id(), AUDIENCE)?;
+                let regions: Vec<String> = std::iter::once(region.as_str()).chain(nearby_regions(&region).iter().copied()).map(str::to_string).collect();
+                aws::make_further_networks(&creds, plane.plane_id(), &regions)?;
+                // One cache for a CI, in its first account: there in these regions too, when that one is signed in to.
+                let first = status["aws"]["account_id"].as_str().unwrap_or_default().to_string();
+                let cached = self.aws_all().into_iter().find(|(id, _)| *id == first).map(|(_, c)| aws::make_caches(&c, plane.plane_id(), &regions));
+                let cache_note = match cached {
+                    Some(Ok(())) => None,
+                    Some(Err(e)) => Some(format!("Its jobs run without the cache in some regions: {e}")),
+                    None => Some(format!("Sign in to AWS account {first} and update the control plane to give its jobs the cache in these regions.")),
+                };
+                let mut now = records.clone();
+                if !now.accounts.iter().any(|a| a.name == word) { now.accounts.push(Account { name: word.clone(), provider: "aws".into(), cloud_id: Some(account_id.clone()) }) }
+                now.runners.retain(|r| r.name != word && r.name != on_demand);
+                now.runners.push(RunnerRecord { name: word.clone(), account: word.clone(), gone: false, on_demand: false, function: false });
+                now.runners.push(RunnerRecord { name: on_demand, account: word.clone(), gone: false, on_demand: true, function: false });
+                self.put_as_said(&plane, &status, serde_json::json!({ "accounts": records.accounts, "runners": records.runners }), serde_json::json!({ "accounts": now.accounts, "runners": now.runners }))?;
+                // (Its role takes a moment to be seen by AWS everywhere.)
+                let body = serde_json::json!({ "name": word, "accountId": account_id, "region": region, "regions": regions });
+                let mut asked = 0;
+                let said = loop {
+                    let said = cloudflare::plane_post(plane.url(), &self.status_key, "/aws/accounts", &body)?;
+                    asked += 1;
+                    if said["connected"] == true || asked == 12 { break said }
+                    aws::pause(5000);
+                };
+                if said["connected"] != true { return Ok(message(502, "AWS did not let the control plane use the role yet", &esc(said["error"].as_str().unwrap_or("Try again in a minute.")))) }
+                self.views = None;
+                self.flash = cache_note;
+                Ok(Response::redirect("/?p=runners"))
+            }
+            // `account`: which Modal workspace signed in to (none: the one in hand); `name`: its word, chosen once for good.
             ("POST", "/runners/modal") => {
                 let plane = self.plane()?;
-                let session = self.modal.clone().ok_or("Sign in with Modal first.")?;
+                let asked = field("account");
+                if let Some(r) = self.which_modal(&asked, "`superci runners create modal --account=WORKSPACE`") { return Ok(r) }
+                let session = if asked.is_empty() { self.modal.clone().ok_or("Sign in with Modal first.")? }
+                    else { self.modal_for(&asked).cloned().ok_or_else(|| self.modal_needed(&asked))? };
                 let status = status_soon(plane.url(), &self.status_key).unwrap_or_default();
                 let Some(mut launchers) = serde_json::from_value::<Vec<superci_core::plane::Launcher>>(status["launchers"].clone()).ok().filter(|_| !status.is_null()) else {
                     return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
                 };
+                let records = view::records_in(&status);
+                let word = match modal_word(&launchers, &records, matches!(plane, Plane::Modal { .. }), &session.workspace, &field("name")) { Ok(word) => word, Err(e) => return Ok(message(400, "That word cannot be this runner's", &esc(&e))) };
+                if word != "modal" && status["settings"] != true { return Ok(message(409, "Update the control plane first", "A further runner needs a newer control plane: update it on the Control plane page (or `superci planes update`).")) }
                 let keys = plane_keys(plane.url())?;
                 eprintln!("Deploying the Modal launcher (the first time builds a small image in your workspace)…");
                 let url = modal::deploy_runners(&session, plane.url(), plane.plane_id(), &keys)?;
                 launcher_up(&url);
-                launchers.retain(|a| a.cloud != "modal");
-                launchers.push(superci_core::plane::Launcher { cloud: "modal".into(), url });
-                self.put_as_said(&plane, &status, launchers_in(&status), settings_doc(None, Some(&launchers)))?;
-                wait_for(plane.url(), &self.status_key, |s| s["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == "modal")));
+                // (Its Functions, when they are in the order: too, for the images there are now.)
+                if let Some(r) = serde_json::from_value::<Routing>(status["routing"].clone()).ok().filter(|r| r.pool(&format!("{word}-functions")).is_some_and(|p| !p.off)) { self.deploy_jobs(&plane, &url, &r.images)? }
+                launchers.retain(|a| a.cloud != word);
+                launchers.push(Launcher { cloud: word.clone(), url });
+                self.put_runner(&plane, &status, &records, &launchers, &word, "modal", &session.workspace)?;
                 Ok(Response::redirect("/?p=runners"))
             }
             // A GCP launcher is run by you (a small agent on Cloud Run, or on a machine of yours): it is added by its
@@ -3498,12 +3979,15 @@ impl Dashboard {
                     return Ok(message(400, "A launcher's address starts with https://", "Nothing has changed."))
                 }
                 if let Err(said) = launcher_answers_as(&url, "gcp", "GCP") { return Ok(message(400, "That address is not a GCP launcher", &esc(&said))) }
-                let Some(mut launchers) = status_soon(plane.url(), &self.status_key).and_then(|s| serde_json::from_value::<Vec<superci_core::plane::Launcher>>(s["launchers"].clone()).ok()) else {
+                let Some(status) = status_soon(plane.url(), &self.status_key) else {
                     return Ok(message(503, "The control plane did not answer yet", "It is starting with a new setting. Try again in a few seconds."))
                 };
+                let Ok(mut launchers) = serde_json::from_value::<Vec<Launcher>>(status["launchers"].clone()) else {
+                    return Ok(message(503, "The control plane did not list its launchers", "Try again in a few seconds."))
+                };
                 launchers.retain(|a| a.cloud != "gcp");
-                launchers.push(superci_core::plane::Launcher { cloud: "gcp".into(), url });
-                self.put_secret(&plane, "LAUNCHERS", &json_text(&launchers))?;
+                launchers.push(Launcher { cloud: "gcp".into(), url });
+                self.put_as_said(&plane, &status, launchers_in(&status), settings_doc(None, Some(&launchers)))?;
                 wait_for(plane.url(), &self.status_key, |s| s["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == "gcp")));
                 Ok(Response::redirect("/?p=runners"))
             }
@@ -3516,7 +4000,7 @@ impl Dashboard {
                 match &plane {
                     // A Cloudflare control plane starts the containers itself: its own Worker gets the runner image and
                     // the container application (each container sized per job), then containers are switched on.
-                    Plane::Cloudflare { account_id, script, label, .. } => {
+                    Plane::Cloudflare { account_id, script, label, .. } if field("account").is_empty() || field("account") == *account_id => {
                         cf.deploy(account_id, script, label, true)?;
                         self.put_secret(&plane, "CONTAINERS", "on")?;
                         // A separate Cloudflare launcher from before is no longer needed.
@@ -3540,11 +4024,16 @@ impl Dashboard {
                             (all, _) => return Ok(message(409, "Which Cloudflare account?", &format!("Your Cloudflare sign-in reaches {}: {}. Say which one the runners go into: `superci runners create cloudflare --account=ID`. Nothing has changed.",
                                 all.len(), esc(&all.iter().map(|a| format!("{} ({})", a.1, a.0)).collect::<Vec<_>>().join(", "))))),
                         };
+                        let records = view::records_in(&status);
+                        let called = self.cf_accounts.iter().find(|a| a.0 == account).map_or(account.clone(), |a| a.1.clone());
+                        // (A launcher's address says its account: one there already keeps its word.)
+                        let sub = if launchers.iter().any(|a| records.provider_of(&a.cloud) == "cloudflare") { cf.subdomain(&account)? } else { String::new() };
+                        let word = match cloudflare_word(&launchers, &records, matches!(plane, Plane::Cloudflare { .. }), &account, &called, &sub, &field("name")) { Ok(word) => word, Err(e) => return Ok(message(400, "That word cannot be this runner's", &esc(&e))) };
+                        if word != "cloudflare" && status["settings"] != true { return Ok(message(409, "Update the control plane first", "A further runner needs a newer control plane: update it on the Control plane page (or `superci planes update`).")) }
                         let url = cf.deploy_runners(&account, plane.url(), plane.plane_id())?;
-                        launchers.retain(|a| a.cloud != "cloudflare");
-                        launchers.push(superci_core::plane::Launcher { cloud: "cloudflare".into(), url });
-                        self.put_as_said(&plane, &status, launchers_in(&status), settings_doc(None, Some(&launchers)))?;
-                        wait_for(plane.url(), &self.status_key, |s| s["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == "cloudflare")));
+                        launchers.retain(|a| a.cloud != word);
+                        launchers.push(Launcher { cloud: word.clone(), url });
+                        self.put_runner(&plane, &status, &records, &launchers, &word, "cloudflare", &account)?;
                     }
                 }
                 Ok(Response::redirect("/?p=runners"))
@@ -3626,6 +4115,11 @@ impl Dashboard {
                 if spec.spot == Some(true) { spec.spot = None }
                 if spec.arch.is_some() && spec.os.as_deref() == Some("windows") { return Ok(message(400, "Windows machines are x64", "Choose x64 for Windows, or Linux for arm64.")) }
                 if let Err(e) = spec.check() { return Ok(message(400, "That machine does not go together", &esc(&e))) }
+                // (A control plane from before `region=` drops it unsaid, and its jobs start in any region: refused
+                // before anything is written.)
+                if spec.region.is_some() && !status_soon(plane.url(), &self.status_key).is_some_and(|s| s["region_label"] == true) {
+                    return Ok(message(409, "Update the control plane first", "Holding jobs to one AWS region needs a newer control plane: update it on the Control plane page (or `superci planes update`), then set the region."))
+                }
                 let want = json_value(&spec);
                 self.put_secret(&plane, "MACHINE", &want.to_string())?;
                 self.shown(&plane, |s| s["machine"] == want)?;
@@ -3638,7 +4132,7 @@ impl Dashboard {
                 let plane = self.planes.iter().find(|p| p.plane_id() == id).cloned().ok_or("Which control plane?")?;
                 let status = status_soon(plane.url(), &self.status_key).ok_or("The control plane did not answer: try again in a few seconds")?;
                 let account = match &plane { Plane::Aws { account_id, .. } => account_id.clone(), _ => status["aws"]["account_id"].as_str().unwrap_or_default().to_string() };
-                if !self.hold_account(&account) { return Ok(message(403, "Sign in with AWS first", &format!("Sign in to account {} to give its role these permissions.", esc(&account)))) }
+                if !self.hold_account(&account) { return Ok(self.aws_needed(&account, &format!("Sign in to account {} to give its role these permissions.", esc(&account)))) }
                 let creds = self.aws_creds()?;
                 aws::give_runner_role(&creds, &account, &id, &status_regions(&status))?;
                 let _ = cloudflare::plane_post(plane.url(), &self.status_key, "/permissions/given", &serde_json::json!({ "cloud": "aws" }));
@@ -3658,6 +4152,7 @@ impl Dashboard {
                 let seen = Some(field("seen")).filter(|s| !s.is_empty() && field("seen_plane") == plane.plane_id()).and_then(|s| serde_json::from_str::<Routing>(&s).ok());
                 let was = seen.clone().unwrap_or(now);
                 let mut routing = was.clone();
+                let records = status.as_ref().map(view::records_in).unwrap_or_default();
                 // A dollar amount, or none (empty, `none`, zero).
                 let money = |name: &str| field(name).parse::<f64>().ok().filter(|n| *n > 0.0 && n.is_finite());
                 let usd = || money("usd");
@@ -3675,10 +4170,13 @@ impl Dashboard {
                     "monthly_usd" => { routing.monthly_usd = usd(); if newer { routing.daily_usd = money("daily") } }
                     "account_usd" => {
                         let account = field("account");
-                        if account != "aws" { return Ok(message(400, "Which account?", "An account's limit is for a cloud with several providers: aws (its spot and on-demand machines). Another provider's limit is its own: its settings on Runners.")) }
+                        // (Every provider's first account, and each further one; AWS's own budget is AWS's.)
+                        if !["aws", "cloudflare", "modal"].contains(&account.as_str()) && !records.accounts.iter().any(|a| a.name == account) { return Ok(message(400, "Which account?", "An account's limit is for one of its accounts: aws, cloudflare, modal, or a further one by its word. Nothing has changed.")) }
                         let (was, limit) = (routing.account_usd.get(&account).copied(), usd());
                         match limit { Some(n) => { routing.account_usd.insert(account.clone(), n); } None => { routing.account_usd.remove(&account); } }
                         if newer { match money("daily") { Some(n) => { routing.account_daily_usd.insert(account.clone(), n); } None => { routing.account_daily_usd.remove(&account); } } }
+                        if account != "aws" && !["", "none"].contains(&field("budget").as_str()) { return Ok(message(400, "A budget in the account itself is AWS's", "")) }
+                        if account == "aws" {
                         // The account's own budget in AWS, for the same monthly limit: nothing, AWS's emails, or its
                         // emails and the rule that stops new machines at the limit (`lift` takes that rule off the
                         // role). Not said: as it is, kept in step with the limit. It is made, changed and removed
@@ -3691,7 +4189,7 @@ impl Dashboard {
                         if want.is_some() && limit.is_none() { return Ok(message(400, "A budget in AWS needs the monthly limit", "AWS's budget is for the account's monthly limit. Set a limit, or choose nothing in AWS.")) }
                         if want != had || lift || (want.is_some() && limit != was) {
                             let id = match &plane { Plane::Aws { account_id, .. } => account_id.clone(), _ => status.as_ref().and_then(|s| s["aws"]["account_id"].as_str()).unwrap_or_default().to_string() };
-                            if !self.hold_account(&id) { return Ok(message(403, "Sign in with AWS first", &format!("Sign in to account {}: its budget in AWS is made and changed with your sign-in.", esc(&id)))) }
+                            if !self.hold_account(&id) { return Ok(self.aws_needed(&id, &format!("Sign in to account {}: its budget in AWS is made and changed with your sign-in.", esc(&id)))) }
                             let creds = self.aws_creds()?;
                             let email = field("email").trim().to_string();
                             if !email.is_empty() && !(email.contains('@') && !email.contains(char::is_whitespace)) { return Ok(message(400, "That is no email address", "")) }
@@ -3705,16 +4203,8 @@ impl Dashboard {
                             self.budget_lifted.insert(plane.plane_id().to_string(), now_ms());
                         }
                         routing.aws_budget = want;
+                        }
                     }
-                    "default" => routing.default = Some(field("cloud")).filter(|c| !c.is_empty()),
-                    "add" => {
-                        let repo = field("repo");
-                        let ok = repo == "*" || { let mut p = repo.split('/'); matches!((p.next(), p.next(), p.next()), (Some(o), Some(r), None) if github::valid_login(o) && !r.is_empty()) };
-                        if !ok { return Ok(message(400, "A repository is owner/name, owner/* or *", "")) }
-                        routing.rules.retain(|r| r.repo != repo);
-                        routing.rules.push(Rule { repo, cloud: field("cloud") });
-                    }
-                    "remove" => { let repo = field("repo"); routing.rules.retain(|r| r.repo != repo) }
                     // Limits: the largest machine a label may ask for; public repositories allowed to run here.
                     "max_cpu" => routing.max_cpu = field("max_cpu").parse().ok().filter(|n: &u32| *n >= 1 && *n <= 192 && *n != MAX_CPU),
                     // The longest a job may run, in hours: up to five days (what AWS's machines may live; Modal's
@@ -3730,6 +4220,26 @@ impl Dashboard {
                         if !routing.public_repos.iter().any(|r| r.eq_ignore_ascii_case(&repo)) { routing.public_repos.push(repo) }
                     }
                     "public_remove" => { let repo = field("repo"); routing.public_repos.retain(|r| *r != repo) }
+                    // An image of the control plane's own, by the name a label gives it (`image=NAME`), or none by it.
+                    // An update changes one there is, in this one write of the routing: a job that names it never
+                    // meets a moment with no image by that name. What it does not say (its address, its Modal
+                    // Secret) stays as the control plane has it now.
+                    "image_add" | "image_update" => {
+                        if !status.as_ref().is_some_and(|s| s["runner_images"] == true) { return Ok(message(409, "Update the control plane first", "Images of your own need a newer control plane: update it on the Control plane page (or `superci planes update`), then add one.")) }
+                        let name = field("name").trim().to_string();
+                        let had = if field("action") == "image_update" {
+                            let Some(had) = routing.images.get(&name).cloned() else { return Ok(message(404, "No image by that name", &esc(&no_image(&name)))) };
+                            Some(had)
+                        } else { None };
+                        let given = |n: &str, had: Option<String>| match had { Some(h) if !form_has(n) => h, _ => field(n).trim().to_string() };
+                        let reference = given("reference", had.as_ref().map(|i| i.reference.clone()));
+                        let secret = given("modal_secret", had.as_ref().map(|i| i.modal_secret.clone().unwrap_or_default()));
+                        if let Err(e) = superci_core::spec::valid_image_name(&name) { return Ok(message(400, "Check the image's name", &esc(&e))) }
+                        if !superci_core::plane::valid_image_reference(&reference) { return Ok(message(400, "Check the image's address", "As `docker pull` takes it: ghcr.io/acme/ci:2026-10, or by its digest (ghcr.io/acme/ci@sha256:…).")) }
+                        if !secret.is_empty() && !superci_core::plane::valid_modal_secret(&secret) { return Ok(message(400, "Check the Modal Secret's name", "Letters, digits, dashes, underscores and dots, as Modal names a Secret.")) }
+                        routing.images.insert(name, superci_core::plane::RunnerImage { reference, modal_secret: Some(secret).filter(|s| !s.is_empty()) });
+                    }
+                    "image_remove" => { routing.images.remove(field("name").trim()); }
                     // The cache: on or off, what a repository keeps, how long an entry may go unused.
                     "cache_on" => routing.cache.off = field("on") != "on",
                     "cache_images" => routing.cache.images_off = field("on") != "on",
@@ -3755,13 +4265,13 @@ impl Dashboard {
                     "order" => {
                         let mut order = vec![];
                         for cloud in (0..64).map(|i| field(&format!("cloud_{i}"))).take_while(|c| !c.is_empty()) {
-                            if !pool_name_ok(&cloud) || order.iter().any(|p: &Pool| p.cloud == cloud) { return Ok(message(400, "Unknown provider", "")) }
+                            if !pool_name_ok(&cloud, &records) || order.iter().any(|p: &Pool| p.cloud == cloud) { return Ok(message(400, "Unknown provider", "")) }
                             let mut p = routing.pool(&cloud).cloned().unwrap_or(Pool::of(&cloud));
                             p.off = false;
                             order.push(p);
                         }
                         for cloud in (0..64).map(|i| field(&format!("out_{i}"))).take_while(|c| !c.is_empty()) {
-                            if !pool_name_ok(&cloud) || order.iter().any(|p: &Pool| p.cloud == cloud) { return Ok(message(400, "Unknown provider", "")) }
+                            if !pool_name_ok(&cloud, &records) || order.iter().any(|p: &Pool| p.cloud == cloud) { return Ok(message(400, "Unknown provider", "")) }
                             let mut p = routing.pool(&cloud).cloned().unwrap_or(Pool::of(&cloud));
                             p.off = true;
                             order.push(p);
@@ -3769,14 +4279,12 @@ impl Dashboard {
                         if order.iter().all(|p| p.off) { return Ok(message(400, "Keep one provider in the order", "With none, no job could start.")) }
                         for p in &routing.order { if !order.iter().any(|o| o.cloud == p.cloud) { order.push(p.clone()) } }
                         routing.order = order;
-                        // The order replaces the one default cloud from before.
-                        routing.default = None;
                     }
                     // A place taken out of the order (its settings kept, nothing deleted anywhere), or put back, at its end.
                     "take_out" | "put_back" => {
                         let cloud = field("cloud");
-                        if !pool_name_ok(&cloud) { return Ok(message(400, "Unknown provider", "")) }
-                        let mut order = order_as_shown(&routing, &field("current"));
+                        if !pool_name_ok(&cloud, &records) { return Ok(message(400, "Unknown provider", "")) }
+                        let mut order = order_as_shown(&routing, &field("current"), &records);
                         let Some(at) = order.iter().position(|p| p.cloud == cloud) else { return Ok(message(400, "Unknown provider", "")) };
                         let mut p = order.remove(at);
                         p.off = field("action") == "take_out";
@@ -3785,15 +4293,14 @@ impl Dashboard {
                         let end = order.iter().position(|o| o.off).unwrap_or(order.len());
                         order.insert(if p.off { order.len() } else { end }, p);
                         routing.order = order;
-                        routing.default = None;
                     }
                     // A place's settings (jobs at once, a monthly budget, where it starts machines), or an account's
                     // (AWS's own network, Cloudflare's image). The order shown (`current`) is kept as it was.
                     "pool" | "account" => {
                         let cloud = field("cloud");
-                        if !pool_name_ok(&cloud) { return Ok(message(400, "Unknown provider", "")) }
-                        let account = superci_core::plane::account_of(&cloud).to_string();
-                        let mut order = order_as_shown(&routing, &field("current"));
+                        if !pool_name_ok(&cloud, &records) { return Ok(message(400, "Unknown provider", "")) }
+                        let account = records.account_of(&cloud).to_string();
+                        let mut order = order_as_shown(&routing, &field("current"), &records);
                         if !order.iter().any(|p| p.cloud == cloud) { order.push(Pool::of(&cloud)) }
                         // Checked whole before anything changes (a form refused halfway would leave half of it set).
                         let want_image = if cloud == "cloudflare" && form_has("image") {
@@ -3823,8 +4330,8 @@ impl Dashboard {
                         // all the regions of AWS's places (a network in each, where its machines are looked for): the
                         // other place's are kept as they are now, so changing one place's leaves the other's alone.
                         if field("action") == "pool" && account == "aws" && !field("region_0").is_empty() {
-                            let asked: Vec<String> = (0..REGIONS.len()).map(|i| field(&format!("region_{i}"))).filter(|r| !r.is_empty()).collect();
-                            if asked.iter().any(|r| !REGIONS.contains(&r.as_str())) { return Ok(message(400, "Choose a region from the list", "")) }
+                            let asked: Vec<String> = (0..form.len()).map(|i| field(&format!("region_{i}"))).filter(|r| !r.is_empty()).collect();
+                            if asked.iter().any(|r| !superci_core::spec::aws_region(r)) { return Ok(message(400, "Choose a region from the list", "")) }
                             let mut regions: Vec<String> = vec![];
                             asked.into_iter().for_each(|r| if !regions.contains(&r) { regions.push(r) });
                             let st = cloudflare::status(plane.url(), &self.status_key).unwrap_or_default();
@@ -3842,6 +4349,31 @@ impl Dashboard {
                                 if account_id.as_ref().is_some_and(|a| self.hold_account(a)) && !own.is_empty() { aws::make_networks(&self.aws_creds()?, plane.plane_id(), &own)?; }
                                 self.put_secret(&plane, "AWS_REGIONS", &want.to_string())?;
                                 self.shown(&plane, |s| s["aws_regions"] == want)?;
+                            }
+                        }
+                        // A further AWS account's: its connection says them, its own network in each new one first.
+                        if field("action") == "pool" && account != "aws" && records.provider_of(&cloud) == "aws" && !field("region_0").is_empty() {
+                            let asked: Vec<String> = (0..form.len()).map(|i| field(&format!("region_{i}"))).filter(|r| !r.is_empty()).collect();
+                            if asked.iter().any(|r| !superci_core::spec::aws_region(r)) { return Ok(message(400, "Choose a region from the list", "")) }
+                            let mut regions: Vec<String> = vec![];
+                            asked.into_iter().for_each(|r| if !regions.contains(&r) { regions.push(r) });
+                            let st = status.clone().unwrap_or_default();
+                            let Some(kept) = st["aws_further"].as_array().and_then(|f| f.iter().find(|a| a["name"] == account.as_str())).cloned() else { return Ok(message(400, "Unknown provider", "")) };
+                            let have: Vec<String> = kept["regions"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+                            order.iter_mut().filter(|p| records.account_of(&p.cloud) == account).for_each(|p| { if p.cloud == cloud { p.regions = regions.clone() } else if p.regions.is_empty() { p.regions = have.clone() } });
+                            let mut all: Vec<String> = vec![];
+                            order.iter().filter(|p| records.account_of(&p.cloud) == account).flat_map(|p| &p.regions).for_each(|r| if !all.contains(r) { all.push(r.clone()) });
+                            if all != have {
+                                let id = kept["account_id"].as_str().unwrap_or_default().to_string();
+                                if !self.hold_account(&id) { return Ok(self.aws_needed(&id, &format!("Sign in to account {} to set up its new regions.", esc(&id)))) }
+                                let new: Vec<String> = all.iter().filter(|r| !have.contains(r)).cloned().collect();
+                                if !new.is_empty() {
+                                    aws::make_further_networks(&self.aws_creds()?, plane.plane_id(), &new)?;
+                                    // (Its cache there is the first account's, when that one is signed in to.)
+                                    let first = status.as_ref().and_then(|s| s["aws"]["account_id"].as_str()).unwrap_or_default().to_string();
+                                    if let Some((_, c)) = self.aws_all().into_iter().find(|(s, _)| *s == first) { let _ = aws::make_caches(&c, plane.plane_id(), &new); }
+                                }
+                                cloudflare::plane_post(plane.url(), &self.status_key, "/aws/accounts", &serde_json::json!({ "name": account, "accountId": id, "region": all.first().cloned().unwrap_or_default(), "regions": all }))?;
                             }
                         }
                         // Cloudflare's location (where its containers start).
@@ -3869,9 +4401,19 @@ impl Dashboard {
                             });
                         }
                         routing.order = order;
-                        routing.default = None;
                     }
                     _ => return Ok(message(400, "Unknown change", "")),
+                }
+                // Modal's Functions, deployed before any job can ask for one: where a row of them goes on, and each one on
+                // when an image is added or changed.
+                let images = ["image_add", "image_update"].contains(&field("action").as_str());
+                let launchers: Vec<Launcher> = status.as_ref().and_then(|s| serde_json::from_value(s["launchers"].clone()).ok()).unwrap_or_default();
+                for p in routing.order.iter().filter(|p| !p.off && records.modal_function(&p.cloud)) {
+                    if !images && was.pool(&p.cloud).is_some_and(|w| !w.off) { continue }
+                    if !status.as_ref().is_some_and(|s| s["function_mode"] == true) { return Ok(message(409, "Update the control plane first", "Modal's Functions need a newer control plane: update it on the Control plane page (or `superci planes update`).")) }
+                    let base = records.launcher_word(&p.cloud);
+                    let url = launchers.iter().find(|l| l.cloud == base).map_or(plane.url(), |l| l.url.as_str());
+                    self.deploy_jobs(&plane, url, &routing.images)?;
                 }
                 let (before, after) = (settings_doc(Some(&was), None), settings_doc(Some(&routing), None));
                 let ours = superci_core::settings::diff(&before, &after, false);
@@ -3890,7 +4432,7 @@ impl Dashboard {
                     let read = |d: &serde_json::Value| serde_json::from_value::<Routing>(d["routing"].clone()).ok();
                     superci_core::settings::apply(&doc, &ours).is_ok_and(|d| read(&d) == read(&doc))
                 })?;
-                Ok(Response::redirect(if field("action").starts_with("public") || field("action").starts_with("cache") || ["max_cpu", "max_hours"].contains(&field("action").as_str()) { "/?p=settings" } else { "/?p=runners" }))
+                Ok(Response::redirect(if field("action").starts_with("public") || field("action").starts_with("cache") || field("action").starts_with("image") || ["max_cpu", "max_hours"].contains(&field("action").as_str()) { "/?p=settings" } else { "/?p=runners" }))
             }
             // A run cancelled (see `superci runs cancel`), then its page again.
             ("POST", "/run/cancel") => {
@@ -3964,7 +4506,7 @@ mark();load()})();</script>"#;
     /// the dashboard's state meanwhile.
     fn live(shared: &Arc<Mutex<Dashboard>>, section: &str, plane: Option<usize>, new_here: Option<bool>, last: Option<&str>) -> String {
         let board = || lock(shared);
-        let (planes, key, pending, quota_creds, look_creds) = {
+        let (planes, key, pending, quota_creds, quota_regions, look_creds) = {
             let mut d = board();
             if let Some(i) = plane { if i < d.planes.len() { d.selected = i } }
             if let Some(n) = new_here { d.show_setup = n }
@@ -3990,10 +4532,16 @@ mark();load()})();</script>"#;
                 }
                 return format!(r#"<div class="bar"><h1 class="page-title">Could not reach your cloud</h1></div><div class="cards"><section class="card">{}</section></div>"#, empty_state(&icon("lock"), "Your cloud did not answer", &e, r#"<a class="button" href="">Try again</a>"#))
             }
-            // The AWS pages say what the account may run in each region: asked again after ten minutes.
+            // The AWS pages say what the account may run in each region: asked again after ten minutes. The control
+            // plane's page too: its account's spot CPUs at once are the sum of each region its spot machines start in.
             let account = d.aws.as_ref().map(|a| a.account_id.clone());
             let stale = account.as_ref().is_some_and(|a| d.quotas_for.as_ref().is_none_or(|(b, at)| b != a || now_ms() > at + 600_000));
-            let quota_creds = if stale && ["add-runners", "runners", "planes"].contains(&section) { d.aws_creds().ok().zip(account.clone()) } else { None };
+            let quota_creds = if stale && ["add-runners", "runners", "planes", "plane"].contains(&section) { d.aws_creds().ok().zip(account.clone()) } else { None };
+            // (In the regions the account may use, once it has been looked at; before, the ones every account has.)
+            let quota_regions: Vec<String> = match d.aws_look().map(|l| l.allowed_regions()).filter(|r| !r.is_empty()) {
+                Some(allowed) => allowed.into_iter().map(str::to_string).collect(),
+                None => REGIONS.iter().map(|r| r.to_string()).collect(),
+            };
             // Where a control plane or runners are set up: what the account in hand allows (its regions, spot).
             // Not looked at yet: the page waits for the look (there is nothing to show of the account before it).
             // Looked at more than twenty seconds ago: looked at again beside the page, each time such a page is
@@ -4014,7 +4562,7 @@ mark();load()})();</script>"#;
                 }
             }
             let look_creds = if unlooked && on_page { d.aws_creds().ok().zip(account) } else { None };
-            (d.planes.iter().map(|p| (p.clone(), d.keyed.contains(p.plane_id()))).collect::<Vec<_>>(), d.status_key.clone(), d.modal_pending.clone(), quota_creds, look_creds)
+            (d.planes.iter().map(|p| (p.clone(), d.keyed.contains(p.plane_id()))).collect::<Vec<_>>(), d.status_key.clone(), d.modal_pending.clone(), quota_creds, quota_regions, look_creds)
         };
         // Read a moment ago, and nothing changed since: shown at once, read again in the background. A page shown from
         // what was kept looks again in a moment (`look_again`), so it does not stay on what was true before.
@@ -4029,11 +4577,11 @@ mark();load()})();</script>"#;
             let same = same && d.views.as_ref().is_some_and(|(_, at)| *at > ended);
             // An update that is uploaded while the old version still answers: read anew at every look.
             let restarting = lock(&d.updating).as_ref().is_some_and(|u| d.views.as_ref().is_some_and(|(views, _)| views.iter().any(|v| u.restarting(v))));
-            let same = same && !restarting;
+            let asking = Asking { modal: pending.is_some(), quotas: quota_creds.is_some(), look: look_creds.is_some(), github: expecting };
             match d.views.clone() {
-                Some((views, at)) if same && pending.is_none() && quota_creds.is_none() && look_creds.is_none() && !expecting && now_ms() < at + views_kept_ms() => {
+                Some((views, at)) if kept_views_do(same, restarting, &asking, now_ms(), at) => {
                     look_again = now_ms() > at + 3_000;
-                    if now_ms() > at + 3_000 && !d.refreshing {
+                    if kept_views_are_read_again(now_ms(), at, d.refreshing) {
                         d.refreshing = true;
                         let (shared, planes, key) = (shared.clone(), planes.clone(), key.clone());
                         std::thread::spawn(move || {
@@ -4057,7 +4605,7 @@ mark();load()})();</script>"#;
             let looking = look_creds.as_ref().map(|(creds, _)| s.spawn(move || {
                 look_all(creds)
             }));
-            let quotas: Vec<_> = quota_creds.iter().flat_map(|(creds, _)| REGIONS.iter().map(move |r| s.spawn(move || {
+            let quotas: Vec<_> = quota_creds.iter().flat_map(|(creds, _)| quota_regions.iter().map(move |r| s.spawn(move || {
                 let http = aws::Blocking::new();
                 (r.to_string(), futures::executor::block_on(superci_core::aws::spot_cpu_quota(&http, r, creds, now_ms())))
             }))).collect();
@@ -4107,7 +4655,7 @@ mark();load()})();</script>"#;
         if let Some(i) = views.get(view::in_use(&views)).and_then(|v| d.planes.iter().position(|p| p.plane_id() == v.plane.plane_id())) { d.select(i) }
         if let Some((_, account)) = quota_creds { d.quotas = quotas; d.quotas_for = Some((account, now_ms())); }
         if let (Some((_, account)), Some((look, copying, behind))) = (look_creds, looked) { d.take_look(account, look, copying, behind) }
-        if let Some(Ok(Some(session))) = modal { d.modal = Some(session); d.modal_pending = None; d.looked_modal = false; }
+        if let Some(Ok(Some(session))) = modal { d.came_modal(session) }
         // The App is installed (or the wait is over): nothing more to wait for.
         if d.github_expected.is_some_and(|until| now_ms() >= until) || views.get(view::in_use(&views)).is_some_and(|v| v.github && v.installed) { d.github_expected = None }
         let said_once = d.notice.take().map(|n| format!(r#"<div class="notice"><span>{}</span></div>"#, esc(&n))).unwrap_or_default();
@@ -4134,7 +4682,8 @@ mark();load()})();</script>"#;
     /// A kept AWS sign-in that has ended: the pages still show what the control plane says (read with the kept key);
     /// changing things in AWS needs the sign-in again.
     fn aws_ended_notice(&self) -> String {
-        if !self.aws_ended || self.aws.is_some() || self.planes.is_empty() { return String::new() }
+        // (Beside another account still signed in to, it is said by its account: see `others_ended_notice`.)
+        if !self.aws_ended || self.aws.is_some() || !self.aws_others.is_empty() || self.planes.is_empty() { return String::new() }
         format!(r#"<div class="notice warn"><span>Your AWS sign-in has ended (AWS ends one after 12 hours). You can look around; sign in again to change things in AWS.</span>{}</div>"#, signin_button("aws", "Sign in with AWS", false))
     }
 
@@ -4142,7 +4691,15 @@ mark();load()})();</script>"#;
     fn others_ended_notice(&self) -> String {
         let mut out = String::new();
         if self.cf_still_ended() { out.push_str(&format!(r#"<div class="notice warn"><span>Your Cloudflare sign-in has expired. Sign in again to see and change what is in Cloudflare.</span>{}</div>"#, signin_button("cloudflare", "Sign in with Cloudflare", false))) }
-        if self.modal_still_ended() { out.push_str(&format!(r#"<div class="notice warn"><span>Modal no longer accepts your sign-in. Sign in again to see and change what is in Modal.</span>{}</div>"#, signin_button("modal", "Sign in with Modal", false))) }
+        // (Modal's and AWS's beside other workspaces and accounts still signed in to: each by its name.)
+        let modal_on = self.modal.is_some() || !self.modal_others.is_empty();
+        if self.modal_still_ended() && !modal_on { out.push_str(&format!(r#"<div class="notice warn"><span>Modal no longer accepts your sign-in. Sign in again to see and change what is in Modal.</span>{}</div>"#, signin_button("modal", "Sign in with Modal", false))) }
+        if modal_on {
+            for w in &self.modal_ended_in { out.push_str(&format!(r#"<div class="notice warn"><span>Modal no longer accepts your sign-in to the workspace {}. Sign in to it again to see and change what is there.</span>{}</div>"#, esc(w), signin_button("modal", "Sign in with Modal", false))) }
+        }
+        if self.aws.is_some() || !self.aws_others.is_empty() {
+            for a in &self.aws_ended_in { out.push_str(&format!(r#"<div class="notice warn"><span>Your AWS sign-in to account {} has ended (AWS ends one after 12 hours). Sign in to it again to see and change what is there.</span>{}</div>"#, esc(a), signin_button("aws", "Sign in with AWS", false))) }
+        }
         for u in &self.unanswered {
             let (cloud, why) = u.split_once(": ").unwrap_or((u, ""));
             out.push_str(&format!(r#"<div class="notice warn"><span>{} did not answer ({}). What is there is not shown; it is asked again on the next page.</span></div>"#, esc(cloud), esc(why)))
@@ -4155,7 +4712,12 @@ mark();load()})();</script>"#;
     fn cloud_says_notice(views: &[PlaneView]) -> String {
         let mut said: Vec<(String, String)> = crate::modal::said().into_iter().map(|s| ("Modal".to_string(), s)).collect();
         for c in views.get(view::in_use(views)).map(|v| v.cloud_says()).unwrap_or_default() { if !said.contains(&c) { said.push(c) } }
-        said.iter().map(|(cloud, s)| format!(r#"<div class="notice warn"><span>{} says: “{}” A newer SuperCI answers it: update it, then the control plane.</span><a class="button secondary sm" href="/?p=planes">Control plane</a></div>"#, esc(cloud), esc(s))).collect()
+        let mut html: String = said.iter().map(|(cloud, s)| format!(r#"<div class="notice warn"><span>{} says: “{}” A newer SuperCI answers it: update it, then the control plane.</span><a class="button secondary sm" href="/?p=planes">Control plane</a></div>"#, esc(cloud), esc(s))).collect();
+        // A kind of image whose pinned build its maker deleted: jobs boot a build no SuperCI was tested with.
+        for (kind, used) in views.get(view::in_use(views)).map(|v| v.images_left()).unwrap_or_default() {
+            html.push_str(&format!(r#"<div class="notice warn"><span>RunsOn no longer has the {} image this SuperCI was tested with. Jobs use its oldest one left, of {}. Update SuperCI, then the control plane.</span><a class="button secondary sm" href="/?p=planes">Control plane</a></div>"#, esc(&view::image_kind_name(&kind)), esc(&aws::build_day(&used))));
+        }
+        html
     }
 
     /// A page's live part, with the workspace switcher's rows (see `workspaces_menu`).
@@ -4223,12 +4785,23 @@ mark();load()})();</script>"#;
         let settling = current.is_some_and(|v| v.online && v.status.is_none() && !matches!(v.plane, Plane::Seen { .. }));
         // Until then, pages that list what the control plane has would guess (and offer to add what exists): they wait.
         // Overview does not: its public state is enough, and its numbers and jobs fill in when the key is read.
+        // Half a minute on, one that still does not take the key will not by itself (it is from before the key's name,
+        // or the key expired): why, and what to do, said; looked at again now and then.
+        // Its cloud's sign-in has ended, and this session's key was never handed: none can be until it is signed in to
+        // again, so that is said at once, with the sign-in.
+        let ended = current.filter(|v| settling && !self.keyed.contains(v.plane.plane_id()) && !self.signed_in_at(&v.plane));
+        let waited = settling && (ended.is_some() || current.is_some_and(|v| now_ms() >= self.first_asked.get(v.plane.plane_id()).copied().unwrap_or(u64::MAX - KEY_WAIT_MS) + key_wait_ms()));
+        let refused = current.filter(|_| waited).and_then(|v| self.key_refused(v).map(|why| match ended {
+            Some(_) => format!(r#"<section class="card"><div class="card-head"><h2>Sign in to read your control plane</h2></div><p class="note">This computer's key for it has ended, and so has your {0} sign-in. Signing in hands it a new key.</p>{1}</section>"#, provider_name(v.plane.cloud()), signin_button(v.plane.cloud(), &format!("Sign in with {}", provider_name(v.plane.cloud())), true)),
+            None => format!(r#"<section class="card"><div class="card-head"><h2>Its control plane does not take this computer's key</h2></div><p class="note bad-text">{}</p></section>"#, esc(&why)),
+        }));
+        // Overview does not wait for the key (its public state is enough), but neither does it show "Reading your
+        // control plane…" for ever: once the key is refused it says why and what to do, and looks again now and then.
+        if let Some(card) = refused.as_deref().filter(|_| section == "overview") {
+            return format!(r#"<div data-refresh="5"></div><div class="bar"><h1 class="page-title">Overview</h1></div><div class="cards">{card}</div>"#);
+        }
         if settling && !["plane", "overview"].contains(&section) {
             let title = section_title(section);
-            // Half a minute on, one that still does not take the key will not by itself (it is from before the key's
-            // name, or the key expired): why, and what to do, said; looked at again now and then.
-            let waited = current.is_some_and(|v| now_ms() >= self.first_asked.get(v.plane.plane_id()).copied().unwrap_or(u64::MAX - KEY_WAIT_MS) + key_wait_ms());
-            let refused = current.filter(|_| waited).and_then(|v| self.key_refused(v)).map(|why| format!(r#"<section class="card"><div class="card-head"><h2>Its control plane does not take this computer's key</h2></div><p class="note bad-text">{}</p></section>"#, esc(&why)));
             // (Settings keeps what is this computer's own meanwhile: the workspace's id, signing out, removing it.)
             if section == "settings" {
                 let local = self.settings_page(None).replacen(r#"<div class="cards">"#, &format!(r#"<div class="cards">{}"#, refused.as_deref().unwrap_or_default()), 1);
@@ -4268,10 +4841,10 @@ mark();load()})();</script>"#;
             // (With what the AWS account in hand allows, when that is not everything.)
             "add-runners" => (format!("{}{}", self.add_runners_page(current), self.aws_account_section()), self.modal_pending.is_some()),
             _ if self.modal_pending.is_some() && current.is_none() => (self.overview_page(current).0, true),
-            "jobs" => (format!(r#"<div class="bar"><h1 class="page-title">Jobs</h1>{}</div><div class="cards">{}</div>"#, jobs_tabs(false), jobs_card(current, 200)), false),
+            "jobs" => (format!(r#"<div class="bar"><h1 class="page-title">Jobs</h1>{}</div><div class="cards">{}</div>"#, jobs_tabs(false), self.listed_card("jobs", current)), false),
             "job" => (self.job_page(current), false),
             "run" => (self.run_page(current), false),
-            "runs" => (format!(r#"<div class="bar"><h1 class="page-title">Runs</h1>{}</div><div class="cards">{}</div>"#, jobs_tabs(true), runs_card(current)), false),
+            "runs" => (format!(r#"<div class="bar"><h1 class="page-title">Runs</h1>{}</div><div class="cards">{}</div>"#, jobs_tabs(true), self.listed_card("runs", current)), false),
             "planes" => (self.planes_page(views), self.deploy_running()),
             "changes" => (changes_page(views, &views.get(view::in_use(views)).map(|v| self.aws_lacks(v)).unwrap_or_default()), false),
             "workflows" => (self.workflows_page(current), false),
@@ -4363,32 +4936,27 @@ mark();load()})();</script>"#;
             (_, free) => {
                 let account = match free { [id] => format!(r#"<input type="hidden" name="account" value="{}">"#, esc(id)), list => format!(r#"<select name="account" aria-label="Account">{}</select>"#, list.iter().map(|id| format!(r#"<option value="{0}">account {0}</option>"#, esc(id))).collect::<String>()) };
                 // The regions the account in hand can use (all of them until it has been looked at): one alone is
-                // said, several are chosen among, none leaves nothing to set up.
-                match self.aws_look().map(|l| l.usable_regions()) {
-                    // Allowed somewhere, but the image jobs run on is not there: copied in first (one press, AWS
-                    // takes about ten minutes), then set up.
-                    Some(usable) if usable.is_empty() => {
-                        let (without, copying) = (self.aws_look().map(|l| l.regions_without_image()).unwrap_or_default(), self.aws.as_ref().and_then(|a| self.aws_copying.get(&a.account_id)).cloned().unwrap_or_default());
-                        Some(match without.first() {
-                            Some(region) if copying.iter().any(|c| c == region) => format!(r#"<span class="waiting-for"><span class="mini-spin"></span>Copying the image into {}: about ten minutes</span>"#, esc(&region_short(region))),
-                            Some(region) => format!(r#"<form method="post" action="/aws/image" class="aws-add">{account}<input type="hidden" name="region" value="{}"><span class="note">Needed before Set up: about ten minutes</span><button class="button primary sm">Copy the image into {1}</button></form>"#, esc(region), esc(&region_short(region))),
-                            None => r#"<span class="note">No region to set it up in</span>"#.to_string(),
-                        })
-                    }
-                    Some(usable) if usable.len() == 1 => Some(format!(r#"<form method="post" action="/plane/aws" class="aws-add">{account}<input type="hidden" name="region" value="{0}"><span class="note">{1}</span><button class="button primary sm">Set up</button></form>"#, esc(usable[0]), esc(&region_short(usable[0])))),
-                    Some(usable) => Some(format!(r#"<form method="post" action="/plane/aws" class="aws-add">{account}<details class="change"><summary class="button secondary sm">Change region</summary><select name="region" aria-label="Region">{}</select></details><button class="button primary sm">Set up</button></form>"#, region_options_among(&usable))),
+                // said, several are chosen among, none leaves nothing to set up. One the runner image is not
+                // published in is set up too: the image is copied in with it (about seven minutes), and said.
+                let without = self.aws_look().map(|l| l.regions_without_image()).unwrap_or_default();
+                match self.aws_look().map(|l| l.settable_regions()) {
+                    Some(settable) if settable.is_empty() => Some(r#"<span class="note">No region to set it up in</span>"#.to_string()),
+                    Some(settable) if settable.len() == 1 => Some(format!(r#"<form method="post" action="/plane/aws" class="aws-add">{account}<input type="hidden" name="region" value="{0}"><span class="note">{1}{2}</span><button class="button primary sm">Set up</button></form>"#,
+                        esc(settable[0]), esc(&region_short(settable[0])), if without.contains(&settable[0]) { " · its runner image is copied in" } else { "" })),
+                    Some(settable) => Some(format!(r#"<form method="post" action="/plane/aws" class="aws-add">{account}<details class="change"><summary class="button secondary sm">Change region</summary><select name="region" aria-label="Region">{}</select></details><button class="button primary sm">Set up</button></form>"#, region_options_among(&settable, &without))),
                     None => Some(format!(r#"<form method="post" action="/plane/aws" class="aws-add">{account}<details class="change"><summary class="button secondary sm">Change region</summary><select name="region" aria-label="Region">{}</select></details><button class="button primary sm">Set up</button></form>"#, region_options())),
                 }
             }
         };
         let modal = match &self.modal {
             Some(m) if planes.iter().any(|p| matches!(p, Plane::Modal { workspace, .. } if *workspace == m.workspace)) => None,
-            Some(_) => Some(row_form("/plane/modal", "", "Set up")),
+            // (With several signed in to, the workspace this row names, as it says.)
+            Some(m) => Some(row_form("/plane/modal", &if self.modal_accounts().len() > 1 { format!(r#"<input type="hidden" name="account" value="{}">"#, esc(&m.workspace)) } else { String::new() }, "Set up")),
             None => Some(connect_action("modal")),
         };
         vec![
             ("cloudflare", format!("A Worker with its own storage{}", signed(self.cf.as_ref().map(|_| cf_free.iter().map(|a| a.1.as_str()).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()))), cloudflare),
-            ("aws", format!("A Lambda function with a table{}", signed(aws_free.first().cloned().or_else(|| self.aws.as_ref().map(|a| a.account_id.clone())).map(|a| match self.aws_look().map(|l| l.usable_regions()) { Some(usable) if !usable.is_empty() && !usable.contains(&"us-east-1") => format!("account {a} · {}", region_name(usable[0])), Some(usable) if usable.is_empty() => format!("account {a}"), _ => format!("account {a} · US East (N. Virginia)") }))), aws),
+            ("aws", format!("A Lambda function with a table{}", signed(aws_free.first().cloned().or_else(|| self.aws.as_ref().map(|a| a.account_id.clone())).map(|a| match self.aws_look().map(|l| l.settable_regions()) { Some(usable) if !usable.is_empty() && !usable.contains(&"us-east-1") => format!("account {a} · {}", region_name(usable[0])), Some(usable) if usable.is_empty() => format!("account {a}"), _ => format!("account {a} · US East (N. Virginia)") }))), aws),
             ("modal", format!("A web endpoint with a Dict{}", signed(self.modal.as_ref().map(|m| format!("workspace {}", m.workspace)))), modal),
         ]
     }
@@ -4552,9 +5120,14 @@ mark();load()})();</script>"#;
         } else {
             // Signed in where each provider's part is (removing it deletes that part).
             let account = aws_account(v);
-            let signed_in: Vec<&str> = [("aws", self.aws.iter().chain(&self.aws_others).any(|a| Some(&a.account_id) == account.as_ref())), ("modal", self.modal.is_some()), ("cloudflare", self.cf.is_some())]
-                .into_iter().filter(|(_, yes)| *yes).map(|(c, _)| c).collect();
-            format!("{}{}{}", pools_card(v, &self.quotas, self.cf_month, self.modal_month.as_ref(), self.aws_look()), clouds_card(v, &signed_in), spending_card(v, self.budget_lifted.get(v.plane.plane_id()).copied().unwrap_or(0)))
+            // (A Modal runner's part is in its own workspace.)
+            let launchers = v.launchers();
+            let records = v.records();
+            let reached = |word: &str| self.cf.is_some() && records.accounts.iter().find(|a| a.name == records.account_of(word)).and_then(|a| a.cloud_id.as_ref()).is_some_and(|id| self.cf_accounts.iter().any(|c| c.0 == *id));
+            let signed_in: Vec<&str> = [("aws", self.aws.iter().chain(&self.aws_others).any(|a| Some(&a.account_id) == account.as_ref())), ("cloudflare", self.cf.is_some())]
+                .into_iter().filter(|(_, yes)| *yes).map(|(c, _)| c).chain(launchers.iter().filter(|a| self.modal_of_launcher(&a.url).is_some() || reached(&a.cloud)).map(|a| a.cloud.as_str()))
+                .chain(records.accounts.iter().filter(|a| a.provider == "aws" && self.aws.iter().chain(&self.aws_others).any(|s| Some(&s.account_id) == a.cloud_id.as_ref())).map(|a| a.name.as_str())).collect();
+            format!("{}{}{}", pools_card(v, &self.quotas, self.cf_month, &self.modal_months, self.aws_look()), clouds_card(v, &signed_in), spending_card(v, self.budget_lifted.get(v.plane.plane_id()).copied().unwrap_or(0)))
         };
         let note = match &self.flash { Some(f) => format!(r#"<div class="notice">{}<span>{}</span></div>"#, icon("check"), esc(f)), None => String::new() };
         format!(r#"<div class="bar"><h1 class="page-title">Runners</h1>{add}</div>{note}<div class="cards">{body}</div>"#)
@@ -4575,18 +5148,42 @@ mark();load()})();</script>"#;
             // A control plane in AWS whose AWS runners were removed: back in its own account.
             else if matches!(v.plane, Plane::Aws { .. }) { if self.aws.is_some() { row_form("/runners/aws-own", "", "Add") } else { connect_action("aws") } }
             else if self.aws.is_some() {
-            format!(r#"<form method="post" action="/aws/connect" class="aws-add"><details class="change"><summary class="button secondary sm">Change region</summary><select name="region" aria-label="Region">{}</select></details><button class="button primary sm">Add</button></form>"#,
+            format!(r#"<form method="post" action="/aws/connect" class="aws-add">{}<details class="change"><summary class="button secondary sm">Change region</summary><select name="region" aria-label="Region">{}</select></details><button class="button primary sm">Add</button></form>"#,
+                // (Several signed in to: the account this row names, as it says.)
+                if self.aws_accounts().len() > 1 { self.aws.as_ref().map(|a| format!(r#"<input type="hidden" name="account" value="{}">"#, esc(&a.account_id))).unwrap_or_default() } else { String::new() },
                 region_select_options("us-east-1", &self.quotas, &closest(Some(v)), self.aws_look()))
         } else { connect_action("aws") };
         // GCP: a launcher you run, added by its address (the control plane asks it who it is before keeping it).
         let gcp = if launcher("gcp") { added.clone() } else {
             row_form("/runners/gcp", r#"<input type="url" name="url" placeholder="https://launcher.example" required aria-label="Launcher address">"#, "Add")
         };
-        // A Modal control plane starts sandboxes itself; one elsewhere gets a small launcher in your Modal workspace.
+        // A Modal control plane starts sandboxes itself; one elsewhere gets a small launcher in your Modal workspace
+        // (with several signed in to, the one this row names, as it says).
         let own_modal = matches!(v.plane, Plane::Modal { .. });
-        let modal = if launcher("modal") || (own_modal && v.own_containers()) { added } else if own_modal { row_form("/runners/modal-own", "", "Add") } else if self.modal.is_some() { row_form("/runners/modal", "", "Add") }
+        let several_modal = self.modal_accounts().len() > 1;
+        // (Its launcher's workspace once added, else the one its Add goes into.)
+        let modal_where = modal_runs_in(v).or_else(|| self.modal.as_ref().map(|m| m.workspace.clone())).filter(|_| several_modal);
+        let in_workspace = |m: &modal::Session| if several_modal { format!(r#"<input type="hidden" name="account" value="{}">"#, esc(&m.workspace)) } else { String::new() };
+        let modal = if launcher("modal") || (own_modal && v.own_containers()) { added } else if own_modal { row_form("/runners/modal-own", "", "Add") } else if let Some(m) = self.modal.as_ref() { row_form("/runners/modal", &in_workspace(m), "Add") }
             else if self.modal_pending.is_some() { format!(r#"{}<form method="post" action="/modal/signin"><input type="hidden" name="next"><button class="button secondary sm">Open again</button></form>"#, pill("open", "Waiting for Modal")) }
             else { connect_action("modal") };
+        // Each further Modal workspace signed in to: its own runner, with its own limits.
+        let records = v.records();
+        let launchers = v.launchers();
+        let further = self.modal_accounts().into_iter().filter(|m| v.plane.workspace() != Some(m.workspace.as_str()) && !launchers.iter().any(|a| a.url.starts_with(&format!("https://{}--", m.workspace))) && modal_word(&launchers, &records, own_modal, &m.workspace, "").is_ok_and(|w| w != "modal")).map(|m| {
+            let word = modal_word(&launchers, &records, own_modal, &m.workspace, "").unwrap_or_default();
+            provider_row("modal", &format!("Sandboxes, one per job, in the Modal workspace {}, as the runner {word}: its own limits and spend.", m.workspace), &row_form("/runners/modal", &format!(r#"<input type="hidden" name="account" value="{}">"#, esc(&m.workspace)), "Add"))
+        }).collect::<String>();
+        // And each further AWS account signed in to, with the first added.
+        let first_aws = aws_account(v);
+        let further_aws = self.aws_accounts().into_iter().filter(|a| v.aws && Some(&a.account_id) != first_aws.as_ref() && !records.accounts.iter().any(|r| r.cloud_id.as_deref() == Some(a.account_id.as_str()) && records.runners.iter().any(|x| x.account == r.name && !x.gone))).map(|a| {
+            provider_row("aws", &format!("Spot and on-demand machines, one per job, in account {}: its own limits and spend.", a.account_id), &format!(r#"<form method="post" action="/runners/aws" class="row-form"><input type="hidden" name="account" value="{}"><select name="region" aria-label="Region">{}</select><button class="button primary sm">Add</button></form>"#, esc(&a.account_id), region_select_options("us-east-1", &self.quotas, &closest(Some(v)), self.aws_look())))
+        }).collect::<String>();
+        // And each further Cloudflare account this sign-in reaches, with the first added.
+        let first_cf = launchers.iter().any(|a| a.cloud == "cloudflare") || matches!(v.plane, Plane::Cloudflare { .. });
+        let further_cf = self.cf_accounts.iter().filter(|(id, _)| first_cf && self.cf_accounts.len() > 1 && !matches!(&v.plane, Plane::Cloudflare { account_id, .. } if account_id == id) && !records.accounts.iter().any(|a| a.cloud_id.as_deref() == Some(id.as_str()) && records.runners.iter().any(|r| r.account == a.name && !r.gone))).map(|(id, name)| {
+            provider_row("cloudflare", &format!("Containers, one per job, in the Cloudflare account {name}: its own limits and spend."), &row_form("/runners/cloudflare", &format!(r#"<input type="hidden" name="account" value="{}">"#, esc(id)), "Add"))
+        }).collect::<String>();
         let containers = if matches!(v.plane, Plane::Cloudflare { .. }) { "Containers, one per job, started by your control plane." } else { "Containers, one per job, through a small launcher in your Cloudflare." };
         let aws_what = match &self.aws {
             Some(a) if !v.aws => {
@@ -4596,8 +5193,8 @@ mark();load()})();</script>"#;
             }
             _ => "Spot machines, one per job, in your AWS account.".to_string(),
         };
-        let rows = format!("{}{}{}{}{}", provider_row("cloudflare", containers, &cloudflare), provider_row_html("aws", &aws_what, &aws),
-            provider_row("modal", "Sandboxes, one per job, in your Modal workspace. The first add builds a small image.", &modal),
+        let rows = format!("{}{further_cf}{}{further_aws}{}{further}{}{}", provider_row("cloudflare", containers, &cloudflare), provider_row_html("aws", &aws_what, &aws),
+            provider_row("modal", &match modal_where { Some(w) => format!("Sandboxes, one per job, in the Modal workspace {w}. The first add builds a small image."), None => "Sandboxes, one per job, in your Modal workspace. The first add builds a small image.".to_string() }, &modal),
             provider_row("gcp", "Spot VMs, one per job, in your GCP project, through a launcher you run. Add it by its address.", &gcp), more_clouds(&RUNNERS_SOON));
         format!(r#"<div class="bar"><h1 class="page-title">Add a provider</h1><a class="chip" href="/?p=runners">Back to runners</a></div><p class="note" style="margin-bottom:22px">Where runners come from: each provider starts a fresh one for every job. Add one or more.</p><div class="picks page">{rows}</div>"#)
     }
@@ -4722,10 +5319,10 @@ mark();load()})();</script>"#;
     fn all_page(&self, views: &[PlaneView]) -> String {
         let own = self.own();
         // AWS: signed in to its account, whichever account is in hand. (One only seen from afar is not listed here.)
-        let signed_in = |v: &PlaneView| match &v.plane {
-            Plane::Aws { account_id, .. } => self.aws.iter().chain(&self.aws_others).any(|s| &s.account_id == account_id),
-            Plane::Cloudflare { .. } => own.check(&v.plane).is_ok() && self.cf.is_some(),
-            _ => own.check(&v.plane).is_ok() && self.modal.is_some(),
+        // (Cloudflare: an account its sign-in reaches; Modal: its own workspace's, not only another one's.)
+        let signed_in = |v: &PlaneView| own.check(&v.plane).is_ok() && match &v.plane {
+            Plane::Modal { workspace, .. } => self.modal_for(workspace).is_some(),
+            plane => self.signed_in_at(plane),
         };
         let open = |v: &PlaneView, label: &str| format!(r#"<a class="button secondary sm" href="/?c={}">{label}</a>"#, esc(v.plane.plane_id()));
         let mut rows = String::new();
@@ -4823,25 +5420,25 @@ mark();load()})();</script>"#;
             return format!(r#"<div class="bar"><h1 class="page-title">Run</h1>{back}</div><div class="cards">{billing}{}</div>"#, empty_state(&icon("play"), "Not among the latest runs", "The control plane keeps the latest jobs; billing history is retained separately.", ""))
         };
         let (title, sub) = run_names(&r);
-        let (kind, word) = match r["state"].as_str().unwrap_or_default() { "passed" => ("good", "Passed"), "failed" => ("bad", "Failed"), "cancelled" => ("", "Cancelled"), "running" => ("accent", "Running"), _ => ("good", "Done") };
+        let (kind, word) = run_state(&r);
         let ids: Vec<u64> = r["job_ids"].as_array().into_iter().flatten().filter_map(|i| i.as_u64()).collect();
         let mut its: Vec<serde_json::Value> = jobs.into_iter().filter(|j| j["repo"] == r["repo"] && j["run_id"] == r["id"] && j["job_id"].as_u64().is_some_and(|i| ids.contains(&i))
             && j["attempt"].as_u64().filter(|a| *a > 0) == r["attempt"].as_u64()).collect();
         its.sort_by_key(|j| j["at_ms"].as_u64().unwrap_or_default());
         let link = r["link"].as_str().unwrap_or_default().to_string();
         let at = if link.is_empty() { r#"<small class="faint">Run from a computer: it has no page at GitHub.</small>"#.to_string() }
-            else { format!(r#"<a class="button secondary sm" href="{}" target="_blank" rel="noopener">{}On {} ›</a>"#, esc(&link), crate::logos::bare(if r["provider"] == "gitlab" { "gitlab" } else { "github" }, 15), if r["provider"] == "gitlab" { "GitLab" } else { "GitHub" }) };
+            else { format!(r#"<a class="button secondary sm" href="{}" target="_blank" rel="noopener">{}On {} ›</a>"#, esc(&link), crate::logos::bare(if r["host"] == "gitlab" { "gitlab" } else { "github" }, 15), if r["host"] == "gitlab" { "GitLab" } else { "GitHub" }) };
         let row = |label: &str, value: String| if value.is_empty() { String::new() } else { format!(r#"<div class="limit"><span class="limit-text"><strong>{label}</strong></span><span class="limit-do">{value}</span></div>"#) };
         let facts = [
             row("Status", format!(r#"<span class="jt-state {kind}"><i></i>{word}</span>"#)),
             row("Jobs here", its.len().to_string()),
-            row("Time", r["took_ms"].as_u64().map(span).unwrap_or_default()),
-            row("Estimated workers", r["usd"].as_f64().map(usd).unwrap_or_default()),
+            row("Time", r["duration_ms"].as_u64().map(span).unwrap_or_default()),
+            row("Estimated workers", r["cost_usd"].as_f64().map(usd).unwrap_or_default()),
             row("Last to end", esc(run_last(&r).trim_start_matches("Last to end: "))),
         ].concat();
         let going = kind == "accent";
         // While it runs: Cancel, as GitHub's does (a run of GitHub's, cancelled by GitHub; one from a computer, here).
-        let at = if going && r["provider"] != "gitlab" {
+        let at = if going && r["host"] != "gitlab" {
             format!(r#"{at}<form method="post" action="/run/cancel"><input type="hidden" name="id" value="{}"><input type="hidden" name="repo" value="{}"><input type="hidden" name="attempt" value="{}"><button class="button secondary sm">Cancel run</button></form>"#,
                 r["id"], esc(r["repo"].as_str().unwrap_or_default()), r["attempt"].as_u64().unwrap_or(0))
         } else { at };
@@ -4968,7 +5565,8 @@ mark();load()})();</script>"#;
     /// minutes) and compared with what this version asks for. Nothing is changed here: the Control plane page shows
     /// what is missing, to give with Review (or with an update).
     fn check_permissions(&mut self) {
-        let Some(account) = self.aws.as_ref().map(|a| a.account_id.clone()) else { return };
+        let accounts: Vec<String> = self.aws_accounts().into_iter().map(|a| a.account_id).collect();
+        if accounts.is_empty() { return }
         let Some((views, _)) = self.views.as_ref() else { return };
         let now = now_ms();
         let known = lock(&self.aws_missing).clone();
@@ -4977,17 +5575,22 @@ mark();load()})();</script>"#;
             lock(&self.aws_missing).retain(|_, (read, _)| !read.as_ref().is_err_and(|e| aws::expired(e)));
             return self.aws_cut_short()
         }
-        let due: Vec<(String, Vec<String>)> = views.iter().filter(|v| aws_account(v).as_deref() == Some(account.as_str()))
-            .map(|v| (v.plane.plane_id().to_string(), v.status.as_ref().map(status_regions).unwrap_or_else(|| v.aws_regions()))).filter(|(id, _)| known.get(id).is_none_or(|(_, at)| now > at + 300_000)).collect();
-        if due.is_empty() { return }
-        let Ok(creds) = self.aws_creds() else { return };
-        let store = self.aws_missing.clone();
-        // Marked as being read (an empty error), so it is not asked again meanwhile; what was read before stays shown.
-        due.iter().for_each(|(id, _)| lock(&store).entry(id.clone()).or_insert((Err(String::new()), now)).1 = now);
-        std::thread::spawn(move || due.into_iter().for_each(|(id, regions)| {
-            let missing = aws::runner_role_missing(&creds, &account, &id, &regions);
-            lock(&store).insert(id, (missing, now_ms()));
-        }));
+        // Each signed-in account's control planes, read with that account's own sign-in (whichever is in hand).
+        let dues: Vec<(String, Vec<(String, Vec<String>)>)> = accounts.into_iter().map(|account| {
+            let due = views.iter().filter(|v| aws_account(v).as_deref() == Some(account.as_str()))
+                .map(|v| (v.plane.plane_id().to_string(), v.status.as_ref().map(status_regions).unwrap_or_else(|| v.aws_regions()))).filter(|(id, _)| known.get(id).is_none_or(|(_, at)| now > at + 300_000)).collect();
+            (account, due)
+        }).collect();
+        for (account, due) in dues.into_iter().filter(|(_, due): &(String, Vec<(String, Vec<String>)>)| !due.is_empty()) {
+            let Ok(creds) = self.aws_creds_of(&account) else { continue };
+            let store = self.aws_missing.clone();
+            // Marked as being read (an empty error), so it is not asked again meanwhile; what was read before stays shown.
+            due.iter().for_each(|(id, _)| lock(&store).entry(id.clone()).or_insert((Err(String::new()), now)).1 = now);
+            std::thread::spawn(move || due.into_iter().for_each(|(id, regions)| {
+                let missing = aws::runner_role_missing(&creds, &account, &id, &regions);
+                lock(&store).insert(id, (missing, now_ms()));
+            }));
+        }
     }
 
     /// Finished Cloudflare jobs' costs as Cloudflare metered them (its usage analytics, by each container's Durable Object
@@ -5015,32 +5618,38 @@ mark();load()})();</script>"#;
             })
         }).collect();
         let cf = if d.cf_accounts.is_empty() { None } else { d.cf_client().ok() };
-        let (accounts, key, shared, modal) = (d.cf_accounts.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), d.status_key.clone(), shared.clone(), d.modal.clone());
+        let (accounts, key, shared, modals) = (d.cf_accounts.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), d.status_key.clone(), shared.clone(), d.modal_accounts());
         d.measuring = true;
         std::thread::spawn(move || {
             let mut costs = std::collections::HashMap::new();
-            let mut cf_month = None;
+            let (mut cf_month, mut cf_months): (Option<(f64, f64)>, Vec<(String, (f64, f64))>) = (None, vec![]);
             if let Some(cf) = &cf {
                 for chunk in todo.chunks(100) {
                     let ids: Vec<String> = chunk.iter().map(|t| t.2.clone()).collect();
                     let (from, to) = (chunk.iter().map(|t| t.3).min().unwrap_or(now) - 60_000, chunk.iter().map(|t| t.4).max().unwrap_or(now) + 600_000);
                     costs.extend(accounts.iter().filter_map(|a| cf.container_costs(a, &ids, from, to).ok()).flatten());
                 }
-                let months: Vec<(f64, f64)> = accounts.iter().filter_map(|a| cf.containers_month(a, now).ok()).collect();
-                if !months.is_empty() { cf_month = Some(months.iter().fold((0.0, 0.0), |s, m| (s.0 + m.0, s.1 + m.1))) }
+                cf_months = accounts.iter().filter_map(|a| Some((a.clone(), cf.containers_month(a, now).ok()?))).collect();
+                if !cf_months.is_empty() { cf_month = Some(cf_months.iter().fold((0.0, 0.0), |s, (_, m)| (s.0 + m.0, s.1 + m.1))) }
             }
-            let modal_month = modal.as_ref().and_then(|m| modal::month(m).ok());
+            let modal_months: Vec<(String, modal::Month)> = modals.iter().filter_map(|m| Some((m.workspace.clone(), modal::month(m).ok()?))).collect();
             // Per control plane: its jobs' measured costs.
             let mut by_plane: std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>> = Default::default();
             for (url, job, id, _, _, least) in &todo {
                 if let Some((usd, gib_s)) = costs.get(id).filter(|(_, gib_s)| *gib_s >= *least && *gib_s > 0.0) { let _ = gib_s; by_plane.entry(url.clone()).or_default().insert(job.clone(), (*usd).into()); }
             }
             for (url, measured) in &by_plane { let _ = cloudflare::plane_post(url, &key, "/costs", &serde_json::json!({ "measured": measured })); }
+            // Each account's bill, for the other computers of its CI: only the figures.
+            for v in &views {
+                let Some(status) = v.status.as_ref().filter(|s| s["settings"] == true) else { continue };
+                let bills = bills_of(v, status, &modal_months, &cf_months);
+                if !bills.is_empty() { let _ = cloudflare::plane_post(v.plane.url(), &key, "/bills", &serde_json::json!({ "bills": bills })); }
+            }
             let mut d = lock(&shared);
             d.measuring = false;
             d.measured_at = now_ms();
             if cf_month.is_some() { d.cf_month = cf_month }
-            if modal_month.is_some() { d.modal_month = modal_month }
+            d.modal_months.extend(modal_months);
             if let Some((views, _)) = d.views.as_mut() {
                 for v in views.iter_mut() {
                     let Some(measured) = by_plane.get(v.plane.url()) else { continue };
@@ -5073,26 +5682,51 @@ mark();load()})();</script>"#;
     /// Deletes a control plane from its cloud, and the launchers and AWS role made for it in other clouds (those
     /// this session is signed in to). Returns what could not be removed, in words.
     fn delete_plane(&mut self, plane: &Plane, status: &serde_json::Value) -> Result<Vec<String>> {
+        // (A control plane in any account or workspace signed in to is deleted with that one's sign-in: one moved away
+        // from, or one set up beside the one in hand; Taras Kornichuk's #27 for Modal.)
         self.own().check(plane)?;
         let mut left = vec![];
         match plane {
             Plane::Cloudflare { account_id, script, .. } => self.cloudflare()?.delete_plane(account_id, script, plane.plane_id())?,
             Plane::Aws { region, plane_id, account_id, .. } => {
-                let creds = self.aws_creds()?;
+                let creds = self.aws_creds_of(account_id)?;
                 // (Its budget in AWS itself first, if one was made: its rule comes off the role before the role goes.)
                 if !status["routing"]["aws_budget"].is_null() { if let Err(e) = crate::aws_budget::with(&creds, account_id, plane_id, |b| b.remove()) { left.push(format!("Its budget in AWS ({e}).")) } }
                 aws_plane::delete(&creds, region, plane_id)?;
                 if let Err(e) = aws::delete_networks(&creds, plane_id, &REGIONS) { left.push(format!("Its machines' network in AWS ({e}).")) }
             }
-            Plane::Modal { plane_id, .. } => modal::delete_plane(self.modal.as_ref().ok_or("Sign in with Modal first.")?, plane_id)?,
+            Plane::Modal { workspace, plane_id, .. } => modal::delete_plane(self.modal_session_of(workspace)?, plane_id)?,
             Plane::Seen { .. } => return Err("Sign in where this control plane runs to delete it.".into()),
         }
-        let launcher = |c: &str| status["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == c));
-        if launcher("cloudflare") && !matches!(plane, Plane::Cloudflare { .. }) {
-            match self.cloudflare() { Ok(cf) => for (a, _) in self.cf_accounts.clone() { let _ = cf.delete_runners(&a, plane.plane_id()); }, Err(_) => left.push("Its Cloudflare launcher (sign in with Cloudflare to remove it).".to_string()) }
+        let records = view::records_in(&status);
+        // Each further AWS account's part, with its own sign-in.
+        let aws_all = self.aws_all();
+        for a in status["aws_further"].as_array().into_iter().flatten() {
+            let id = a["account_id"].as_str().unwrap_or_default();
+            match aws_all.iter().find(|(s, _)| s == id) {
+                Some((_, creds)) => {
+                    if let Err(e) = aws::delete_further_networks(creds, plane.plane_id(), &REGIONS) { left.push(format!("Its machines' network in AWS account {id} ({e}).")) }
+                    let _ = aws::disconnect_runners(creds, id, plane.url(), plane.plane_id());
+                }
+                None => left.push(format!("Its role in AWS account {id} (sign in with AWS to remove it).")),
+            }
         }
-        if launcher("modal") && !matches!(plane, Plane::Modal { .. }) {
-            match &self.modal { Some(m) => { let _ = modal::delete_runners(m, plane.plane_id()); } None => left.push("Its Modal launcher (sign in with Modal to remove it).".into()) }
+        let launcher = |c: &str| status["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"].as_str().is_some_and(|w| records.provider_of(w) == c && !(w == c && matches!(plane, Plane::Cloudflare { .. })))));
+        if launcher("cloudflare") {
+            match self.cloudflare() {
+                Ok(cf) => {
+                    // (In each account the sign-in reaches: listed again when not yet, as after a sign-in made a moment
+                    // ago in another terminal; one Cloudflare would not list is said.)
+                    if self.cf_accounts.is_empty() { self.cf_accounts = cf.accounts().unwrap_or_default() }
+                    if self.cf_accounts.is_empty() { left.push("Its Cloudflare launcher (Cloudflare did not list the accounts its sign-in reaches: delete it there).".to_string()) }
+                    for (a, _) in self.cf_accounts.clone() { let _ = cf.delete_runners(&a, plane.plane_id()); }
+                }
+                Err(_) => left.push("Its Cloudflare launcher (sign in with Cloudflare to remove it).".to_string()),
+            }
+        }
+        for a in status["launchers"].as_array().into_iter().flatten().filter(|a| a["cloud"].as_str().is_some_and(|c| records.provider_of(c) == "modal" && !(c == "modal" && matches!(plane, Plane::Modal { .. })))) {
+            let url = a["url"].as_str().unwrap_or_default();
+            match self.modal_of_launcher(url) { Some(m) => { let _ = modal::delete_runners(m, plane.plane_id()); } None if a["cloud"] == "modal" => left.push("Its Modal launcher (sign in with Modal to remove it).".into()), None => left.push(format!("Its launcher in the Modal workspace {} (sign in there to remove it).", launcher_workspace(url))) }
         }
         if let (Some(account), false) = (status["aws"]["account_id"].as_str(), matches!(plane, Plane::Aws { .. })) {
             match (&mut self.aws, account) {
@@ -5119,12 +5753,18 @@ mark();load()})();</script>"#;
         let own = |c: &str| st["containers"] == true && st["own_cloud"] == c;
         let mut plan = vec![];
         if own("cloudflare") || launcher("cloudflare") { plan.push(if self.cf.is_some() { Carry::Comes("cloudflare") } else { Carry::NeedsSignIn("cloudflare") }) }
-        if own("modal") || launcher("modal") { plan.push(if self.modal.is_some() { Carry::Comes("modal") } else { Carry::NeedsSignIn("modal") }) }
+        // (With a sign-in to the workspace its runners are in, whichever is in hand: see `modal_runs_in`.)
+        if own("modal") || launcher("modal") {
+            let signed = match modal_runs_in(from) { Some(w) => self.modal_for(&w).is_some(), None => self.modal.is_some() };
+            plan.push(if signed { Carry::Comes("modal") } else { Carry::NeedsSignIn("modal") })
+        }
         if from.aws {
             let account = st["aws"]["account_id"].as_str().unwrap_or_default().to_string();
             plan.push(match &to.plane {
                 Plane::Aws { account_id, .. } if *account_id == account => Carry::Comes("aws"),
-                Plane::Cloudflare { .. } => match &self.aws { Some(a) if a.account_id == account => Carry::Comes("aws"), _ => Carry::NeedsSignIn("aws") },
+                // (Signed in to the account its runners are in, whichever is in hand.)
+                Plane::Cloudflare { .. } if self.aws_accounts().iter().any(|a| a.account_id == account) => Carry::Comes("aws"),
+                Plane::Cloudflare { .. } => Carry::NeedsSignIn("aws"),
                 Plane::Aws { .. } => Carry::Cannot("aws", "AWS runners stay with their account: add AWS again on the new one"),
                 _ => Carry::Cannot("aws", "a Modal control plane cannot start AWS machines yet"),
             });
@@ -5152,9 +5792,10 @@ mark();load()})();</script>"#;
         if let Some(account) = aws_account(v) {
             let role = format!("superci-plane-{}", v.plane.plane_id());
             let denied: Vec<String> = perms["denied"].as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix("aws:").map(str::to_string)).collect();
-            let signed = self.aws.as_ref().is_some_and(|a| a.account_id == account);
-            // Signed in, but to another account than the one its role is in.
-            let other = self.aws.as_ref().filter(|a| a.account_id != account).map(|a| a.account_id.clone());
+            // (Signed in to its account, whichever is in hand.)
+            let signed = self.aws_accounts().iter().any(|a| a.account_id == account);
+            // Signed in, but to other accounts than the one its role is in.
+            let other = (!signed).then(|| self.aws_accounts().into_iter().map(|a| a.account_id).collect::<Vec<_>>().join(", ")).filter(|o| !o.is_empty());
             let known = lock(&self.aws_missing).get(v.plane.plane_id()).map(|(m, at)| match m {
                 // Still being read after 45 s: AWS did not answer (read again on the next look after five minutes).
                 Err(e) if e.is_empty() && now_ms() > at + 45_000 => Err("AWS did not answer in time".to_string()),
@@ -5189,13 +5830,23 @@ mark();load()})();</script>"#;
             };
             rows.push_str(&row("aws", &sub, end));
         }
+        // Each further AWS account's refusals, by its word: its role is made right with its own sign-in.
+        for a in st["aws_further"].as_array().into_iter().flatten() {
+            let word = a["name"].as_str().unwrap_or_default();
+            let refused = perms["denied"].as_object().into_iter().flatten().filter(|(k, _)| k.strip_prefix(word).is_some_and(|r| r.starts_with(':'))).count();
+            let end = if refused == 0 { ok() } else { pill("bad", "Refused") };
+            let sub = if refused == 0 { format!("Its role in account {}", a["account_id"].as_str().unwrap_or_default()) } else { format!("AWS refused {refused} permission{} in account {}: sign in there and update the control plane", if refused == 1 { "" } else { "s" }, a["account_id"].as_str().unwrap_or_default()) };
+            rows.push_str(&row("aws", &sub, end));
+        }
         // Cloudflare and Modal: what each sign-in asks for (nothing kept in the account to fall behind).
         let uses = |cloud: &str| v.plane.cloud() == cloud || (st["containers"] == true && st["own_cloud"] == cloud) || st["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == cloud));
         if uses("cloudflare") {
             rows.push_str(&if self.cf.is_some() { row("cloudflare", "Your sign-in covers it", ok()) } else { row("cloudflare", "Asked for when you sign in", signin("cloudflare")) });
         }
         if uses("modal") {
-            rows.push_str(&if self.modal.is_some() { row("modal", "Your sign-in covers it", ok()) }
+            // (Its runners' workspace's sign-in, whichever is in hand.)
+            let signed = match modal_runs_in(v) { Some(w) => self.modal_for(&w).is_some(), None => self.modal.is_some() };
+            rows.push_str(&if signed { row("modal", "Your sign-in covers it", ok()) }
                 else if self.modal_pending.is_some() { row("modal", "Approve it in Modal's tab, then close the tab",
                     format!(r#"{}<form method="post" action="/modal/signin"><input type="hidden" name="next"><button class="button secondary sm">Open again</button></form>"#, pill("open", "Waiting"))) }
                 else { row("modal", "Optional: its runners work without it", signin("modal")) });
@@ -5269,7 +5920,8 @@ mark();load()})();</script>"#;
         let v = &views[used];
         // Signed in to the account it lives in (another account of the same cloud is no sign-in to this one).
         let own = self.own();
-        let signed_in = |v: &PlaneView| own.check(&v.plane).is_ok() && match v.plane { Plane::Cloudflare { .. } => self.cf.is_some(), Plane::Aws { .. } => self.aws.is_some(), Plane::Modal { .. } => self.modal.is_some(), Plane::Seen { .. } => false };
+        // (Its own account's or workspace's sign-in, whichever is in hand.)
+        let signed_in = |v: &PlaneView| own.check(&v.plane).is_ok() && match &v.plane { Plane::Cloudflare { .. } => self.cf.is_some(), Plane::Aws { account_id, .. } => self.aws_accounts().iter().any(|a| &a.account_id == account_id), Plane::Modal { workspace, .. } => self.modal_for(workspace).is_some(), Plane::Seen { .. } => false };
         let provider = |v: &PlaneView| v.plane.cloud();
         let updating = lock(&self.updating);
         // (An update under way shows in the row's second line instead.)
@@ -5582,6 +6234,7 @@ fn running_on(status: &serde_json::Value, cloud: &str) -> usize {
 fn provider_connected(status: &serde_json::Value, cloud: &str) -> bool {
     match cloud {
         "aws" => status["aws"]["connected"] == true,
+        c if status["aws_further"].as_array().is_some_and(|f| f.iter().any(|a| a["name"] == c)) => status["aws_further"].as_array().is_some_and(|f| f.iter().any(|a| a["name"] == c && a["connected"] == true)),
         c => (status["containers"] == true && status["own_cloud"].as_str().unwrap_or("cloudflare") == c) || status["launchers"].as_array().is_some_and(|a| a.iter().any(|a| a["cloud"] == c)),
     }
 }
@@ -5589,12 +6242,14 @@ fn provider_connected(status: &serde_json::Value, cloud: &str) -> bool {
 /// Removing a runner provider, confirmed: what is deleted where (the control plane and sign-ins stay), its running jobs,
 /// and the sign-in that needs; or removing it from SuperCI only.
 fn remove_dialog(v: &PlaneView, cloud: &str, i: usize, signed_in: &[&str]) -> String {
-    let (logo_key, name) = (cloud.to_string(), cloud_name(cloud).to_string());
+    let provider = v.records().provider_of(cloud).to_string();
+    let (logo_key, name) = (provider.clone(), cloud_name(cloud).to_string());
     let id = v.plane.plane_id();
     let st = v.status.clone().unwrap_or_default();
     let own = st["containers"] == true && st["own_cloud"].as_str().unwrap_or("cloudflare") == cloud;
     let account = aws_account(v).unwrap_or_default();
-    let deleted: Vec<String> = match cloud {
+    let deleted: Vec<String> = match provider.as_str() {
+        "aws" if cloud != "aws" => vec!["Its machines, and their network in each region".into(), format!("The role superci-plane-{id} and its identity provider in that account")],
         "aws" => vec!["Its machines, and their network in each region".into(), if matches!(v.plane, Plane::Aws { .. }) { format!("The machines' policy on the role superci-plane-{id} (the control plane's own role stays)") } else { format!("The role superci-plane-{id} and its identity provider, in account {account}") }],
         // (A GCP launcher is one you deployed: SuperCI made nothing there.)
         "gcp" => vec![],
@@ -5603,7 +6258,7 @@ fn remove_dialog(v: &PlaneView, cloud: &str, i: usize, signed_in: &[&str]) -> St
         _ => vec![format!("The launcher superci-runners-{id} in your Cloudflare account, and its containers")],
     };
     let what = if cloud == "gcp" { r#"<p class="note">Nothing is deleted: the launcher keeps running where you deployed it, and your control plane stops sending it jobs.</p>"#.to_string() }
-        else if deleted.is_empty() { format!(r#"<p class="note">Nothing is deleted: your control plane stops starting {}.</p>"#, if cloud == "modal" { "sandboxes" } else { "containers" }) }
+        else if deleted.is_empty() { format!(r#"<p class="note">Nothing is deleted: your control plane stops starting {}.</p>"#, if provider == "modal" { "sandboxes" } else { "containers" }) }
         else { format!(r#"<p class="note">Deleted in {name}:</p><ul class="needs">{}</ul>"#, deleted.iter().map(|d| format!("<li><span>{}</span></li>", esc(d))).collect::<String>()) };
     let running = running_on(&st, cloud);
     let (stop, warn) = if running == 0 { (String::new(), String::new()) } else {
@@ -5613,7 +6268,7 @@ fn remove_dialog(v: &PlaneView, cloud: &str, i: usize, signed_in: &[&str]) -> St
     };
     let can = own || cloud == "gcp" || signed_in.contains(&cloud);
     let main = if can { format!(r#"<button class="button danger sm">{}</button>"#, if running > 0 && !own && cloud != "gcp" { format!("Stop {running} and remove") } else { "Remove".into() }) } else { String::new() };
-    let signin = if can { String::new() } else { format!(r#"<div class="dlg-signin"><span class="note">Sign in with {name} to delete these.</span>{}</div>"#, signin_button(cloud, &format!("Sign in with {name}"), true)) };
+    let signin = if can { String::new() } else { format!(r#"<div class="dlg-signin"><span class="note">Sign in with {name} to delete these.</span>{}</div>"#, signin_button(&provider, &format!("Sign in with {name}"), true)) };
     let only = if own || cloud == "gcp" { String::new() } else { r#"<button class="button secondary sm" name="only" value="on">Remove from SuperCI only</button>"#.to_string() };
     // (A GCP launcher has no sign-in to keep: adding it back takes its address.)
     let back = if cloud == "gcp" { "Your control plane stays; adding it back takes its address, under Add provider." } else { "Your control plane and your sign-ins stay; adding it back is a click." };
@@ -5636,7 +6291,7 @@ fn given_networks(text: &str) -> Result<HashMap<String, superci_core::aws::Given
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut words = line.split(|c: char| c.is_whitespace() || c == ',' || c == ':' || c == ';').filter(|w| !w.is_empty());
         let region = words.next().unwrap_or_default();
-        if !REGIONS.contains(&region) { return Err(format!("Each line starts with a region ({region} is not one)")) }
+        if !superci_core::spec::aws_region(region) { return Err(format!("Each line starts with a region ({region} is not one)")) }
         let mut n = superci_core::aws::GivenNetwork::default();
         for w in words {
             if superci_core::aws::aws_id(w, "subnet-") { n.subnets.push(w.to_string()) }
@@ -5846,7 +6501,7 @@ fn section_title(section: &str) -> &'static str { SECTION_TITLES.iter().find(|(k
 
 
 /// Each place a job can run, as the dashboard names it.
-const CLOUD_NAMES: [(&str, &str); 6] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), ("gcp", "GCP"), ("machine", "Your computer")];
+const CLOUD_NAMES: [(&str, &str); 7] = [("aws", "AWS"), (AWS_ON_DEMAND, "AWS on-demand"), ("cloudflare", "Cloudflare"), ("modal", "Modal"), (MODAL_FUNCTIONS, "Modal Functions"), ("gcp", "GCP"), ("machine", "Your computer")];
 
 fn cloud_name(cloud: &str) -> &str { named(&CLOUD_NAMES, cloud) }
 
@@ -5924,12 +6579,12 @@ document.addEventListener('input',function(e){if(e.target.name==='own_url')super
 document.addEventListener('click',function(e){var cp=e.target.closest&&e.target.closest('[data-copy]');if(!cp)return;var d=cp.closest('dialog'),t=d.superciText,er=d.querySelector('.prompt-copy-error');
 navigator.clipboard.writeText(t).then(function(){if(t!==d.superciText)return;cp.classList.add('is-copied');cp.querySelector('svg').outerHTML='<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10 4 4 8-8"/></svg>';cp.querySelector('span').textContent='Copied'},function(){er.hidden=false;er.textContent='Copy failed. Select the prompt and copy it manually.'})});
 function superciPick(f){var d=JSON.parse(f.dataset.default),label=f.dataset.mode==='label',g=function(n){var e=f.elements[n];return !e?'':e.type==='checkbox'?(e.checked&&!e.disabled):e.value};
-var cpu=+g('cpu')||0,ram=+g('ram')||0,disk=+g('disk')||0,arch=g('arch'),os=g('os'),gpu=g('gpu'),od=g('nospot'),img=g('image');
+var cpu=+g('cpu')||0,ram=+g('ram')||0,disk=+g('disk')||0,arch=g('arch'),os=g('os'),gpu=g('gpu'),od=g('nospot'),img=g('image'),rg=g('region');
 // (An Ubuntu is for Linux: no choice while the machine is Windows.)
 var ie=f.elements.image,win=(os||(label?d.os:os))==='windows';if(ie)ie.disabled=win;if(win)img='';
-if(label){var parts=[];if(cpu)parts.push('cpu='+cpu);if(ram)parts.push('ram='+ram);if(disk)parts.push('disk='+disk);if(arch)parts.push('arch='+arch);if(os)parts.push('os='+os);if(img)parts.push('image='+img);if(gpu)parts.push('gpu='+(gpu==='gpu'?'any':gpu));if(od)parts.push('spot=false');f.querySelector('[data-label]').textContent=f.dataset.base+(parts.length?'/'+parts.join('/'):'');
-ram=ram||(cpu?0:d.ram);cpu=cpu||d.cpu;disk=disk||d.disk;arch=arch||d.arch;os=os||d.os;if(!img&&!win)img=d.image||''}
-f.querySelectorAll('.fit').forEach(function(x){var got=null;JSON.parse(x.dataset.caps).some(function(k){got=superciFit(k,cpu,ram,disk,arch,os,gpu,img);return got});x.classList.toggle('no',!got);var s=x.querySelector('[data-size]');if(s)s.textContent=got?got.cpu+' CPU · '+got.ram+' GB'+(got.gpu?' · '+got.gpu.toUpperCase():''):''})}
+if(label){var parts=[];if(cpu)parts.push('cpu='+cpu);if(ram)parts.push('ram='+ram);if(disk)parts.push('disk='+disk);if(arch)parts.push('arch='+arch);if(os)parts.push('os='+os);if(img)parts.push('image='+img);if(gpu)parts.push('gpu='+(gpu==='gpu'?'any':gpu));if(rg)parts.push('region='+rg);if(od)parts.push('spot=false');f.querySelector('[data-label]').textContent=f.dataset.base+(parts.length?'/'+parts.join('/'):'');
+ram=ram||(cpu?0:d.ram);cpu=cpu||d.cpu;disk=disk||d.disk;arch=arch||d.arch;os=os||d.os;if(!img&&!win)img=d.image||'';rg=rg||d.region||''}
+f.querySelectorAll('.fit').forEach(function(x){var got=null;JSON.parse(x.dataset.caps).some(function(k){got=superciFit(k,cpu,ram,disk,arch,os,gpu,img);return got});if(rg&&x.dataset.aws===undefined)got=null;x.classList.toggle('no',!got);var s=x.querySelector('[data-size]');if(s)s.textContent=got?got.cpu+' CPU · '+got.ram+' GB'+(got.gpu?' · '+got.gpu.toUpperCase():''):''})}
 (function(){var dragged=null;
 window.superciRegions=function(f){f.querySelectorAll('input[data-rg]').forEach(function(i){i.remove()});f.querySelectorAll('.rg').forEach(function(li,n){var x=document.createElement('input');x.type='hidden';x.name='region_'+n;x.value=li.dataset.region;x.setAttribute('data-rg','');f.appendChild(x)})};
 window.superciRegionRemove=function(b){var li=b.closest('.rg'),list=li.parentNode;if(list.querySelectorAll('.rg').length<2)return;var sel=list.parentNode.querySelector('.rg-add'),o=document.createElement('option');o.value=li.dataset.region;o.textContent=li.dataset.name+' · '+li.dataset.region;sel.appendChild(o);li.remove()};
@@ -5948,8 +6603,67 @@ fetch('/routing'+(qs?'?'+qs:''),{method:'POST',body:body,credentials:'same-origi
 </script>"#;
 
 /// A pool's name in the order: a cloud.
-fn pool_name_ok(name: &str) -> bool {
-    ["aws", AWS_ON_DEMAND, "cloudflare", "modal", "gcp"].contains(&name)
+fn pool_name_ok(name: &str, records: &Records) -> bool {
+    ["aws", AWS_ON_DEMAND, "cloudflare", "modal", MODAL_FUNCTIONS, "gcp"].contains(&name) || records.runners.iter().any(|r| r.name == name && !r.gone)
+}
+
+/// The workspace a Modal launcher's address is in.
+/// The Cloudflare account a control plane's Cloudflare runners are in: its own (a Cloudflare control plane's), else
+/// its launcher's, as its records say or as its workers.dev address says (`subdomain` of each account reached); the only
+/// account when the sign-in reaches one. None: none of those reached.
+fn cf_runners_account(plane: &Plane, status: &serde_json::Value, reached: &[(String, String)], subdomain: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Plane::Cloudflare { account_id, .. } = plane { return Some(account_id.clone()) }
+    if let [(only, _)] = reached { return Some(only.clone()) }
+    let records = view::records_in(status);
+    let url = status["launchers"].as_array().into_iter().flatten().find(|a| a["cloud"] == "cloudflare").and_then(|a| a["url"].as_str()).unwrap_or_default();
+    records.accounts.iter().find(|a| a.name == records.account_of("cloudflare")).and_then(|a| a.cloud_id.clone()).filter(|id| reached.iter().any(|(r, _)| r == id))
+        .or_else(|| reached.iter().find(|(a, _)| !url.is_empty() && subdomain(a).is_some_and(|s| url.contains(&format!(".{s}.workers.dev")))).map(|(a, _)| a.clone()))
+}
+
+/// The Modal workspace a control plane's Modal runners are in (`status`'s launcher's, or a Modal control plane's own),
+/// when its address says (none: it does not, or it has none).
+fn modal_runs_in_status(status: &serde_json::Value, plane: &Plane) -> Option<String> {
+    let launcher = status["launchers"].as_array().into_iter().flatten().find(|a| a["cloud"] == "modal").and_then(|a| a["url"].as_str());
+    match (launcher, plane) {
+        (Some(url), _) => Some(launcher_workspace(url).to_string()).filter(|w| !w.is_empty()),
+        (None, Plane::Modal { workspace, .. }) if status["containers"] == true => Some(workspace.clone()),
+        _ => None,
+    }
+}
+
+/// The same, of a control plane as read.
+fn modal_runs_in(v: &PlaneView) -> Option<String> { modal_runs_in_status(v.status.as_ref().unwrap_or(&serde_json::Value::Null), &v.plane) }
+
+fn launcher_workspace(url: &str) -> &str { url.strip_prefix("https://").and_then(|u| u.split_once("--")).map_or("", |(w, _)| w) }
+
+/// The word a Modal workspace's launcher goes by: the one it has; `modal` for a control plane's first; else the one
+/// asked for, or the provider and the workspace's name made safe, with a few characters more when that is another's.
+/// A word stays with its account (see `Records`).
+fn modal_word(launchers: &[Launcher], records: &Records, own_modal: bool, workspace: &str, name: &str) -> std::result::Result<String, String> {
+    runner_word("modal", "Modal workspace", &format!("https://{workspace}--"), launchers, records, own_modal, workspace, workspace, name)
+}
+
+/// The same of a Cloudflare account: `sub`, its workers.dev subdomain, is how its launcher's address says it.
+fn cloudflare_word(launchers: &[Launcher], records: &Records, own: bool, id: &str, account_name: &str, sub: &str, name: &str) -> std::result::Result<String, String> {
+    runner_word("cloudflare", "Cloudflare account", &format!(".{sub}.workers.dev"), launchers, records, own, id, account_name, name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn runner_word(provider: &str, kind: &str, address: &str, launchers: &[Launcher], records: &Records, own: bool, cloud_id: &str, called: &str, name: &str) -> std::result::Result<String, String> {
+    let had = launchers.iter().find(|a| records.provider_of(&a.cloud) == provider && a.url.contains(address)).map(|a| a.cloud.clone())
+        .or_else(|| records.accounts.iter().find(|a| a.provider == provider && a.cloud_id.as_deref() == Some(cloud_id)).map(|a| a.name.clone()));
+    if let Some(word) = had { return if name.is_empty() || name == word { Ok(word) } else { Err(format!("The {kind} {called} runs jobs as {word}: a word is for good.")) } }
+    if !own && !launchers.iter().any(|a| a.cloud == provider) && (name.is_empty() || name == provider) { return Ok(provider.into()) }
+    let taken = |word: &str| superci_core::plane::CLOUD_NAMES.iter().any(|(c, _)| *c == word) || records.accounts.iter().any(|a| a.name == word) || records.runners.iter().any(|r| r.name == word);
+    if !name.is_empty() {
+        if !superci_core::plane::valid_word(name) { return Err(format!("{}: {}.", name, superci_core::plane::WORD_RULE)) }
+        // (Each AWS and Modal runner has a second by its word: `-on-demand`, `-functions`.)
+        if name.len() > 22 && provider != "cloudflare" { return Err(format!("{name} leaves no room for its second runner: 22 letters at most.")) }
+        return if taken(name) { Err(format!("{name} is another runner's word.")) } else { Ok(name.to_string()) }
+    }
+    let safe: String = called.to_lowercase().chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }).take(21 - provider.len()).collect();
+    let word = format!("{provider}-{}", safe.trim_matches('-'));
+    Ok(if taken(&word) { format!("{}-{}", &word[..word.len().min(17)], &superci_core::crypto::sha256_hex(cloud_id.as_bytes())[..4]) } else { word })
 }
 
 /// One numbered step of Set up: its number (a check once done), its title and what it says or offers.
@@ -5960,11 +6674,14 @@ fn setup_step(n: u8, state: &str, title: String, body: String) -> String {
 /// What a step of Set up waits for.
 fn setup_locked(what: &str) -> String { format!(r#"<div class="locked-note">{}Needs {what} first</div>"#, icon("lock")) }
 
+/// What is said of an image name the control plane does not have (`superci runner_images update`).
+pub fn no_image(name: &str) -> String { format!("There is no image {name} here (`superci runner_images list`). `superci runner_images create {name} --reference=REGISTRY/IMAGE:TAG` adds it.") }
+
 /// The order as a page showed it (`current`: every place, taken out ones too, by name), each with its stored settings,
 /// and any stored place the page did not show after them.
-fn order_as_shown(routing: &Routing, current: &str) -> Vec<Pool> {
+fn order_as_shown(routing: &Routing, current: &str, records: &Records) -> Vec<Pool> {
     let mut order: Vec<Pool> = vec![];
-    for c in current.split(',').filter(|c| pool_name_ok(c)) { if !order.iter().any(|p| p.cloud == c) { order.push(routing.pool(c).cloned().unwrap_or(Pool::of(c))) } }
+    for c in current.split(',').filter(|c| pool_name_ok(c, records)) { if !order.iter().any(|p| p.cloud == c) { order.push(routing.pool(c).cloned().unwrap_or(Pool { off: records.modal_function(c), ..Pool::of(c) })) } }
     for p in &routing.order { if !order.iter().any(|o| o.cloud == p.cloud) { order.push(p.clone()) } }
     order
 }
@@ -5986,10 +6703,28 @@ fn pool_text(v: &PlaneView, pool: &Pool) -> (String, String, String) {
         AWS_ON_DEMAND => ("AWS on-demand".to_string(), format!("On-demand machines of any size, never taken back · x64, arm64{}", at(pool))),
         "cloudflare" => (cloud_name("cloudflare").to_string(), "Containers sized per job · up to 4 CPU, 12 GB, x64".into()),
         "modal" => (cloud_name("modal").to_string(), "Sandboxes · up to 64 CPU, x64".into()),
+        c if v.records().modal_function(c) => (if c == MODAL_FUNCTIONS { cloud_name(c).to_string() } else { c.to_string() }, "Preemptible, at a third of a sandbox's price: a job Modal preempts runs again, down the order · up to 64 CPU, x64".into()),
+        c if v.records().aws_on_demand(c) => (c.to_string(), format!("On-demand machines of any size, never taken back · x64, arm64{}", at(pool))),
+        c if v.records().provider_of(c) == "aws" => (c.to_string(), format!("Spot machines of any size · x64, arm64{}", at(pool))),
+        c if v.records().provider_of(c) == "cloudflare" => (c.to_string(), "Containers sized per job, in a Cloudflare account of its own · up to 4 CPU, 12 GB, x64".into()),
+        c if v.records().provider_of(c) == "modal" => (c.to_string(), format!("Sandboxes in the Modal workspace {} · up to 64 CPU, x64", v.launchers().iter().find(|a| a.cloud == c).map_or("", |a| launcher_workspace(&a.url)))),
         c => (cloud_name(c).to_string(), String::new()),
     };
+    // (A spot row, while AWS's taking machines back keeps its jobs off some of them: what, for now.)
+    let what = if v.records().aws_spot(&pool.cloud) { format!("{what}{}", spot_avoided(v, v.records().account_of(&pool.cloud))) } else { what };
     // AWS's on-demand machines carry AWS's logo.
-    (superci_core::plane::account_of(&pool.cloud).to_string(), name, what)
+    (v.records().provider_of(&pool.cloud).to_string(), name, what)
+}
+
+/// What an AWS account's spot machines are kept off for now, as a row says it (see `PlaneView::spot_passed_over`):
+/// nothing, its regions, else its pools.
+fn spot_avoided(v: &PlaneView, account: &str) -> String {
+    match v.spot_passed_over(account) {
+        (true, ..) => " · for now passed over: AWS took back two spot machines within 15 minutes".into(),
+        (_, regions, _) if !regions.is_empty() => format!(" · for now kept out of {}: AWS took back spot machines of two kinds there", regions.iter().map(|r| region_short(r)).collect::<Vec<_>>().join(", ")),
+        (_, _, pools) if !pools.is_empty() => format!(" · for now asked last: {} (AWS took one back)", pools.join(", ")),
+        _ => String::new(),
+    }
 }
 
 /// What each pool can run, for the machine picker: its capacity (the largest machine, systems, standard machine and
@@ -6021,13 +6756,14 @@ fn regions_field(v: &PlaneView, p: &Pool, quotas: &HashMap<String, Result<u32>>,
     };
     let rows = list.iter().map(|r| row(r)).collect::<String>();
     // (A region the account cannot use is shown, and cannot be chosen: why is said beside it.)
-    let more = REGIONS.iter().filter(|r| !list.iter().any(|l| l == *r)).map(|r| match region_unusable(look, r) {
-        Some(why) => format!(r#"<option value="{r}" disabled>{} · {r} · {why}</option>"#, region_name(r)),
-        None => format!(r#"<option value="{r}">{} · {r}{}</option>"#, region_name(r), if *r == "us-east-1" { format!(" · {best}") } else { String::new() }),
+    let more = offered_regions(look).into_iter().filter(|r| !list.contains(r)).map(|r| match region_unusable(look, &r) {
+        Some(why) => format!(r#"<option value="{r}" disabled>{} · {why}</option>"#, region_said(&r, " · ")),
+        None => format!(r#"<option value="{r}">{}{}{}</option>"#, region_said(&r, " · "), if r == "us-east-1" { format!(" · {best}") } else { String::new() },
+            if look.is_some_and(|l| l.regions_without_image().contains(&r.as_str())) { " · its runner image is copied in" } else { "" }),
     }).collect::<String>();
-    // A region the account may use and the runner image is not in: where it is copied in.
+    // A region the account may use and the runner image is not published in: copied in when it is added.
     let image_first = match look.map(|l| l.regions_without_image()).filter(|w| !w.is_empty()) {
-        Some(without) => format!(r#" The runner image is not in {} yet: <a href="/?p=planes#aws-account">copy it in</a> under Control plane, then add the region here."#, esc(&without.iter().map(|r| region_short(r)).collect::<Vec<_>>().join(", "))),
+        Some(without) => format!(" The runner image is not published in {}: adding one copies it into your account with it (about seven minutes, and about $1.50 a month for its storage).", esc(&without.iter().map(|r| region_short(r)).collect::<Vec<_>>().join(", "))),
         None => String::new(),
     };
     let quota = if !spot { String::new() } else {
@@ -6049,7 +6785,7 @@ fn regions_field(v: &PlaneView, p: &Pool, quotas: &HashMap<String, Result<u32>>,
 /// and has room. Every row is alike (AWS's spot machines, its on-demand ones, Cloudflare, Modal): dragged to reorder,
 /// with its settings in a dialog (jobs at once, a monthly budget, where it starts machines), and taken out of the order
 /// there; one taken out is listed below the order with a way to put it back.
-fn pools_card(v: &PlaneView, quotas: &HashMap<String, Result<u32>>, cf_month: Option<(f64, f64)>, modal_month: Option<&modal::Month>, look: Option<&aws::Look>) -> String {
+fn pools_card(v: &PlaneView, quotas: &HashMap<String, Result<u32>>, cf_month: Option<(f64, f64)>, modal_months: &HashMap<String, modal::Month>, look: Option<&aws::Look>) -> String {
     let order = v.order();
     let jobs = v.jobs();
     let current = order.iter().map(|p| p.cloud.as_str()).collect::<Vec<_>>().join(",");
@@ -6077,17 +6813,30 @@ fn pools_card(v: &PlaneView, quotas: &HashMap<String, Result<u32>>, cf_month: Op
         let state = if no_spot.is_some() { pill("open", "not allowed") } else { pill("good", "ready") };
         let spent = v.spend(&p.cloud);
         let mut limits = vec![];
-        if let Some(n) = p.max_jobs { limits.push(format!("{n} at once")) }
+        limits.push(format!("{} at once", p.max_jobs.unwrap_or_else(|| superci_core::plane::jobs_at_once(v.records().provider_of(&p.cloud)))));
         if let Some(cap) = p.monthly_usd { limits.push(format!("{} of {}", usd(spent), usd(cap))) }
+        // Modal's Functions: their preemptions this month (all of Modal's together).
+        let preempted = v.status.as_ref().and_then(|s| s["preempted"]["month"].as_u64()).unwrap_or(0);
+        if v.records().modal_function(&p.cloud) && preempted > 0 { limits.push(format!("{preempted} preempted · {} run again", v.status.as_ref().and_then(|s| s["preempted"]["rerun"].as_u64()).unwrap_or(0))) }
         let mut limits = limits.iter().map(|l| format!(r#"<span class="lim">{}</span>"#, esc(l))).collect::<String>();
-        limits.push_str(&month_text(&p.cloud, spent, p.monthly_usd.is_none(), cf_month, modal_month));
+        // (Modal's bill is its workspace's own.)
+        let provider = v.records().provider_of(&p.cloud).to_string();
+        let launcher = v.launchers().into_iter().find(|a| a.cloud == v.records().launcher_word(&p.cloud)).map(|a| a.url).unwrap_or_default();
+        let workspace = if launcher.is_empty() { v.plane.workspace().unwrap_or_default() } else { launcher_workspace(&launcher) };
+        // (As a computer of this CI last read it; else as this one has.)
+        let bill = &v.status.as_ref().map(|s| s["bills"][v.records().account_of(&p.cloud)].clone()).unwrap_or_default();
+        let figure = |name: &str| bill[name].as_f64();
+        let kept_cf = figure("metered").zip(figure("billed")).filter(|_| provider == "cloudflare");
+        let kept_modal = figure("metered").zip(figure("billed")).zip(figure("superci")).filter(|_| provider == "modal").map(|((metered, billed), superci)| modal::Month { metered, billed, superci });
+        limits.push_str(&month_text(&provider, spent, p.monthly_usd.is_none(), kept_cf.or(cf_month), kept_modal.as_ref().or(modal_months.get(workspace))));
         rows.push_str(&format!(r#"<li class="pool" draggable="true" data-cloud="{}"><span class="grip" title="Drag to reorder">{ICON_GRIP}</span>{}<span class="pool-main"><strong>{}</strong><small>{}</small></span><span class="pool-now">{limits}{state}</span><button type="button" class="icon-btn" aria-label="{} settings" onclick="document.getElementById('pool-{i}').showModal()">{ICON_GEAR}</button></li>"#,
             esc(&p.cloud), logo(&logo_key, 32), esc(&name), esc(&what), esc(&name)));
         // Its settings, alike for every row: jobs at once, a monthly budget, and where it starts machines.
+        let default_jobs = superci_core::plane::jobs_at_once(v.records().provider_of(&p.cloud));
         let value = |n: Option<String>| n.map(|n| format!(r#" value="{n}""#)).unwrap_or_default();
         let budget = format!(r#"<label class="field"><span>Monthly budget</span><span class="money">$<input type="number" name="usd" min="1" step="1" placeholder="No limit"{}></span><small>{} this month. At the budget, jobs go to the next provider.</small></label>"#,
             value(p.monthly_usd.map(|n| format!("{n:.0}"))), usd(spent));
-        let place = if superci_core::plane::account_of(&p.cloud) == "aws" && v.status.as_ref().is_some_and(|s| s.get("aws_regions").is_some()) { regions_field(v, p, quotas, look) }
+        let place = if v.records().provider_of(&p.cloud) == "aws" && v.status.as_ref().is_some_and(|s| s.get("aws_regions").is_some()) { regions_field(v, p, quotas, look) }
             else if p.cloud == "cloudflare" && v.status.as_ref().is_some_and(|s| s.get("cloudflare_location").is_some()) {
                 // Cloudflare: where its containers start.
                 let current = v.status.as_ref().and_then(|s| s["cloudflare_location"].as_str().map(str::to_string)).unwrap_or_else(|| "enam".into());
@@ -6097,8 +6846,8 @@ fn pools_card(v: &PlaneView, quotas: &HashMap<String, Result<u32>>, cf_month: Op
             } else { String::new() };
         // (Taking it out keeps its settings; nothing is deleted anywhere.)
         let take_out = r#"<button type="button" class="button secondary sm" style="margin-right:auto" onclick="var f=this.form;f.elements.action.value='take_out';f.requestSubmit()">Take out of the order</button>"#;
-        dialogs.push_str(&format!(r#"<dialog class="dlg" id="pool-{i}" onclick="if(event.target===this)this.close()"><form method="post" action="/routing" class="dlg-body" onsubmit="superciRegions(this)"><input type="hidden" name="action" value="pool"><input type="hidden" name="cloud" value="{}"><input type="hidden" name="current" value="{}"><div class="dlg-head">{}<span><strong>{}</strong><small>{}</small></span>{close}</div><label class="field"><span>Jobs at once</span><input type="number" name="max" min="1" max="999" placeholder="No limit"{}><small>When this many run, the next job goes to the next provider (or waits).</small></label>{budget}{place}<div class="dlg-foot">{take_out}<button type="button" class="button secondary sm" onclick="this.closest('dialog').close()">Cancel</button><button class="button primary sm">Save</button></div></form></dialog>"#,
-            esc(&p.cloud), esc(&current), logo(&logo_key, 36), esc(&name), esc(&what), value(p.max_jobs.map(|n| n.to_string()))));
+        dialogs.push_str(&format!(r#"<dialog class="dlg" id="pool-{i}" onclick="if(event.target===this)this.close()"><form method="post" action="/routing" class="dlg-body" onsubmit="superciRegions(this)"><input type="hidden" name="action" value="pool"><input type="hidden" name="cloud" value="{}"><input type="hidden" name="current" value="{}"><div class="dlg-head">{}<span><strong>{}</strong><small>{}</small></span>{close}</div><label class="field"><span>Jobs at once</span><input type="number" name="max" min="1" max="999" placeholder="{}"{}><small>When this many run, the next job goes to the next provider (or waits). Left empty: {}.</small></label>{budget}{place}<div class="dlg-foot">{take_out}<button type="button" class="button secondary sm" onclick="this.closest('dialog').close()">Cancel</button><button class="button primary sm">Save</button></div></form></dialog>"#,
+            esc(&p.cloud), esc(&current), logo(&logo_key, 36), esc(&name), esc(&what), default_jobs, value(p.max_jobs.map(|n| n.to_string())), default_jobs));
     });
     let waiting: Vec<&serde_json::Value> = jobs.iter().filter(|j| j["state"] == "waiting").collect();
     let waiting = match waiting.as_slice() {
@@ -6108,15 +6857,12 @@ fn pools_card(v: &PlaneView, quotas: &HashMap<String, Result<u32>>, cf_month: Op
     };
     // Providers in the order that this control plane has not added (after a move: they belong to the one before).
     let clouds = v.clouds();
-    let missing: Vec<String> = v.routing().order.iter().map(|p| p.cloud.clone()).filter(|c| !c.starts_with("machine:") && !clouds.contains(c) && !(c == AWS_ON_DEMAND && clouds.iter().any(|c| c == "aws"))).collect();
+    let missing: Vec<String> = v.routing().order.iter().map(|p| p.cloud.clone()).filter(|c| !c.starts_with("machine:") && !clouds.contains(c) && !(c == AWS_ON_DEMAND && clouds.iter().any(|c| c == "aws")) && !v.records().modal_function(c)).collect();
     let waiting = if missing.is_empty() { waiting } else {
         format!(r#"{waiting}<div class="waiting">{} {} {} not added to this control plane yet · <a href="/?p=add-runners">Add {}</a></div>"#, pill("open", "Not added"),
             esc(&missing.iter().map(|c| cloud_name(c)).collect::<Vec<_>>().join(", ")), if missing.len() == 1 { "is" } else { "are" }, if missing.len() == 1 { "it" } else { "them" })
     };
-    // Rules by repository from before (a workflow now picks a provider in its label): shown, so nothing steers jobs unseen.
-    let rules = v.routing().rules.iter().map(|r| format!(r#"<form method="post" action="/routing" class="rule"><input type="hidden" name="action" value="remove"><input type="hidden" name="repo" value="{}"><span class="note"><code>{}</code> only uses {} (a rule from before; a workflow can say <code>runs-on: {}/provider={}</code> instead)</span><button class="chip">Remove</button></form>"#,
-        esc(&r.repo), esc(&r.repo), esc(cloud_name(&r.cloud)), esc(&v.label()), esc(&r.cloud))).collect::<String>();
-    format!(r#"<section class="card"><div class="card-head"><h2>Runner providers</h2><span class="order-note" id="order-note" aria-live="polite"></span></div><p class="note">Each provider starts a fresh runner for every job. A job goes to the first that can run its machine and has room; when that one cannot start it (no spot machine, a failure), to the next. When all are full, it waits. Drag to reorder.</p>{waiting}<ol class="pools" data-order="{}">{rows}</ol>{}{rules}{dialogs}</section>"#, esc(&shown), if out.is_empty() { String::new() } else { format!(r#"<div class="limits out">{out}</div>"#) })
+    format!(r#"<section class="card"><div class="card-head"><h2>Runner providers</h2><span class="order-note" id="order-note" aria-live="polite"></span></div><p class="note">Each provider starts a fresh runner for every job. A job goes to the first that can run its machine and has room; when that one cannot start it (no spot machine, a failure), to the next. When all are full, it waits. Drag to reorder.</p>{waiting}<ol class="pools" data-order="{}">{rows}</ol>{}{dialogs}</section>"#, esc(&shown), if out.is_empty() { String::new() } else { format!(r#"<div class="limits out">{out}</div>"#) })
 }
 
 /// The cloud accounts jobs run in, each with what belongs to the account rather than to a place in the order: AWS's
@@ -6145,38 +6891,40 @@ fn clouds_card(v: &PlaneView, signed_in: &[&str]) -> String {
             }
             // (A GCP launcher is one you run: its address says which.)
             "gcp" => (name.clone(), format!("Its launcher starts a VM for each job{}", v.launchers().iter().find(|a| a.cloud == "gcp").map(|a| format!(" · {}", a.url)).unwrap_or_default()), String::new()),
+            c if v.records().provider_of(c) == "aws" => (format!("{c}: AWS account {}", v.records().accounts.iter().find(|a| a.name == *c).and_then(|a| a.cloud_id.clone()).unwrap_or_default()), format!("Set up in {}", regions_text(&v.pool_regions(&Pool::of(c))).replace(", then", ",")), String::new()),
+            c if v.records().provider_of(c) == "cloudflare" => (name.clone(), "Its launcher starts the containers".to_string(), String::new()),
             _ => (name.clone(), "Its launcher starts the sandboxes".to_string(), String::new()),
         };
         let n = 100 + i;
         rows.push_str(&format!(r#"<li class="pool still">{}<span class="pool-main"><strong>{}</strong><small>{}</small></span><span class="pool-now"></span><button type="button" class="icon-btn" aria-label="{} settings" onclick="document.getElementById('pool-{n}').showModal()">{ICON_GEAR}</button></li>"#,
-            logo(cloud, 32), esc(&title), esc(&what), esc(&if title.contains("account") { title.clone() } else { format!("{title} account") })));
+            logo(v.records().provider_of(cloud), 32), esc(&title), esc(&what), esc(&if title.contains("account") { title.clone() } else { format!("{title} account") })));
         let remove = format!(r#"<button type="button" class="button danger sm" style="margin-right:auto" onclick="this.closest('dialog').close();document.getElementById('pool-remove-{n}').showModal()">Remove…</button>"#);
         let save = if field.is_empty() { String::new() } else { r#"<button class="button primary sm">Save</button>"#.to_string() };
         dialogs.push_str(&format!(r#"<dialog class="dlg" id="pool-{n}" onclick="if(event.target===this)this.close()"><form method="post" action="/routing" class="dlg-body"><input type="hidden" name="action" value="account"><input type="hidden" name="cloud" value="{}"><div class="dlg-head">{}<span><strong>{}</strong><small>{}</small></span>{close}</div>{field}<div class="dlg-foot">{remove}<button type="button" class="button secondary sm" onclick="this.closest('dialog').close()">Cancel</button>{save}</div></form></dialog>{}"#,
-            esc(cloud), logo(cloud, 36), esc(&title), esc(&what), remove_dialog(v, cloud, n, signed_in)));
+            esc(cloud), logo(v.records().provider_of(cloud), 36), esc(&title), esc(&what), remove_dialog(v, cloud, n, signed_in)));
     }
     // (Shown beside the order, which has a place for each of these clouds: never without a row.)
     format!(r#"<section class="card"><div class="card-head"><h2>Clouds</h2></div><p class="note">The accounts your runners start machines in. Removing one deletes what SuperCI made there.</p><ol class="pools">{rows}</ol>{dialogs}</section>"#)
 }
 
 /// A look at an AWS account with all the pages say of it: what it allows (`aws::look_at`), where a copy of the
-/// runner image is on its way, and where the account's own copy is of an older build than its maker's newest.
+/// runner image is on its way, and where the account's own copy is of an older build than the one this SuperCI uses.
 /// About three seconds of asking AWS.
 fn look_all(creds: &superci_core::aws::Credentials) -> (aws::Look, Vec<String>, Vec<(String, String, String, bool)>) {
-    let look = aws::look_at(creds);
+    let (look, kind) = (aws::look_at(creds), aws::default_kind());
     // Where the image is missing: whether a copy of it is on its way there.
-    let copying: Vec<String> = look.regions_without_image().into_iter().filter(|r| aws::copied_images(creds, r).is_ok_and(|copies| copies.iter().any(|c| c.state == "pending"))).map(str::to_string).collect();
+    let copying: Vec<String> = look.regions_without_image().into_iter().filter(|r| aws::copied_images(creds, r).is_ok_and(|copies| copies.iter().any(|c| c.kind() == kind && c.state == "pending"))).map(str::to_string).collect();
     // Where the account's own copy is what jobs start from: whether its maker has a newer build out (a
     // copy stays the build it was made of), and whether that one is on its way in. A copy that a newer
     // one replaced goes, once the newer one is there.
     let mut behind = vec![];
     for region in look.usable_regions() {
         let _ = aws::tidy_copies(creds, region);
-        let Ok(copies) = aws::copied_images(creds, region) else { continue };
+        let Ok(copies) = aws::copied_images(creds, region).map(|copies| copies.into_iter().filter(|c| c.kind() == kind).collect::<Vec<_>>()) else { continue };
         if copies.is_empty() { continue }
-        let Some(newest) = aws::newest_build() else { break };
+        let Some(newest) = aws::build_to_copy(&kind) else { break };
         let have = copies.iter().filter(|c| c.state == "available").map(|c| aws::build_of(&c.name)).max().unwrap_or_default().to_string();
-        if !have.is_empty() && have < newest { behind.push((region.to_string(), have, newest.clone(), aws::behind(&copies, &newest).is_none())) }
+        if !have.is_empty() && have < newest { behind.push((region.to_string(), have, newest.clone(), aws::behind(&copies, &kind, &newest).is_none())) }
     }
     (look, copying, behind)
 }
@@ -6196,13 +6944,23 @@ fn spending_card(v: &PlaneView, lifted_ms: u64) -> String {
     let routing = v.routing();
     let daily = v.daily_limits();
     let estimate = "Limits count the machines jobs ran on, as estimated here. A cloud's bill also has storage and small fees, and jobs already running finish.";
-    struct Row { id: &'static str, action: &'static str, account: &'static str, mark: String, name: String, what: &'static str, month: (f64, Option<f64>), day: (f64, Option<f64>), at_limit: &'static str }
-    let mut rows = vec![Row { id: "all", action: "monthly_usd", account: "", mark: brand_logo(32), name: "Everything".into(), what: "All providers together. At a limit no job starts until it is over.",
+    struct Row { id: String, action: &'static str, account: String, mark: String, name: String, what: &'static str, month: (f64, Option<f64>), day: (f64, Option<f64>), at_limit: &'static str }
+    let mut rows = vec![Row { id: "all".into(), action: "monthly_usd", account: String::new(), mark: brand_logo(32), name: "Everything".into(), what: "All providers together. At a limit no job starts until it is over.",
         month: (v.spend_total(), routing.monthly_usd), day: (v.spend_today_total(), routing.daily_usd), at_limit: "At a limit no job starts, until the month (or the day, UTC) is over or the limit is raised." }];
     let aws = aws_account(v).filter(|_| v.order().iter().any(|p| p.cloud == "aws"));
     if let Some(account) = &aws {
-        rows.push(Row { id: "aws", action: "account_usd", account: "aws", mark: logo("aws", 32), name: format!("AWS account {account}"), what: "Its spot and on-demand machines together. At a limit, jobs go to other providers.",
+        rows.push(Row { id: "aws".into(), action: "account_usd", account: "aws".into(), mark: logo("aws", 32), name: format!("AWS account {account}"), what: "Its spot and on-demand machines together. At a limit, jobs go to other providers.",
             month: (v.spend_account("aws"), routing.account_usd.get("aws").copied()), day: (v.spend_today_account("aws"), routing.account_daily_usd.get("aws").copied()),
+            at_limit: "At a limit, jobs go to the providers of other accounts in the order; with none, they fail saying so." });
+    }
+    // Every other account that runs jobs: its runners together.
+    let records = v.records();
+    let mut others: Vec<String> = vec![];
+    v.order().iter().map(|p| records.account_of(&p.cloud).to_string()).filter(|a| a != "aws").for_each(|a| if !others.contains(&a) { others.push(a) });
+    for account in others {
+        let provider = records.accounts.iter().find(|a| a.name == account).map_or(account.as_str(), |a| a.provider.as_str()).to_string();
+        rows.push(Row { id: account.clone(), action: "account_usd", account: account.clone(), mark: logo(&provider, 32), name: if account == provider { format!("{} account", cloud_name(&provider)) } else { account.clone() }, what: "Its runners together. At a limit, jobs go to other providers.",
+            month: (v.spend_account(&account), routing.account_usd.get(&account).copied()), day: (v.spend_today_account(&account), routing.account_daily_usd.get(&account).copied()),
             at_limit: "At a limit, jobs go to the providers of other accounts in the order; with none, they fail saying so." });
     }
     // AWS's own budget for the account (see `aws_budget`), and whether its rule is on the control plane's role now:
@@ -6324,6 +7082,23 @@ fn cache_card(v: &PlaneView, caches: Option<&serde_json::Value>) -> String {
 </div></section>"#, superci_core::cache::MAX_AGE_DAYS, superci_core::cache::MAX_AGE_DAYS)
 }
 
+/// What a page is waiting to ask or hear before the control planes as read a moment ago will do for it: a Modal
+/// sign-in being finished, AWS's quotas or its account's look to be read, GitHub's App expected back.
+struct Asking { modal: bool, quotas: bool, look: bool, github: bool }
+
+/// Whether the control planes as read at `at` are shown again at `now`: the same ones as then (`same`), read after any
+/// move or update ended, none of them being restarted by an update (read anew at every look meanwhile), nothing being
+/// asked that would change them, and read within `views_kept_ms`.
+fn kept_views_do(same: bool, restarting: bool, asking: &Asking, now: u64, at: u64) -> bool {
+    same && !restarting && !asking.modal && !asking.quotas && !asking.look && !asking.github && now < at + views_kept_ms()
+}
+
+/// Whether the control planes shown again from the reading at `at` are read anew beside the page at `now`: once that
+/// reading is three seconds old, and one such reading at a time (`refreshing`).
+fn kept_views_are_read_again(now: u64, at: u64, refreshing: bool) -> bool {
+    now > at + 3_000 && !refreshing
+}
+
 /// A size in words: 940 MB, 3.4 GB.
 pub(crate) fn size_words(bytes: u64) -> String { if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else if bytes >= 10_000_000 { format!("{} MB", (bytes + 500_000) / 1_000_000) } else if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} KB", bytes.div_ceil(1000)) } }
 
@@ -6351,13 +7126,22 @@ fn machines_card(v: &PlaneView) -> (String, String) {
         let opts = opts.iter().map(|(val, text)| format!(r#"<option value="{val}"{}>{text}</option>"#, if current == Some(*val) { " selected" } else { "" })).collect::<String>();
         format!(r#"<label class="field"><span>{label}</span><select name="{name}">{}{opts}</select></label>"#, if first.is_empty() { String::new() } else { format!(r#"<option value="">{first}</option>"#) })
     };
-    let pools = || v.order().iter().filter(|p| p.cloud != AWS_ON_DEMAND).map(|p| { let (key, name) = (p.cloud.clone(), cloud_name(&p.cloud).to_string()); format!(r#"<span class="fit" data-caps="{}">{}{}<small data-size></small></span>"#, esc(&pool_caps(&p.cloud).to_string()), logo(&key, 18), esc(&name)) }).collect::<String>();
+    let pools = || v.order().iter().filter(|p| p.cloud != AWS_ON_DEMAND && !v.records().modal_function(&p.cloud)).map(|p| { let (key, name) = (p.cloud.clone(), cloud_name(&p.cloud).to_string()); format!(r#"<span class="fit" data-caps="{}"{}>{}{}<small data-size></small></span>"#, esc(&pool_caps(&p.cloud).to_string()), if v.records().provider_of(&p.cloud) == "aws" { " data-aws" } else { "" }, logo(&key, 18), esc(&name)) }).collect::<String>();
     // The disk's speed on AWS: by the machine's size unless set (what AWS includes, at no extra price, or a number).
     let speed = m.disk_mibs.map(|s| s.to_string());
     let custom = speed.clone().filter(|s| !["125", "250", "500", "1000"].contains(&s.as_str())).map(|s| (s.clone(), format!("{s} MiB/s")));
     let mut speeds: Vec<(&str, &str)> = vec![("125", "Standard, 125 MiB/s"), ("250", "250 MiB/s"), ("500", "500 MiB/s"), ("1000", "1,000 MiB/s")];
     if let Some((val, text)) = &custom { speeds.push((val, text)) }
-    let default = serde_json::json!({ "cpu": m.cpu.unwrap_or(0), "ram": m.ram_gb.unwrap_or(0), "disk": m.disk_gb.unwrap_or(0), "arch": m.arch(), "os": m.os(), "image": m.image, "ondemand": m.on_demand() });
+    let default = serde_json::json!({ "cpu": m.cpu.unwrap_or(0), "ram": m.ram_gb.unwrap_or(0), "disk": m.disk_gb.unwrap_or(0), "arch": m.arch(), "os": m.os(), "image": m.image, "region": m.region, "ondemand": m.on_demand() });
+    // The AWS regions a machine may be held to: those the control plane is set up in (and one set before, if not).
+    let mut regions: Vec<String> = v.aws_regions();
+    // (A control plane in AWS, before it has said its regions: its own.)
+    if let (true, Plane::Aws { region, .. }) = (regions.is_empty(), &v.plane) { regions.push(region.clone()) }
+    if let Some(r) = m.region.clone().filter(|r| !regions.contains(r)) { regions.push(r) }
+    let region_names: Vec<(String, String)> = regions.iter().map(|r| (r.clone(), match region_said(r, " (") { s if s == *r => s, s => s + ")" })).collect();
+    let region_choices: Vec<(&str, &str)> = region_names.iter().map(|(r, n)| (r.as_str(), n.as_str())).collect();
+    // (None without AWS, or with a control plane from before `region=`, which would drop it unsaid.)
+    let region = |first: &str, current: Option<&str>| if region_choices.is_empty() || !v.region_label() { String::new() } else { choice("region", "Region (AWS)", first, &region_choices, current) };
     // The default: what it is, in words, and its dialog.
     let mut parts = vec![m.cpu.map(|c| format!("{c} CPU")).unwrap_or_else(|| "Each provider's standard size".into())];
     if let Some(r) = m.ram_gb { parts.push(format!("{r} GB")) }
@@ -6371,13 +7155,15 @@ fn machines_card(v: &PlaneView) -> (String, String) {
     if !m.families.is_empty() { parts.push(m.families.join(", ")) }
     match m.docker_cache { Some(false) => parts.push("no Docker image cache".into()), Some(true) => parts.push("Docker image cache from the start".into()), None => {} }
     if let Some(provider) = &m.cloud { parts.push(format!("only {}", cloud_name(provider))) }
+    if let Some(region) = &m.region { parts.push(format!("only in {}", region_short(region))) }
     let dialog = format!(r#"<dialog class="dlg" id="default-machine" onclick="if(event.target===this)this.close()"><form method="post" action="/machine" class="dlg-body picker" data-mode="default" data-default="{}" oninput="superciPick(this)" onchange="superciPick(this)"><div class="dlg-head"><span class="logo" style="width:36px;height:36px;background:var(--accent-soft);color:var(--accent)">{ICON_CHIP}</span><span><strong>Default machine</strong><small>For <code>runs-on: {base}</code>, and any part a label leaves out.</small></span><button type="button" class="icon-btn" aria-label="Close" onclick="this.closest('dialog').close()"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div><div class="picker-fields">{}{}{}{}{}{}</div>{}<label class="check"><input type="checkbox" name="nospot"{}> No spot machines</label><div class="fits"><span class="note">Runs on</span>{}</div><div class="dlg-foot"><button type="button" class="button secondary sm" onclick="this.closest('dialog').close()">Cancel</button><button class="button primary sm">Save</button></div></form></dialog>"#,
         esc(&default.to_string()),
         select("cpu", "CPU", "Provider's standard", &CPUS, m.cpu), select("ram", "Memory", "4 GB per CPU", &RAMS, m.ram_gb), select("disk", "Disk", "Provider's standard", &DISKS, m.disk_gb),
         choice("disk-speed", "Disk speed (AWS)", "By machine size", &speeds, speed.as_deref()),
         choice("arch", "Architecture", "", &[("x64", "x64"), ("arm64", "arm64")], Some(m.arch())),
         // (Beside the system: which Ubuntu, unset as GitHub's `ubuntu-latest` is.)
-        format!("{}{}", choice("os", "System", "", &[("linux", "Linux"), ("windows", "Windows")], Some(m.os())), choice("image", "Ubuntu", "As ubuntu-latest", &UBUNTU_CHOICES, m.image.as_deref())),
+        format!("{}{}{}", choice("os", "System", "", &[("linux", "Linux"), ("windows", "Windows")], Some(m.os())), choice("image", "Ubuntu", "As ubuntu-latest", &UBUNTU_CHOICES, m.image.as_deref()),
+            region("Any", m.region.as_deref())),
         // (What the dialog does not show is kept as it is.)
         m.pairs().iter().filter(|(key, _)| ["disk-iops", "gpu", "family", "scratch", "provider", "docker-cache"].contains(key)).map(|(key, value)| format!(r#"<input type="hidden" name="{key}" value="{}">"#, esc(value))).collect::<String>(),
         if m.on_demand() { " checked" } else { "" }, pools());
@@ -6390,7 +7176,8 @@ fn machines_card(v: &PlaneView) -> (String, String) {
         select("cpu", "CPU", "Default", &CPUS, None), select("ram", "Memory", "Default", &RAMS, None), select("disk", "Disk", "Default", &DISKS, None),
         choice("arch", "Architecture", "Default", &[("x64", "x64"), ("arm64", "arm64")], None),
         format!("{}{}", choice("os", "System", "Default", &[("linux", "Linux"), ("windows", "Windows")], None), choice("image", "Ubuntu", "Default", &UBUNTU_CHOICES, None)),
-        choice("gpu", "GPU", "None", &[("gpu", "Any (least costly)"), ("t4", "T4"), ("l4", "L4"), ("a10g", "A10G"), ("l40s", "L40S"), ("a100", "A100"), ("h100", "H100"), ("h200", "H200"), ("b200", "B200")], None), pools());
+        format!("{}{}", choice("gpu", "GPU", "None", &[("gpu", "Any (least costly)"), ("t4", "T4"), ("l4", "L4"), ("a10g", "A10G"), ("l40s", "L40S"), ("a100", "A100"), ("h100", "H100"), ("h200", "H200"), ("b200", "B200")], None),
+            region("Default", None)), pools());
     (format!(r#"<section class="card dm-card">{default_row}{dialog}</section>"#), picker)
 }
 
@@ -6500,6 +7287,12 @@ fn job_link(j: &serde_json::Value) -> String {
 
 /// Overview's cards: the last day's jobs (did they get a machine, how fast, at what cost), the ones that need a look,
 /// the latest; then where they ran.
+/// A wait for a machine in words: "40 s" under a minute, "3 min" from one on.
+fn wait_words(ms: u64) -> String { if ms < 60_000 { format!("{} s", (ms + 500) / 1000) } else { format!("{} min", ms / 60_000) } }
+
+/// How many jobs of the default size (4 CPUs) an account's limit of CPUs runs at once, in words.
+fn default_jobs_at_once(cpus: u32) -> String { if cpus < 8 { "One job of the default size at a time".to_string() } else { format!("{} jobs of the default size at a time", cpus / 4) } }
+
 fn overview_cards(v: &PlaneView, jobs: &[serde_json::Value], period: &str) -> String {
     let jobs: Vec<serde_json::Value> = jobs.iter().map(|j| with_hosts(v, j)).collect();
     let now = now_ms();
@@ -6549,7 +7342,7 @@ fn overview_cards(v: &PlaneView, jobs: &[serde_json::Value], period: &str) -> St
     let mut per_hour: Vec<Vec<u64>> = vec![vec![]; 24];
     for j in &day { if let (Some(st), Some(at)) = (j["started_ms"].as_u64(), j["at_ms"].as_u64()) { per_hour[slot(j)].push(st.saturating_sub(at)) } }
     let wait_spark = spark(&per_hour.iter_mut().enumerate().map(|(i, w)| { w.sort(); let m = w.get(w.len() / 2).copied().unwrap_or(0); (m as f64, 0.0, if w.is_empty() { format!("{}: no jobs", hour_name(i)) } else { format!("{}: {} s median", hour_name(i), (m + 500) / 1000) }) }).collect::<Vec<_>>());
-    let wait_kpi = kpi(median.map(|m| if m < 60_000 { format!("{} s", (m + 500) / 1000) } else { format!("{} min", m / 60_000) }).unwrap_or_else(|| "—".into()),
+    let wait_kpi = kpi(median.map(wait_words).unwrap_or_else(|| "—".into()),
         "median wait for a machine", wait_spark, if waits.is_empty() { "From queued to running".into() } else { format!("Fastest {} s · slowest {} s", waits[0] / 1000, waits[waits.len() - 1] / 1000) });
     // What it cost, and what GitHub would have charged for the same jobs.
     let top = spent.max(github).max(0.000_001);
@@ -6600,7 +7393,8 @@ fn overview_cards(v: &PlaneView, jobs: &[serde_json::Value], period: &str) -> St
             let period = if ["week", "month"].contains(&period) { period } else { "day" };
             let u = &all[period];
             let head = format!(r#"<h2>Usage</h2><span class="card-sub"></span>{}"#, usage_switch(period));
-            let figures = if u["jobs"].as_u64().unwrap_or(0) == 0 { format!(r#"<p class="note">No jobs in the last {}.</p>"#, match period { "week" => "7 days", "month" => "30 days", _ => "24 hours" }) } else { usage_figures(u, period, &jobs) };
+            // (A period with none still has its four figures, at nothing, and their charts, empty.)
+            let figures = usage_figures(u, period, &jobs);
             (head, figures, if period == "day" { split } else { String::new() })
         }
         None => (r#"<h2>Jobs</h2><span class="card-sub">Last 24 hours</span>"#.to_string(), figures, split),
@@ -6653,7 +7447,7 @@ fn usage_figures(u: &serde_json::Value, period: &str, jobs: &[serde_json::Value]
     // Jobs: those that ran and those that did not.
     let jobs_spark = spark((0..count).map(|i| (s(i, "ran"), s(i, "not_ran"), format!("{}: {} ran{}", step_name(i), s(i, "ran"), if s(i, "not_ran") > 0.0 { format!(", {} did not", s(i, "not_ran")) } else { String::new() }))).collect());
     let jobs_kpi = kpi(n("jobs").to_string(), if n("jobs") == 1 { "job" } else { "jobs" }, jobs_spark,
-        if n("not_ran") == 0 { format!("{} ran", n("ran")) } else { format!(r#"{} ran<span class="sep">·</span><span class="bad-text">{} did not</span>"#, n("ran"), n("not_ran")) });
+        if n("jobs") == 0 { format!("No jobs in the last {}", match period { "week" => "7 days", "month" => "30 days", _ => "24 hours" }) } else if n("not_ran") == 0 { format!("{} ran", n("ran")) } else { format!(r#"{} ran<span class="sep">·</span><span class="bad-text">{} did not</span>"#, n("ran"), n("not_ran")) });
     // Runs, from a control plane that counts them (0.19.6 and newer): their number, with their jobs beside it.
     let jobs_kpi = if u["runs"].is_u64() && n("runs") > 0 {
         let runs_spark = spark((0..count).map(|i| (s(i, "runs"), 0.0, format!("{}: {} {}", step_name(i), s(i, "runs"), if s(i, "runs") == 1.0 { "run" } else { "runs" }))).collect());
@@ -6661,13 +7455,13 @@ fn usage_figures(u: &serde_json::Value, period: &str, jobs: &[serde_json::Value]
             if n("not_ran") == 0 { format!("{} {}", n("jobs"), if n("jobs") == 1 { "job" } else { "jobs" }) } else { format!(r#"{} {}<span class="sep">·</span><span class="bad-text">{} did not run</span>"#, n("jobs"), if n("jobs") == 1 { "job" } else { "jobs" }, n("not_ran")) })
     } else { jobs_kpi };
     // Minutes: what the machines ran, and what the code host bills (each job rounded up to a minute).
-    let minutes = |m: f64| if m >= 6000.0 { format!("{:.0} h", m / 60.0) } else if m >= 100.0 { format!("{:.0} min", m) } else { format!("{:.1} min", m) };
+    let minutes = |m: f64| if m == 0.0 { "0 min".to_string() } else if m >= 6000.0 { format!("{:.0} h", m / 60.0) } else if m >= 100.0 { format!("{:.0} min", m) } else { format!("{:.1} min", m) };
     let host = if jobs.iter().any(|j| j["provider"] == "gitlab") && jobs.iter().any(|j| j["provider"] != "gitlab") { "GitHub and GitLab" } else if jobs.iter().any(|j| j["provider"] == "gitlab") { "GitLab" } else { "GitHub" };
     let minutes_spark = spark((0..count).map(|i| (s(i, "minutes"), 0.0, format!("{}: {}", step_name(i), minutes(s(i, "minutes"))))).collect());
     // (Its label in the unit its figure is in: hours from 6,000 minutes on.)
     let minutes_kpi = kpi(minutes(f("machine_minutes")), if f("machine_minutes") >= 6000.0 { "machine hours" } else { "machine minutes" }, minutes_spark, format!("{} min as {host} {} them", n("billed_minutes"), if host.contains(" and ") { "bill" } else { "bills" }));
     // The wait for a machine: each step's median.
-    let secs = |ms: u64| if ms < 60_000 { format!("{} s", (ms + 500) / 1000) } else { format!("{} min", ms / 60_000) };
+    let secs = wait_words;
     let wait_spark = spark((0..count).map(|i| { let m = steps[i]["wait_median_ms"].as_u64(); (m.unwrap_or(0) as f64, 0.0, match m { Some(m) => format!("{}: {} median", step_name(i), secs(m)), None => format!("{}: no jobs", step_name(i)) }) }).collect());
     let wait_kpi = kpi(u["wait_median_ms"].as_u64().map(secs).unwrap_or_else(|| "—".into()), "median wait for a machine", wait_spark,
         match (u["wait_fastest_ms"].as_u64(), u["wait_slowest_ms"].as_u64()) { (Some(a), Some(b)) => format!("Fastest {} · slowest {}", secs(a), secs(b)), _ => "From queued to running".into() });
@@ -6679,8 +7473,11 @@ fn usage_figures(u: &serde_json::Value, period: &str, jobs: &[serde_json::Value]
         spent / top * 100.0, usd(spent), theirs / top * 100.0, usd(theirs));
     let saved = if theirs > spent { format!(r#"<span class="good-text">{} saved</span><span class="sep">·</span>{:.0}% less"#, usd(theirs - spent), (1.0 - spent / theirs) * 100.0) } else if theirs > 0.0 { format!("{}: {}", host, usd(theirs)) } else { String::new() };
     let versus = format!(r#"<span class="gh-mark" tabindex="0">{saved}<span class="gh-pop" role="tooltip"><strong>Against {host}'s own runners</strong>{compare}<small>The same jobs on runners of the same size there, each billed by the minute.</small></span></span>"#);
+    // (With nothing on either side, nothing to compare: what it will say.)
+    let versus = if spent == 0.0 && theirs == 0.0 { format!("Beside what {host} would charge") } else { versus };
     let spend_kpi = kpi(usd(spent), "spent", spend_spark, versus);
-    format!(r#"<div class="kpis four">{jobs_kpi}{minutes_kpi}{wait_kpi}{spend_kpi}</div>"#)
+    let figures = format!(r#"<div class="kpis four">{jobs_kpi}{minutes_kpi}{wait_kpi}{spend_kpi}</div>"#);
+    if n("jobs") == 0 { figures.replace(r#"<div class="kpi">"#, r#"<div class="kpi is-empty">"#) } else { figures }
 }
 
 /// Overview's cards before any job has run: the same shapes with nothing in them yet, so the page already shows what
@@ -6709,7 +7506,7 @@ const ICON_ALERT: &str = r#"<svg viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19L
 
 const LOADING: &str = r#"<span class="loading-note"><span class="mini-spin"></span>Reading your control plane…</span>"#;
 
-fn jobs_card(v: Option<&PlaneView>, limit: usize) -> String {
+fn jobs_card(v: Option<&PlaneView>, limit: usize, form: &str) -> String {
     let jobs = v.map(|v| v.jobs()).unwrap_or_default();
     // Each job links to where its GitHub or GitLab is.
     let listed: Vec<serde_json::Value> = v.map(|v| jobs.iter().take(limit).map(|j| with_hosts(v, j)).collect()).unwrap_or_default();
@@ -6724,7 +7521,56 @@ fn jobs_card(v: Option<&PlaneView>, limit: usize) -> String {
         Some(_) => format!("{}{rows}", spot_limit_notice(&jobs)),
         None => empty_state(&icon("play"), "No jobs yet", "Once setup is done, every job with this label shows up here, with the machine it ran on:", &snippet),
     };
-    format!(r#"<section class="card"><div class="card-head"><h2>Recent jobs</h2></div>{body}</section>"#)
+    format!(r#"<section class="card"><div class="card-head"><h2>Recent jobs</h2>{form}</div>{body}</section>"#)
+}
+
+/// A page of jobs or runs from the control plane (`path`: `/jobs` or `/runs`), as a filter, a limit and an id to go
+/// on after ask: their jobs, whether there are more, the id to go on after, and whether the control plane is one from
+/// before lists were paged (its latest jobs then, the filter held here: for jobs, a run's are kept whole).
+pub fn list_page(v: &PlaneView, key: &str, path: &str, (filter, limit, after): &(String, usize, Option<String>)) -> Result<(Vec<serde_json::Value>, bool, serde_json::Value, bool)> {
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    // (Before 0.21.0, as the control plane's status says its version: its latest jobs, as its status gives them. Not
+    // asked: one from before answers a route it does not have as a key it takes asking for what it may not, 403.)
+    if view::older(v.version.as_deref(), LISTS_SINCE) {
+        let jobs = v.jobs();
+        let held = if path == "/jobs" {
+            let f = superci_core::filter::parse(filter, superci_core::records::JOB_FIELDS, now_ms()).unwrap_or_default();
+            jobs.into_iter().filter(|j| f.matches(&superci_core::records::job(j, now_ms()))).take(*limit).collect()
+        } else { jobs };
+        return Ok((held, false, serde_json::Value::Null, true))
+    }
+    let asked = format!("{path}?filter={}&limit={limit}{}", enc(filter), after.as_ref().map(|a| format!("&after={a}")).unwrap_or_default());
+    let got = cloudflare::plane_get(v.plane.url(), key, &asked)?;
+    Ok((got["jobs"].as_array().cloned().unwrap_or_default(), got["has_more"] == true, got["next"].clone(), false))
+}
+
+/// The version lists by a filter, a page at a time, came in (`list_page`).
+const LISTS_SINCE: &str = "0.21.0";
+
+impl Dashboard {
+    /// The Runs or Jobs page's card: with no filter and no page asked, the latest (as the control plane's status gives
+    /// them); else that page, from the control plane. A filter box above, the same words as `--filter` takes, its
+    /// keys a tooltip away; "Show more" for the page after.
+    fn listed_card(&self, list: &str, v: Option<&PlaneView>) -> String {
+        let (filter, after) = self.list_shown.clone();
+        let fields = if list == "runs" { superci_core::records::RUN_FIELDS } else { superci_core::records::JOB_FIELDS };
+        let keys = fields.iter().map(|f| f.key()).collect::<Vec<_>>().join(" ");
+        let form = format!(r#"<form class="list-filter" method="get" action="/"><input type="hidden" name="p" value="{list}"><input class="log-search" name="filter" value="{}" placeholder="repo:acme/app status:failed created:>=-7d" aria-label="Filter" title="Keys: {keys}"><button class="chip">Filter</button>{}</form>"#,
+            esc(&filter), if filter.is_empty() { String::new() } else { format!(r#"<a class="chip" href="/?p={list}">Clear</a>"#) });
+        let head = |body: String| format!(r#"<section class="card"><div class="card-head"><h2>{}</h2>{form}</div>{body}</section>"#, if list == "runs" { "Runs" } else { "Jobs" });
+        let (Some(v), false) = (v, filter.is_empty() && after.is_empty()) else { return if list == "runs" { runs_card(v, &form) } else { jobs_card(v, 200, &form) } };
+        if let Err(e) = superci_core::filter::parse(&filter, fields, now_ms()) { return head(format!(r#"<p class="note bad-text" style="margin:10px 8px">{}.</p>"#, esc(&e))) }
+        let page = (filter.clone(), 50, Some(after.clone()).filter(|a| !a.is_empty()));
+        let (got, more, next, older) = match list_page(v, &self.status_key, &format!("/{list}"), &page) { Ok(got) => got, Err(e) => return head(format!(r#"<p class="note bad-text" style="margin:10px 8px">The control plane did not answer: {}.</p>"#, esc(&e.to_string()))) };
+        let jobs: Vec<serde_json::Value> = got.iter().map(|j| with_hosts(v, j)).collect();
+        let f = superci_core::filter::parse(&filter, fields, now_ms()).unwrap_or_default();
+        let rows = if list == "runs" { let runs: Vec<serde_json::Value> = runs_of(&jobs).into_iter().filter(|r| f.matches(r)).collect(); if runs.is_empty() { String::new() } else { run_table(&runs) } }
+            else if jobs.is_empty() { String::new() } else { job_table(&jobs) };
+        let body = if rows.is_empty() { empty_state(&icon("play"), &format!("No {list} hold to that filter"), "Clear it, or look further back.", "") } else { rows };
+        let more = if more { format!(r#"<div class="card-foot end"><a class="chip" href="/?p={list}&filter={}&after={}">Show more ›</a></div>"#, url::form_urlencoded::byte_serialize(filter.as_bytes()).collect::<String>(), url::form_urlencoded::byte_serialize(next.as_str().map_or_else(|| next.to_string(), str::to_string).as_bytes()).collect::<String>()) } else { String::new() };
+        let older = if older { r#"<p class="note" style="margin:10px 8px">Its latest only: an older control plane. Update it to look further back.</p>"#.to_string() } else { String::new() };
+        head(format!("{body}{more}{older}"))
+    }
 }
 
 /// The Jobs page's two ways to look: job by job, or by the run they are of.
@@ -6733,7 +7579,7 @@ fn jobs_tabs(runs: bool) -> String {
 }
 
 /// The latest runs, of the jobs the control plane keeps.
-fn runs_card(v: Option<&PlaneView>) -> String {
+fn runs_card(v: Option<&PlaneView>, form: &str) -> String {
     let jobs: Vec<serde_json::Value> = v.map(|v| v.jobs().iter().map(|j| with_hosts(v, j)).collect()).unwrap_or_default();
     let runs = runs_of(&jobs);
     // (As for jobs: one whose status is not read never gets here.)
@@ -6741,7 +7587,7 @@ fn runs_card(v: Option<&PlaneView>) -> String {
         _ if runs.is_empty() => empty_state(&icon("play"), "No runs yet", "A workflow's jobs that ran here show up together, with how long the run took and what it cost.", ""),
         _ => format!(r#"{}<p class="note" style="margin:10px 8px 0">A run's time is from its first job queued here to its last one over. Jobs of it on other runners are not counted.</p>"#, run_table(&runs)),
     };
-    format!(r#"<section class="card"><div class="card-head"><h2>Recent runs</h2></div>{body}</section>"#)
+    format!(r#"<section class="card"><div class="card-head"><h2>Recent runs</h2>{form}</div>{body}</section>"#)
 }
 
 const ICON_OVERVIEW: &str = r#"<svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>"#;
@@ -7167,6 +8013,7 @@ fn respond_in(shared: &Arc<Mutex<Dashboard>>, req: &Req) -> Response {
         let new_here = match q("new") { "1" => Some(true), "0" => Some(false), _ => None };
         if q("fragment") == "1" {
             lock(&shared).gitlab_shown = q("g").chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).take(12).collect();
+            if ["runs", "jobs"].contains(&q("p")) { lock(&shared).list_shown = (q("filter").chars().take(500).collect(), Some(q("after")).filter(|a| superci_core::plane::after_valid(a, q("p") == "runs")).unwrap_or_default().to_string()) }
             if q("p") == "run" { lock(&shared).run_shown = (q("repo").chars().filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c)).take(200).collect(), q("id").chars().filter(|c| c.is_ascii_digit()).take(20).collect(), q("attempt").chars().filter(|c| c.is_ascii_digit()).take(4).collect()) }
             if q("p") == "job" { lock(&shared).job_shown = (q("id").chars().filter(|c| c.is_ascii_digit()).take(20).collect(), q("gl").chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').take(24).collect()) }
             return Response::new(200, "text/html; charset=utf-8", Dashboard::live(shared, q("p"), q("plane").parse().ok(), new_here, req.last.as_deref()))
@@ -7269,7 +8116,7 @@ fn move_pause() {
 }
 
 /// A move (see `/plane/move`): returns what stayed behind, in words.
-fn move_plane(w: &Writer, key: &str, from: &Plane, to: &Plane, old: serde_json::Value, plan: &[Carry], cf_account: Option<String>, aws_account: Option<String>, step: &dyn Fn(usize)) -> Result<Vec<String>> {
+fn move_plane(w: &Writer, key: &str, from: &Plane, to: &Plane, old: serde_json::Value, plan: &[Carry], cf_account: Option<String>, aws_runners: Option<(String, superci_core::aws::Credentials)>, step: &dyn Fn(usize)) -> Result<Vec<String>> {
     // 1. Settings and history, copied: the new one is on standby (not in use) until the switch.
     step(0);
     let (out_token, in_token) = (random_token(24), random_token(24));
@@ -7357,13 +8204,25 @@ fn move_plane(w: &Writer, key: &str, from: &Plane, to: &Plane, old: serde_json::
                 w.put(to, "CONTAINERS", "on")?;
             }
             _ => {
-                let url = cf.deploy_runners(cf_account.as_deref().ok_or("no Cloudflare account")?, to.url(), to.plane_id())?;
+                // (Its account is known: without it the move is refused before it starts.)
+                let url = cf.deploy_runners(cf_account.as_deref().unwrap_or_default(), to.url(), to.plane_id())?;
                 launchers.retain(|a| a.cloud != "cloudflare");
                 launchers.push(superci_core::plane::Launcher { cloud: "cloudflare".into(), url });
             }
         }
     }
-    if let (true, Some(session)) = (comes("modal"), &w.modal) {
+    // (With its own workspace's sign-in: another may be in hand.)
+    let records = view::records_in(&old);
+    let launcher_of = |word: &str| old["launchers"].as_array().into_iter().flatten().find(|a| a["cloud"] == word).and_then(|a| a["url"].as_str()).map(str::to_string);
+    let session_of = |url: &str| w.modals.iter().find(|m| url.starts_with(&format!("https://{}--", m.workspace)));
+    // (Its runners' workspace: the launcher's, or a Modal control plane's own; never another workspace in its place, where
+    // its jobs would then run and be billed. One whose address does not say: the one in hand. They come only with that
+    // sign-in: `carry_plan` reads the same status and asks for it first.)
+    let first = if comes("modal") { match modal_runs_in_status(&old, from) {
+        Some(workspace) => w.modals.iter().find(|m| m.workspace == workspace).cloned(),
+        None => w.modal.clone(),
+    } } else { None };
+    if let Some(session) = &first {
         match to {
             Plane::Modal { .. } => w.put(to, "CONTAINERS", "on")?,
             _ => {
@@ -7374,8 +8233,37 @@ fn move_plane(w: &Writer, key: &str, from: &Plane, to: &Plane, old: serde_json::
             }
         }
     }
-    // AWS: a Cloudflare control plane assumes its own role in the account (one in AWS uses its own).
-    if let (true, Plane::Cloudflare { .. }, Some(creds), Some(account)) = (comes("aws"), to, &w.aws, aws_account.clone()) {
+    // A further runner's launcher, with its workspace's sign-in.
+    for word in records.runners.iter().filter(|r| !r.gone && records.provider_of(&r.name) != "aws").map(|r| r.name.as_str()) {
+        let url = launcher_of(word).unwrap_or_default();
+        let id = records.accounts.iter().find(|a| a.name == records.account_of(word)).and_then(|a| a.cloud_id.clone()).unwrap_or_default();
+        let deployed = match (records.provider_of(word), session_of(&url), &w.cf) {
+            ("modal", Some(session), _) => { let url = modal::deploy_runners(session, to.url(), to.plane_id(), &plane_keys(to.url())?)?; launcher_up(&url); url }
+            ("modal", None, _) => { left.push(format!("{word} stayed behind: sign in to the Modal workspace {} (`superci login modal --add`) and add it again.", launcher_workspace(&url))); continue }
+            (_, _, Some(cf)) if !id.is_empty() => cf.deploy_runners(&id, to.url(), to.plane_id())?,
+            _ => { left.push(format!("{word} stayed behind: sign in with Cloudflare where it runs and add it again.")); continue }
+        };
+        launchers.retain(|a| a.cloud != word);
+        launchers.push(superci_core::plane::Launcher { cloud: word.into(), url: deployed });
+    }
+    // A further AWS account: a role for the new control plane, with its own sign-in.
+    let mut aws_after: Vec<serde_json::Value> = vec![];
+    for a in old["aws_further"].as_array().into_iter().flatten() {
+        let id = a["account_id"].as_str().unwrap_or_default();
+        let word = a["name"].as_str().unwrap_or_default();
+        match w.aws_all.iter().find(|(s, _)| s == id) {
+            Some((_, creds)) => {
+                aws::connect_runners(creds, id, to.url(), to.plane_id(), AUDIENCE)?;
+                let regions: Vec<String> = a["regions"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+                aws::make_further_networks(creds, to.plane_id(), &regions)?;
+                aws_after.push(serde_json::json!({ "name": word, "accountId": id, "region": a["region"], "regions": regions }));
+            }
+            None => left.push(format!("{word} stayed behind: sign in to AWS account {id} (`superci login aws --add`) and add it again.")),
+        }
+    }
+    // AWS: a Cloudflare control plane assumes its own role in the account (one in AWS uses its own). (With the sign-in
+    // of the account its runners are in, taken before the move started: given only when they come to a Cloudflare one.)
+    if let Some((account, creds)) = &aws_runners {
         let region = old["aws"]["region"].as_str().unwrap_or("us-east-1").to_string();
         let role_arn = aws::connect_runners(creds, &account, to.url(), to.plane_id(), AUDIENCE)?;
         aws::make_networks(creds, to.plane_id(), &status_regions(&old))?;
@@ -7388,6 +8276,18 @@ fn move_plane(w: &Writer, key: &str, from: &Plane, to: &Plane, old: serde_json::
     for c in plan { if let Carry::Cannot(p, why) = c { left.push(format!("{} runners stayed behind: {why}.", cloud_name(p))) } }
     if launchers.len() != launchers_before || plan.iter().any(|c| matches!(c, Carry::Comes("cloudflare") | Carry::Comes("modal"))) {
         carry_settings(w, to, key, &mut kept, None, Some(json_value(&launchers)))?;
+    }
+    // (The further accounts and runners, deleted ones too: what they spent came along. Only a control plane that keeps
+    // settings has them.)
+    if let Some(now) = &mut kept {
+        let mut after = now.clone();
+        (after["accounts"], after["runners"]) = (json_value(&records.accounts), json_value(&records.runners));
+        if let Err(conflicts) = cloudflare::plane_settings(to.url(), key, &superci_core::settings::diff(now, &after, false))? { return Err(meanwhile(&conflicts)) }
+        *now = after;
+    }
+    for body in &aws_after {
+        let mut said = String::new();
+        if tries(12, 3000, || match cloudflare::plane_post(to.url(), key, "/aws/accounts", body) { Ok(v) if v["connected"] == true => Some(()), Ok(v) => { said = v["error"].as_str().unwrap_or_default().to_string(); None } Err(e) => { said = e; None } }).is_none() { left.push(format!("{}: AWS did not let the new control plane use its role yet ({said}): add it again in a minute.", body["name"].as_str().unwrap_or_default())) }
     }
     // The new one says each provider it was given is there, before any job is sent to it: a control plane given its
     // containers a moment ago starts again with them, and until it has, a job for them would find none.
@@ -7515,7 +8415,7 @@ fn changed_meanwhile(conflicts: &[Conflict], fields: &[(String, String)]) -> Res
 fn setting_name(path: &[String]) -> String {
     let what = |field: &str| match field {
         "max_jobs" => "jobs at once", "monthly_usd" => "monthly limit", "daily_usd" => "daily limit", "regions" => "regions", "off" => "taken out of the order",
-        "max_cpu" => "the largest machine", "max_minutes" => "the longest job", "public_repos" => "public repositories", "aws_budget" => "AWS's budget", "cache" => "the cache", "rules" => "repository rules", "order" => "the order",
+        "max_cpu" => "the largest machine", "max_minutes" => "the longest job", "public_repos" => "public repositories", "aws_budget" => "AWS's budget", "cache" => "the cache", "order" => "the order",
         "launchers" => "the launchers", other => other,
     }.to_string();
     match path.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -7776,27 +8676,20 @@ mod tests {
             "<dt>Spot machines</dt><dd>Not allowed<small>By its AWS organization (policy p-example2). Jobs run on on-demand machines, at about twice the price.</small></dd>",
             "<dt>On-demand machines</dt><dd>Allowed</dd>",
             r#"<dt>CPUs at once</dt><dd>5 on-demand · 5 spot<small>One job of the default size at a time, in Stockholm.</small></dd><a class="button secondary sm" href="https://eu-north-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A" target="_blank" rel="noopener">Ask AWS for more ↗</a>"#,
-            "<dt>Runner image</dt><dd>Not in Stockholm<small>No job can start there until it is copied in: about ten minutes, and about $1.50 a month for the copy&#39;s storage in your account.</small></dd>",
+            "<dt>Runner image</dt><dd>Not in Stockholm<small>It is copied in as a control plane or its runners are set up there: about seven minutes, and about $1.50 a month for the copy&#39;s storage in your account.</small></dd>",
             "<dt>Organization</dt><dd>o-example001<small>Managed from account 222222222222: its policies are not this account&#39;s to read or change.</small></dd>"] {
             assert!(page.contains(said), "{said}\n\n{page}");
         }
-        // (The row says the account alone: there is no region to name until the image is there.)
-        assert!(page.contains("A Lambda function with a table · account 111111111111</small>") && !page.contains("N. Virginia"), "{page}");
-        // The one thing to press is copying the image in; setting up comes after.
-        assert!(page.contains(r#"<form method="post" action="/aws/image" class="aws-add"><input type="hidden" name="account" value="111111111111"><input type="hidden" name="region" value="eu-north-1"><span class="note">Needed before Set up: about ten minutes</span><button class="button primary sm">Copy the image into Stockholm</button></form>"#) && !page.contains(r#"action="/plane/aws""#), "{page}");
-        // While AWS copies, that is said, and the page looks again by itself.
-        d.aws_copying.insert("111111111111".into(), vec!["eu-north-1".into()]);
-        let copying = d.plane_page();
-        assert!(copying.starts_with(r#"<div data-refresh="10"></div>"#) && copying.contains(r#"<span class="waiting-for"><span class="mini-spin"></span>Copying the image into Stockholm: about ten minutes</span>"#) && !copying.contains(r#"action="/aws/image""#));
-        d.aws_copying.clear();
-        // A deploy asked for anyway (a command, an old page) is refused, with what the account can use.
+        // (The row names the one region it may use, where the image is copied in as it is set up.)
+        assert!(page.contains("A Lambda function with a table · account 111111111111 · Europe (Stockholm)</small>") && !page.contains("N. Virginia"), "{page}");
+        // Set up there, saying the image is copied in with it.
+        assert!(page.contains(r#"<form method="post" action="/plane/aws" class="aws-add"><input type="hidden" name="account" value="111111111111"><input type="hidden" name="region" value="eu-north-1"><span class="note">Stockholm · its runner image is copied in</span><button class="button primary sm">Set up</button></form>"#) && !page.contains(r#"action="/aws/image""#), "{page}");
+        // A deploy asked for anyway where it may not (a command, an old page) is refused, with what the account can use.
         // (What a page that says one thing said: its heading and its text.)
         let post = |d: &mut Dashboard, region: &str| { let r = d.handle(&Req { method: "POST".into(), path: "/plane/aws".into(), query: vec![], cookie: None, last: None, body: format!("region={region}").into_bytes(), host: String::new(), origin: None, fetch_site: None }).unwrap();
             (r.status, SAID.with(|s| s.borrow().clone()).map(|(_, heading, text)| format!("{heading} | {text}")).unwrap_or_default()) };
         let (status, said) = post(&mut d, "us-east-1");
         assert!(status == 409 && said.contains("AWS account 111111111111 cannot use N. Virginia") && said.contains("The AWS organization the account is in does not allow it there. It can use: Stockholm (eu-north-1)."), "{status} {said}");
-        let (status, said) = post(&mut d, "eu-north-1");
-        assert!(status == 409 && said.contains("No job could start in Stockholm") && said.contains("The image SuperCI's jobs run on is not in eu-north-1 yet"), "{status} {said}");
         assert!(lock(&d.deploying).is_none(), "nothing was started");
         // The same project once its owner activated AWS's advanced features: spot is allowed. It is said as it is,
         // with nothing to change: SuperCI works where the account may.
@@ -7830,11 +8723,11 @@ mod tests {
         preview("plane-aws-management", &own);
         assert!(own.contains("<dt>Organization</dt><dd>o-example001<small>The organization&#39;s management account. A CI is better kept in an account of its own.</small></dd>") && own.contains("Another AWS account</button>"), "{own}");
         d.aws_looks.insert("111111111111".into(), (now_ms(), looked(include_str!("../fixtures/aws/project-activated/look.jsonl"))));
-        // Its copy of the image is of an older build than its maker's newest: said, with copying the new one in;
+        // Its copy of the image is of an older build than the one this SuperCI uses: said, with copying that one in;
         // and while that one is on its way.
         d.aws_behind.insert("111111111111".into(), vec![("eu-north-1".into(), "20261006080949".into(), "20261020070000".into(), false)]);
         let behind = d.plane_page();
-        assert!(behind.contains(r#"<dt>Runner image</dt><dd>In Stockholm<small>Your copy in Stockholm is the build of 6 October 2026. Its maker has one of 20 October 2026 out.</small></dd><span class="acct-do"><form method="post" action="/aws/image"><input type="hidden" name="account" value="111111111111"><input type="hidden" name="region" value="eu-north-1"><input type="hidden" name="newer" value="1"><button class="button secondary sm">Copy the new one in</button></form>"#), "{behind}");
+        assert!(behind.contains(r#"<dt>Runner image</dt><dd>In Stockholm<small>Your copy in Stockholm is the build of 6 October 2026. This SuperCI uses the build of 20 October 2026.</small></dd><span class="acct-do"><form method="post" action="/aws/image"><input type="hidden" name="account" value="111111111111"><input type="hidden" name="region" value="eu-north-1"><input type="hidden" name="newer" value="1"><button class="button secondary sm">Copy the new one in</button></form>"#), "{behind}");
         d.aws_behind.get_mut("111111111111").unwrap()[0].3 = true;
         let coming = d.plane_page();
         assert!(coming.contains("The build of 20 October 2026 is being copied into Stockholm: about ten minutes. Jobs start from your older copy until it is there.") && !coming.contains("Copy the new one in"), "{coming}");
@@ -7885,15 +8778,16 @@ mod tests {
         let page = d.plane_page();
         assert!(page.contains(r#"<span class="pill good"><i></i>Nothing refused</span>"#) && page.contains("<dt>Regions</dt><dd>All 12 SuperCI works in</dd>") && page.contains("<dt>Spot machines</dt><dd>Allowed</dd>")
             && page.contains("<dt>CPUs at once</dt><dd>64 on-demand · 96 spot<small>24 jobs of the default size at a time, in N. Virginia.</small></dd>") && page.contains("<dt>Runner image</dt><dd>In 10 of the 12 regions it may use<small>Not in Canada, Stockholm, which this account may also use. To run jobs there too, copy it in:") && page.contains(r#"<button class="button secondary sm">Copy into Canada</button>"#) && page.contains(r#"<button class="button secondary sm">Copy into Stockholm</button>"#), "{page}");
-        assert!(page.contains(r#"<option value="us-east-1" selected>"#) && page.contains(r#"<option value="eu-west-1">"#) && !page.contains(r#"<option value="eu-north-1">"#) && !page.contains(r#"<option value="ca-central-1">"#), "{page}");
+        // (Set up where the image is not published too: it is copied in with it, and said.)
+        assert!(page.contains(r#"<option value="us-east-1" selected>"#) && page.contains(r#"<option value="eu-west-1">"#) && page.contains(r#"<option value="eu-north-1">Europe (Stockholm) · eu-north-1 · its runner image is copied in</option>"#) && page.contains(r#"<option value="ca-central-1">Canada (Central) · ca-central-1 · its runner image is copied in</option>"#), "{page}");
         // Where regions are chosen (a provider's regions on Runners), one the account cannot use is shown and cannot
         // be chosen, with why; the one chosen to begin with is one it can use.
         let (project, classic) = (looked(include_str!("../fixtures/aws/project-paid/look.jsonl")), looked(include_str!("../fixtures/aws/classic/look.jsonl")));
-        assert_eq!((region_unusable(Some(&project), "us-east-1"), region_unusable(Some(&project), "eu-north-1"), region_unusable(None, "us-east-1")), (Some("not allowed by your AWS organization"), Some("copy the runner image in first"), None));
+        assert_eq!((region_unusable(Some(&project), "us-east-1"), region_unusable(Some(&project), "eu-north-1"), region_unusable(None, "us-east-1")), (Some("not allowed by your AWS organization"), None, None));
         let options = region_select_options("us-east-1", &HashMap::new(), "closest to GitHub", Some(&classic));
-        assert!(options.contains(r#"<option value="us-east-1" selected>US East (N. Virginia) · us-east-1 · closest to GitHub</option>"#) && options.contains(r#"<option value="eu-north-1" disabled>Europe (Stockholm) · eu-north-1 · copy the runner image in first</option>"#) && options.contains(r#"<option value="eu-west-1">"#), "{options}");
+        assert!(options.contains(r#"<option value="us-east-1" selected>US East (N. Virginia) · us-east-1 · closest to GitHub</option>"#) && options.contains(r#"<option value="eu-north-1">Europe (Stockholm) · eu-north-1 · its runner image is copied in</option>"#) && options.contains(r#"<option value="eu-west-1">"#), "{options}");
         let options = region_select_options("us-east-1", &HashMap::new(), "closest to GitHub", Some(&project));
-        assert!(options.contains(r#"<option value="us-east-1" disabled>US East (N. Virginia) · us-east-1 · not allowed by your AWS organization</option>"#) && !options.contains("selected"), "{options}");
+        assert!(options.contains(r#"<option value="us-east-1" disabled>US East (N. Virginia) · us-east-1 · not allowed by your AWS organization</option>"#) && options.contains(r#"<option value="eu-north-1" selected>Europe (Stockholm) · eu-north-1 · its runner image is copied in</option>"#), "{options}");
         // A refusal in plain words, by whose rule it is (the first as the project answered a deploy to N. Virginia).
         let refused = "us-east-1: UnauthorizedOperation: You are not authorized to perform this operation. User: arn:aws:sts::111111111111:assumed-role/AccountFullAccessRole/someone is not authorized to perform: ec2:DescribeVpcs with an explicit deny in a service control policy: arn:aws:organizations::222222222222:policy/o-example001/service_control_policy/p-example1";
         assert_eq!(plain_refusal(refused).unwrap(), "AWS refuses this (ec2:DescribeVpcs) in N. Virginia (us-east-1) for the whole account: the AWS organization the account is in does not allow it, and nothing inside the account lifts that. Its policy is p-example1, managed from account 222222222222. `superci accounts retrieve aws` shows what the account allows.");
@@ -7962,7 +8856,7 @@ mod tests {
                 _ => policy(superci_core::aws::By::Organization),
             })).collect(),
             asked_in: Some("us-east-1".into()), spot: Some(aws::Answer::Allowed), on_demand: Some(aws::Answer::Allowed), spot_cpus: Some(300), on_demand_cpus: Some(192),
-            images: vec![("us-east-1".into(), Some(true)), ("us-east-2".into(), Some(true)), ("eu-north-1".into(), Some(false))], organization_id: None, management_account: None,
+            images: vec![("us-east-1".into(), Some(true)), ("us-east-2".into(), Some(true)), ("eu-north-1".into(), Some(false))], organization_id: None, management_account: None, not_enabled: vec![],
         };
         d.aws_looks.insert("111111111111".into(), (now_ms(), look.clone()));
         d.quotas.insert("us-east-2".into(), Ok(32));
@@ -7990,6 +8884,32 @@ mod tests {
         assert_eq!(region_unusable(Some(&silent), "eu-central-1"), None);
     }
 
+    /// An account that turned Spain on and not Milan (regions AWS keeps off until the account's owner turns them on):
+    /// Spain is offered where regions are chosen, in its place among the others; Milan is shown as not turned on and
+    /// cannot be chosen, and a control plane asked for there anyway (a command, an old page) is refused with what to do.
+    #[test]
+    fn regions_the_account_has_turned_on_are_offered_and_the_others_said_as_not_turned_on() {
+        let mut d = Dashboard::new();
+        d.aws = Some(aws::Session::for_test("111111111111"));
+        let mut look = looked(include_str!("../fixtures/aws/classic/look.jsonl"));
+        look.regions.push(("eu-south-2".into(), aws::Answer::Allowed));
+        look.images.push(("eu-south-2".into(), Some(true)));
+        look.not_enabled = vec!["eu-south-1".into()];
+        d.aws_looks.insert("111111111111".into(), (now_ms(), look.clone()));
+        let options = region_select_options("us-east-1", &HashMap::new(), "closest to GitHub", Some(&look));
+        assert!(options.contains(r#"<option value="eu-south-2">Europe (Spain) · eu-south-2</option>"#) && options.contains(r#"<option value="eu-south-1" disabled>Europe (Milan) · eu-south-1 · not turned on in this AWS account</option>"#), "{options}");
+        let at = |r: &str| options.find(&format!(r#"value="{r}""#)).unwrap();
+        assert!(at("eu-north-1") < at("eu-south-1") && at("eu-south-1") < at("eu-south-2") && at("eu-south-2") < at("ap-south-1"), "{options}");
+        let post = |d: &mut Dashboard, region: &str| { let r = d.handle(&Req { method: "POST".into(), path: "/plane/aws".into(), query: vec![], cookie: None, last: None, body: format!("region={region}").into_bytes(), host: String::new(), origin: None, fetch_site: None }).unwrap();
+            (r.status, SAID.with(|s| s.borrow().clone()).map(|(_, heading, text)| format!("{heading} | {text}")).unwrap_or_default()) };
+        let (status, said) = post(&mut d, "eu-south-1");
+        assert!(status == 409 && said.contains("AWS account 111111111111 has not turned on Milan | AWS keeps Milan (eu-south-1) off until the account's owner turns it on: in AWS's console, Account → AWS Regions."), "{status} {said}");
+        assert_eq!(post(&mut d, "Milan").0, 400);
+        assert!(lock(&d.deploying).is_none(), "nothing was started");
+        // Before the account is looked at: the ones every account has.
+        assert_eq!(offered_regions(None), REGIONS);
+    }
+
     /// A job's page says its AWS machine in three plain parts: the machine, spot or on-demand (and why on-demand),
     /// and where.
     #[test]
@@ -7998,6 +8918,9 @@ mod tests {
         assert_eq!(aws_machine(&spot), Some(("r8a.16xlarge · 64 CPU · RAM disk".into(), "Spot".into(), "N. Virginia · us-east-1a".into())));
         let again = serde_json::json!({ "cloud": "aws", "machine_type": "c8a.xlarge", "cpu": 4, "on_demand": true, "after_reclaim": true, "region": "us-east-2" });
         assert_eq!(aws_machine(&again), Some(("c8a.xlarge · 4 CPU".into(), "On-demand · run again after AWS took back its spot machine".into(), "Ohio · us-east-2".into())));
+        // (And one run again on a spot machine, the order having nothing else for it.)
+        let on_spot = serde_json::json!({ "cloud": "aws", "machine_type": "c8a.xlarge", "cpu": 4, "no_spot": true, "after_reclaim": true, "region": "us-east-2", "zone": "us-east-2b" });
+        assert_eq!(aws_machine(&on_spot), Some(("c8a.xlarge · 4 CPU".into(), "Spot · run again after AWS took back its spot machine, with nothing else in the order to run it".into(), "Ohio · us-east-2b".into())));
         // Why this one: its price, the cheaper first choice that had no machine, and what was not asked for its price.
         let why = serde_json::json!({ "cloud": "aws", "machine_type": "c8a.16xlarge", "cpu": 64, "region": "us-east-1", "zone": "us-east-1b", "priced_out": ["r7a.16xlarge"], "asks": [
             { "kind": "m7a.16xlarge", "zone": "us-east-1a", "spot": true, "said": "InsufficientInstanceCapacity", "usd": 0.7339 },
@@ -8290,19 +9213,28 @@ mod tests {
         assert_eq!(job_words(&gcp)["why"], "", "no AWS spot answer on a GCP job");
         (again["on_demand"], again["spot_again"]) = (false.into(), true.into());
         assert_eq!(job_words(&again)["why"], "On a spot machine again: an on-demand one does not fit your AWS account's on-demand limit");
+        // So does one run again on a spot machine because the order had nothing else for it; one run again in another
+        // cloud says nothing of spot machines.
+        again["spot_again"] = false.into();
+        assert_eq!(job_words(&again)["why"], "On a spot machine again: run again after AWS took back its spot machine, with nothing else in the order to run it");
+        again["cloud"] = "cloudflare".into();
+        assert!(job_words(&again)["why"].is_null());
+        (again["cloud"], again["spot_again"]) = ("aws".into(), true.into());
         // A disk that is not the standard one is in the job's row, beside its machine.
         (again["disk_gb"], again["machine_type"], again["cpu"]) = (120.into(), "r8a.8xlarge".into(), 32.into());
-        assert_eq!(job_words(&again)["runner"], "32 CPU · r8a.8xlarge · 120 GB disk");
+        assert_eq!(job_words(&again)["machine_words"], "32 CPU · r8a.8xlarge · 120 GB disk");
+        // A job with no name is said by its repository, under its owner.
+        assert_eq!(job_title(&serde_json::json!({ "repo": "acme/app" })), ("app".to_string(), "acme".to_string()));
         again["disk_gb"] = 60.into();
-        assert_eq!(job_words(&again)["runner"], "32 CPU · r8a.8xlarge");
+        assert_eq!(job_words(&again)["machine_words"], "32 CPU · r8a.8xlarge");
         // Its disk's speed too, when above what AWS includes; and where its files went, when its label asked.
         again["disk_mibs"] = 1000.into();
-        assert_eq!(job_words(&again)["runner"], "32 CPU · r8a.8xlarge · 1000 MiB/s disk");
+        assert_eq!(job_words(&again)["machine_words"], "32 CPU · r8a.8xlarge · 1000 MiB/s disk");
         (again["disk_gb"], again["ramdisk"]) = (120.into(), true.into());
-        assert_eq!(job_words(&again)["runner"], "32 CPU · r8a.8xlarge · 120 GB disk at 1000 MiB/s · RAM disk");
+        assert_eq!(job_words(&again)["machine_words"], "32 CPU · r8a.8xlarge · 120 GB disk at 1000 MiB/s · RAM disk");
         let words = job_words(&again);
         assert_eq!((words["disk"]["gb"].as_u64(), words["disk"]["mibs"].as_u64(), words["disk"]["iops"].as_u64(), words["disk"]["ramdisk"].as_bool()), (Some(120), Some(1000), Some(4000), Some(true)));
-        assert_eq!(job_words(&ran(None))["why"], "", "a job whose label asked for on-demand");
+        assert!(job_words(&ran(None))["why"].is_null(), "a job whose label asked for on-demand");
         assert!(job_table(&[limited.clone()]).contains(r#"<small class="jt-why open">On-demand: your AWS spot limit in N. Virginia was reached</small>"#));
         let notice = spot_limit_notice(&[limited.clone(), limited, ran(None)]);
         assert!(notice.contains("2 jobs in the last day ran on on-demand machines") && notice.contains("us-east-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-34B43A08"), "{notice}");
@@ -8452,7 +9384,7 @@ mod tests {
         let status = serde_json::json!({
             "containers": true, "own_cloud": "cloudflare", "launchers": [{ "cloud": "modal", "url": "https://acme--superci-runners-p1.modal.run" }],
             "aws": { "account_id": "123456789012", "region": "us-east-1", "connected": true }, "aws_regions": ["us-east-1"],
-            "routing": { "rules": [], "order": [{ "cloud": "aws" }, { "cloud": "cloudflare" }, { "cloud": "modal" }] },
+            "routing": { "order": [{ "cloud": "aws" }, { "cloud": "cloudflare" }, { "cloud": "modal" }] },
             "jobs": [{ "job_id": 7, "run_id": 70, "repo": "acme/app", "state": "running", "cloud": "modal", "at_ms": 1 }],
         });
         let view = PlaneView { plane, online: true, github: true, installed: true, aws: true, runners: true, gitlab: false, moved_to: None, standby: false, version: Some(superci_core::plane::VERSION.into()), status: Some(status.clone()) };
@@ -8503,10 +9435,9 @@ mod tests {
         assert_eq!((listed[0]["name"].as_str(), listed[0]["job_id"].as_u64(), listed[0]["state"].as_str(), listed[0]["started_for"].as_u64()), (Some("E2E (1/2)"), Some(11), Some("failed"), Some(12)));
         assert_eq!((listed[1]["name"].as_str(), listed[1]["job_id"].as_u64(), listed[1]["conclusion"].as_str()), (Some("E2E (2/2)"), Some(12), None));
         assert!(job_link(&listed[0]).ends_with("/acme/app/actions/runs/5/job/11"));
-        // Commands say the same in a job's line, and keep `state` as it was beside it.
-        let words = job_words(&job("done", Some("failure")));
-        assert_eq!((words["state"].as_str(), words["ended"].as_str()), (Some("done"), Some("failed")));
-        assert!(job_words(&job("done", None))["ended"].is_null() && job_words(&job("failed", None))["ended"].is_null());
+        // Commands say the same in a job's line: how it ended, else how far SuperCI got with it.
+        assert_eq!(job_words(&job("done", Some("failure")))["status"], "failed");
+        assert_eq!((job_words(&job("done", None))["status"].as_str(), job_words(&job("failed", None))["status"].as_str()), (Some("done"), Some("failed")));
     }
 
     /// A GCP launcher is added by its address, from the list of providers, until one is there; then its address is
@@ -8581,7 +9512,7 @@ mod tests {
             "aws": { "account_id": "123456789012", "region": "us-east-1" }, "aws_regions": ["us-east-1", "us-east-2"], "cloudflare_location": "auto",
             "aws_networks": { "us-east-2": { "subnets": ["subnet-0aaaaaaaa"], "security_groups": ["sg-0cccccccc"], "private": true } },
             // An order from before computers were set aside: their pools are left out.
-            "routing": { "rules": [], "order": [{ "cloud": "machine:m1", "max_jobs": 2 }, { "cloud": "cloudflare", "max_jobs": 10 }, { "cloud": "aws", "monthly_usd": 50.0 }] },
+            "routing": { "order": [{ "cloud": "machine:m1", "max_jobs": 2 }, { "cloud": "cloudflare", "max_jobs": 10 }, { "cloud": "aws", "monthly_usd": 50.0 }] },
             "machine": { "cpu": 4, "disk_gb": 100 },
             "spend": { "aws": 12.4, "cloudflare": 0.82 },
             "jobs": [
@@ -8591,7 +9522,7 @@ mod tests {
         let view = PlaneView { plane, online: true, github: true, installed: true, aws: true, runners: true, gitlab: false, moved_to: None, standby: false, version: Some(superci_core::plane::VERSION.into()), status: Some(status) };
         // This month as the clouds bill it: Cloudflare's account within its included usage, Modal's after credits.
         d.cf_month = Some((0.9, 0.0));
-        d.modal_month = Some(modal::Month { metered: 3.0, billed: 1.0, superci: 1.5 });
+        d.modal_months.insert("acme".into(), modal::Month { metered: 3.0, billed: 1.0, superci: 1.5 });
         // In an AWS account whose organization allows no spot machines (as a project of AWS's new sign-up answered),
         // the spot provider says so in "ready"'s place.
         d.aws = Some(aws::Session::for_test("111111111111"));
@@ -8710,7 +9641,7 @@ mod tests {
         assert!(html.matches(r#"<label class="check"><input type="checkbox" name="nospot"> No spot machines</label>"#).count() == 2 && !html.contains("ondemand\"") && !html.contains("On-demand only"), "{html}");
         // The picker writes a label as key=value pairs after its name.
         let shell = String::from_utf8(Dashboard::page("workflows").body).unwrap();
-        assert!(shell.contains("if(cpu)parts.push('cpu='+cpu);if(ram)parts.push('ram='+ram);if(disk)parts.push('disk='+disk);if(arch)parts.push('arch='+arch);if(os)parts.push('os='+os);if(img)parts.push('image='+img);if(gpu)parts.push('gpu='+(gpu==='gpu'?'any':gpu));if(od)parts.push('spot=false');") && shell.contains("f.dataset.base+(parts.length?'/'+parts.join('/'):'')"), "the script");
+        assert!(shell.contains("if(cpu)parts.push('cpu='+cpu);if(ram)parts.push('ram='+ram);if(disk)parts.push('disk='+disk);if(arch)parts.push('arch='+arch);if(os)parts.push('os='+os);if(img)parts.push('image='+img);if(gpu)parts.push('gpu='+(gpu==='gpu'?'any':gpu));if(rg)parts.push('region='+rg);if(od)parts.push('spot=false');") && shell.contains("f.dataset.base+(parts.length?'/'+parts.join('/'):'')"), "the script");
         assert!(html.contains("<code>superci/cpu=8</code>, <code>superci/arch=arm64</code> or <code>superci/cpu=16/ram=64</code>"));
         // The picker starts at Default for everything (the label is plain), each field naming only what is picked.
         assert!(html.contains(r#"data-mode="label""#) && html.contains(r#"<option value="">Default</option>"#) && html.contains(r#"<span class="hl" data-label>superci</span>"#));
@@ -8801,6 +9732,12 @@ mod tests {
         assert!(wrong.contains("<small>Signed in to account 999999999999; its role is in 123456789012</small>"));
         let wrong = d.render("planes", &[view(status(serde_json::json!({ "aws:MachineTraffic": { "at_ms": 1 } })))], None);
         assert!(dialog(&wrong, "perm-aws").contains("To account 123456789012 (you are signed in to 999999999999)."));
+        // Signed in to its account beside another one in hand: its role is read with that sign-in, not said as
+        // another account's.
+        d.aws_others = vec![aws::Session::for_test("123456789012")];
+        let beside = d.render("planes", &[view(status(serde_json::json!({})))], None);
+        assert!(beside.contains("Checking its role…") && !beside.contains("Signed in to account"), "{beside}");
+        d.aws_others = vec![];
         // Signed in to that account, its role read: what is missing, each with why, to allow in one step.
         d.aws = Some(aws::Session::for_test("123456789012"));
         lock(&d.aws_missing).insert("p1".into(), (Ok(AWS_RUNNER.iter().filter(|n| n.since == "0.9.12" || n.since == "0.9.13").collect()), now_ms()));
@@ -8854,13 +9791,16 @@ mod tests {
         let lacks: Vec<_> = AWS_RUNNER.iter().filter(|n| n.since == "0.9.12").collect();
         // (Beside what came since its version: one request for many spot pools, four permissions, and its cache buckets.)
         assert!(side_update(&old, None, &lacks, true).contains("It also asks for 6 new permissions in AWS.") && side_update(&old, None, &[], true).contains("It also asks for 5 new permissions in AWS."));
+        // What only lets it read is said as that: one, or several.
+        let reads: Vec<(&str, superci_core::permissions::Need)> = AWS_RUNNER.iter().filter(|n| !n.writes && n.since != "0.1.0").map(|n| ("aws", *n)).collect();
+        assert_eq!((needs_text(&reads[..1]), needs_text(&reads)), ("1 new read permission in AWS".to_string(), "3 new read permissions in AWS".to_string()));
     }
 
     #[test]
     fn public_repositories_are_chosen_in_a_dialog() {
         let plane = Plane::Cloudflare { account_id: "a1".into(), account_name: "Acme".into(), script: "superci".into(), url: "https://superci.acme.workers.dev".into(), plane_id: "p1".into(), label: "superci".into() };
         let v = PlaneView { plane, online: true, github: true, installed: true, aws: false, runners: true, gitlab: false, moved_to: None, standby: false, version: Some(superci_core::plane::VERSION.into()),
-            status: Some(serde_json::json!({ "routing": { "rules": [], "public_repos": ["acme/site", "acme/gone"] } })) };
+            status: Some(serde_json::json!({ "routing": { "public_repos": ["acme/site", "acme/gone"] } })) };
         let list: Vec<String> = ["docs", "site", "a", "b", "c", "d", "e", "f", "g"].iter().map(|n| format!("acme/{n}")).collect();
         let html = limits_card(&v, Some(list.clone()));
         preview("limits", &format!(r#"<div class="cards">{html}</div>"#));
@@ -8871,7 +9811,7 @@ mod tests {
         assert!(html.contains(r#"class="dlg-search""#) && html.contains("9 public · pull requests from forks never run"));
         assert!(html.find(r#"value="acme/gone""#).unwrap() < html.find(r#"value="acme/a""#).unwrap(), "allowed ones first");
         let mut none = v.clone();
-        none.status = Some(serde_json::json!({ "routing": { "rules": [] } }));
+        none.status = Some(serde_json::json!({ "routing": {} }));
         assert!(limits_card(&none, Some(vec![])).contains("None of its repositories is public") && limits_card(&none, Some(list)).contains("None allowed"));
         // Not known (an older control plane): typed in.
         assert!(limits_card(&v, None).contains(r#"placeholder="owner/name""#));
@@ -8903,7 +9843,10 @@ mod tests {
         // Selecting a control plane takes its own account's sign-in in hand: what is written is written with that one.
         d.planes = vec![aws("aaaaaaaaaaaa", "111111111111"), aws("bbbbbbbbbbbb", "222222222222")];
         d.select(0);
-        assert!(d.aws.as_ref().unwrap().account_id == "111111111111" && d.own().check(&d.planes[0]).is_ok() && d.own().check(&d.planes[1]).is_err());
+        // (Each signed-in account's control plane may be changed whichever is in hand, with its own sign-in; one of an
+        // account not signed in to may not.)
+        assert!(d.aws.as_ref().unwrap().account_id == "111111111111" && d.own().check(&d.planes[0]).is_ok() && d.own().check(&d.planes[1]).is_ok());
+        assert!(d.own().check(&aws("cccccccccccc", "333333333333")).unwrap_err().contains("SuperCI is signed in to 111111111111, 222222222222"));
         d.select(1);
         assert!(d.aws.as_ref().unwrap().account_id == "222222222222" && d.own().check(&d.planes[1]).is_ok());
         assert!(d.hold_account("111111111111") && !d.hold_account("333333333333") && d.aws_accounts().len() == 2);
@@ -8978,6 +9921,25 @@ mod tests {
         d.take_in();
         assert!(d.cf.is_some() && d.status_key == "a-new-folder-key-0001" && d.keyed.contains("https://a.example"));
         d.keep();
+        // Sign-ins found ended by another process (each by its account or workspace): taken in, said here too.
+        let mut other = store.read();
+        (other.aws_ended_in, other.modal_ended_in) = (vec!["333333333333".into()], vec!["initech".into()]);
+        store.write(&other).unwrap();
+        d.take_in();
+        assert!(d.aws_ended_in == vec!["333333333333".to_string()] && d.modal_ended_in == vec!["initech".to_string()]);
+        d.keep();
+        // Another program midway through writing the file (truncated, half there): nothing taken from it, nothing
+        // removed, signed in as before; the whole file it then leaves is taken in.
+        let whole = std::fs::read(store.path()).unwrap();
+        for part in [&b""[..], &whole[..whole.len() / 2]] {
+            std::fs::write(store.path(), part).unwrap();
+            d.take_in();
+            d.keep();
+            assert!(d.cf.is_some() && d.status_key == "a-new-folder-key-0001" && d.aws_ended && store.path().exists(), "{}", part.len());
+        }
+        std::fs::write(store.path(), &whole).unwrap();
+        d.take_in();
+        assert!(d.cf.is_some() && d.status_key == "a-new-folder-key-0001");
         // `superci logout` elsewhere removes the file: this dashboard is signed out too, and does not write it back.
         store.remove().unwrap();
         d.take_in();
@@ -9062,7 +10024,7 @@ mod tests {
         assert!(seen(theirs.clone(), false, None, false, false).goes_with(&ours, false).unwrap_err().contains("did not answer and was left as it is (`superci planes delete bbbbbbbbbbbb --confirm` deletes it)"));
 
         // A change is written only with the sign-in of the control plane's own account or workspace.
-        let own = Own { aws: Some("111111111111".into()), cf: vec!["cf-a".into()], modal: Some("acme".into()) };
+        let own = Own { aws: vec!["111111111111".into()], cf: vec!["cf-a".into()], modal: vec!["acme".into()], ..Default::default() };
         assert!(own.check(&ours).is_ok());
         assert_eq!(own.check(&theirs).unwrap_err(), "This control plane is in AWS account 222222222222, and SuperCI is signed in to 111111111111. Sign in to 222222222222 to change it. Nothing has changed.");
         let cf = |account: &str| Plane::Cloudflare { account_id: account.into(), account_name: "Other Inc.".into(), script: "superci".into(), url: "https://superci.other.workers.dev".into(), plane_id: "dddddddddddd".into(), label: "superci".into() };
@@ -9072,8 +10034,21 @@ mod tests {
         // Not signed in to that cloud at all: the existing "Sign in with … first" says it, not this check.
         assert!(Own::default().check(&theirs).is_ok());
         // The dashboard's own writers carry it: a setting of another account's control plane is refused before any call.
-        let writer = Writer { cf: None, aws: None, modal: None, own: own.clone() };
+        let writer = Writer { cf: None, aws: None, modal: None, modals: vec![], aws_all: vec![], own: own.clone() };
         assert!(writer.put(&theirs, "ROUTING", "{}").unwrap_err().starts_with("This control plane is in AWS account 222222222222") && writer.drop(&theirs, "ROUTING").is_err());
+        // A move between Modal workspaces writes to both: a further workspace signed in to is written with its own
+        // sign-in; one not signed in to is still refused.
+        let session = |w: &str| modal::Session { token_id: "ak".into(), token_secret: "as".into(), workspace: w.into() };
+        let both = Own { aws: vec!["111111111111".into(), "222222222222".into()], modal: vec!["acme".into(), "other".into()], ..own.clone() };
+        let creds = |key: &str| superci_core::aws::Credentials { access_key_id: key.into(), secret_access_key: "s".into(), session_token: None, expires_at_ms: u64::MAX };
+        let writer = Writer { cf: None, aws: Some(creds("AKIAONE")), modal: Some(session("acme")), modals: vec![session("acme"), session("other")],
+            aws_all: vec![("111111111111".into(), creds("AKIAONE")), ("222222222222".into(), creds("AKIATWO"))], own: both };
+        assert_eq!(writer.modal_of("other").map(|s| s.workspace.as_str()), Ok("other"));
+        assert_eq!(writer.modal_of("acme").map(|s| s.workspace.as_str()), Ok("acme"));
+        assert!(writer.put(&modal("globex"), "ROUTING", "{}").unwrap_err().contains("the Modal workspace globex, and SuperCI is signed in to acme, other"));
+        // The same between AWS accounts: each control plane with its own account's credentials, never the one in hand's.
+        assert_eq!(writer.aws_of("222222222222").map(|c| c.access_key_id.as_str()), Ok("AKIATWO"));
+        assert!(writer.aws_of("333333333333").unwrap_err().contains("Sign in with AWS to account 333333333333 first"));
     }
 
     #[test]
@@ -9111,6 +10086,13 @@ mod tests {
         assert_eq!(drops, ["AGENTS", "DASHBOARD_KEY_4102444800_AB12CD"]);
         // None to move: nothing written.
         assert!(renames(&serde_json::json!({ "agents": [] }), &[]).0.is_empty());
+        // What a control plane from before steered jobs by: said with its update, with the label that does it now.
+        let said = |routing: serde_json::Value| steered_before(&serde_json::json!({ "label": "acmeci", "routing": routing }));
+        assert_eq!(said(serde_json::json!({ "rules": [{ "repo": "acme/*", "cloud": "cloudflare" }, { "repo": "broken" }, { "cloud": "aws" }], "default": "aws", "order": [{ "cloud": "aws" }] })), "Repository rules are gone. acme/* only used Cloudflare: a workflow says that now with `runs-on: acmeci/provider=cloudflare`.");
+        assert_eq!(said(serde_json::json!({ "default": "modal", "order": [] })), "Repository rules are gone. Every repository only used Modal: a workflow says that now with `runs-on: acmeci/provider=modal`.");
+        assert_eq!(said(serde_json::json!({ "default": "modal" })), "Repository rules are gone. Every repository only used Modal: a workflow says that now with `runs-on: acmeci/provider=modal`.");
+        assert_eq!(steered_before(&serde_json::json!({ "routing": { "rules": [{ "repo": "a/b", "cloud": "modal" }] } })), "Repository rules are gone. a/b only used Modal: a workflow says that now with `runs-on: superci/provider=modal`.");
+        assert_eq!(said(serde_json::json!({ "order": [{ "cloud": "aws" }] })), "");
         assert_eq!(old_key_name("DEVICE_KEY_4102444800_AB12CD"), "DASHBOARD_KEY_4102444800_AB12CD");
         assert_eq!(key_until("DEVICE_KEY_4102444800_AB12CD"), 4_102_444_800);
         assert_eq!(key_until("DASHBOARD_KEY_4102444800_AB12CD"), 0, "a key kept under the old name is made anew");
@@ -9255,17 +10237,17 @@ mod tests {
             // One still going, and a job alone in its run (from before attempts were kept).
             job(5, 71, Some(1), "Unit", 1000, 8, 0, "running", None), job(6, 72, None, "Deploy", 2000, 5, 40, "done", Some("success")) ];
         let runs = runs_of(&jobs);
-        let said: Vec<(u64, Option<u64>, &str, u64, Option<u64>)> = runs.iter().map(|r| (r["id"].as_u64().unwrap(), r["attempt"].as_u64(), r["state"].as_str().unwrap(), r["jobs"].as_u64().unwrap(), r["took_ms"].as_u64().filter(|_| r["state"] != "running"))).collect();
+        let said: Vec<(u64, Option<u64>, &str, u64, Option<u64>)> = runs.iter().map(|r| (r["id"].as_u64().unwrap(), r["attempt"].as_u64(), r["status"].as_str().unwrap(), r["jobs"].as_u64().unwrap(), r["duration_ms"].as_u64().filter(|_| r["status"] != "running"))).collect();
         assert_eq!(said, vec![(72, None, "passed", 1, Some(45_000)), (71, Some(1), "running", 1, None), (70, Some(2), "passed", 1, Some(305_000)), (70, Some(1), "failed", 3, Some(557_000))]);
         // The run's cost is its machines' together; the job it waited for is the one over last.
         let first = &runs[3];
-        assert!((first["usd"].as_f64().unwrap() - 0.53).abs() < 0.001, "{first}");
+        assert!((first["cost_usd"].as_f64().unwrap() - 0.53).abs() < 0.001, "{first}");
         assert_eq!(run_last(first), "Last to end: E2E (1/2), 6m 12s after 1m 5s waiting for a machine");
         assert_eq!((run_last(&runs[0]).as_str(), run_last(&runs[1]).as_str()), ("", ""), "one job: nothing to compare");
         assert_eq!((first["link"].as_str(), runs[2]["link"].as_str()), (Some("https://github.com/acme/app/actions/runs/70"), Some("https://github.com/acme/app/actions/runs/70/attempts/2")));
         assert_eq!(run_names(&runs[2]), ("Tests".to_string(), "app · attempt 2".to_string()));
         let words = run_words(first);
-        assert_eq!((words["state"].as_str(), words["took"].as_str(), words["jobs"].as_u64(), words["last"]["job"].as_str(), words["job_ids"].to_string()), (Some("failed"), Some("9m 17s"), Some(3), Some("E2E (1/2)"), "[1,2,3]".to_string()));
+        assert_eq!((words["status"].as_str(), words["duration_ms"].as_u64(), words["jobs"].as_u64(), words["last"]["job"].as_str(), words["job_ids"].to_string(), words["last_said"].as_str()), (Some("failed"), Some(557_000), Some(3), Some("E2E (1/2)"), "[1,2,3]".to_string(), Some("Last to end: E2E (1/2), 6m 12s after 1m 5s waiting for a machine")));
         // The Jobs page has them under Runs, beside the jobs one by one.
         let status = serde_json::json!({ "containers": true, "launchers": [], "aws": { "account_id": "1", "region": "us-east-1" }, "jobs": jobs });
         let view = PlaneView { plane, online: true, github: true, installed: true, aws: true, runners: true, gitlab: false, moved_to: None, standby: false, version: Some(superci_core::plane::VERSION.into()), status: Some(status) };
@@ -9393,6 +10375,8 @@ mod tests {
             preview(&format!("skeleton-{section}"), &page);
             assert!(page.contains("Reading your control plane"), "{section}");
         }
+        // (Workflows in its own: the default machine's card first.)
+        assert!(skeleton("workflows", "Workflows").contains(r#"<section class="card dm-card"><div class="default-machine">"#));
     }
 
     #[test]
@@ -9417,6 +10401,122 @@ mod tests {
         assert!(older.contains(r#"<title>an hour ago: 1 ran, 1 did not</title>"#) && older.contains(r#"<rect class="b" x="222.0" y="12.5" "#), "{older}");
         // Runs is the page in the sidebar, its Runs tab first.
         assert!(Dashboard::sidebar("overview").contains(r#"<a href="/?p=runs" aria-current="false">"#) && Dashboard::sidebar("overview").contains("<span>Runs</span>"));
+    }
+
+    #[test]
+    fn a_move_brings_runners_with_the_sign_in_of_their_own_account_and_workspace() {
+        // A Cloudflare control plane in use: Modal's launcher in acme-two, AWS runners in 222222222222.
+        let mut d = with_cloudflare(&[("a1", "Acme Inc.")]);
+        let cf = |id: &str| Plane::Cloudflare { account_id: "a1".into(), account_name: "Acme Inc.".into(), script: format!("superci-{id}"), url: format!("https://{id}.acme.workers.dev"), plane_id: id.into(), label: "superci".into() };
+        let view = |plane: Plane, st: serde_json::Value| PlaneView { plane, online: true, github: true, installed: true, aws: true, runners: true, gitlab: false, moved_to: None, standby: false, version: Some(superci_core::plane::VERSION.into()), status: Some(st) };
+        let from = view(cf("p1"), serde_json::json!({ "launchers": [{ "cloud": "modal", "url": "https://acme-two--superci-runners-p1.modal.run" }], "aws": { "account_id": "222222222222", "region": "us-east-1" }, "jobs": [] }));
+        let to = view(cf("p2"), serde_json::json!({ "jobs": [] }));
+        let session = |w: &str| modal::Session { token_id: format!("ak-{w}"), token_secret: "as".into(), workspace: w.into() };
+        // Another account and workspace in hand, theirs beside: each comes, with its own.
+        (d.aws, d.aws_others) = (Some(aws::Session::for_test("111111111111")), vec![aws::Session::for_test("222222222222")]);
+        (d.modal, d.modal_others) = (Some(session("acmeorg")), vec![session("acme-two")]);
+        assert_eq!(d.carry_plan(&from, &to), vec![Carry::Comes("modal"), Carry::Comes("aws")]);
+        // Not signed in to theirs: a sign-in first, never the one in hand's account or workspace in their place
+        // (its launcher would be deployed there, its jobs run and billed there).
+        (d.aws_others, d.modal_others) = (vec![], vec![]);
+        assert_eq!(d.carry_plan(&from, &to), vec![Carry::NeedsSignIn("modal"), Carry::NeedsSignIn("aws")]);
+        // A Modal control plane's own containers: its own workspace's sign-in.
+        let md = view(Plane::Modal { workspace: "acme-two".into(), url: "https://acme-two--superci-plane-p3.modal.run".into(), plane_id: "p3".into(), label: "superci".into() }, serde_json::json!({ "containers": true, "own_cloud": "modal", "jobs": [] }));
+        let mut md_only = md.clone();
+        md_only.aws = false;
+        assert_eq!(d.carry_plan(&md_only, &to), vec![Carry::NeedsSignIn("modal")]);
+        d.modal_others = vec![session("acme-two")];
+        assert_eq!(d.carry_plan(&md_only, &to), vec![Carry::Comes("modal")]);
+        assert_eq!((modal_runs_in(&from), modal_runs_in(&md_only), modal_runs_in(&to)), (Some("acme-two".to_string()), Some("acme-two".to_string()), None));
+    }
+
+    #[test]
+    fn a_moves_cloudflare_runners_come_in_the_account_their_launcher_is_in() {
+        let aws_plane = Plane::Aws { account_id: "123456789012".into(), region: "us-east-1".into(), url: "https://x".into(), plane_id: "p0".into(), label: "superci".into() };
+        let cf = Plane::Cloudflare { account_id: "a2".into(), account_name: "Globex".into(), script: "superci".into(), url: "https://superci.globex.workers.dev".into(), plane_id: "p1".into(), label: "superci".into() };
+        let st = serde_json::json!({ "launchers": [{ "cloud": "cloudflare", "url": "https://superci-runners-p0.globex.workers.dev" }] });
+        let both = [("a1".to_string(), "Acme".to_string()), ("a2".to_string(), "Globex".to_string())];
+        let sub = |a: &str| Some(if a == "a1" { "acme" } else { "globex" }.to_string());
+        // The launcher's account, as its address says: never the first account reached in its place.
+        assert_eq!(cf_runners_account(&aws_plane, &st, &both, sub), Some("a2".to_string()));
+        // Not told by any account reached: none (the move says so, nothing moved).
+        assert_eq!(cf_runners_account(&aws_plane, &st, &both, |_| None), None);
+        assert_eq!(cf_runners_account(&aws_plane, &st, &both[..1], |_| None), Some("a1".to_string()));
+        // A Cloudflare control plane's own; or as its records say.
+        assert_eq!(cf_runners_account(&cf, &st, &both, |_| None), Some("a2".to_string()));
+        let recorded = serde_json::json!({ "launchers": [], "accounts": [{ "name": "cloudflare", "provider": "cloudflare", "cloud_id": "a2" }], "runners": [], "settings": true });
+        assert_eq!(cf_runners_account(&aws_plane, &recorded, &both, |_| None), Some("a2".to_string()));
+        // No launcher's address and no record of it, with two reached: none (no account asked for its subdomain).
+        assert_eq!(cf_runners_account(&aws_plane, &serde_json::json!({}), &both, |a| panic!("asked {a}")), None);
+    }
+
+    /// One account's or workspace's sign-in ended (the one in hand), another's going on: each place that says what a
+    /// sign-in is needed for says the ended one by its name, never as "sign in first" nor as all of them ended, and
+    /// what the other reaches goes on with the other's.
+    #[test]
+    fn one_sign_in_ended_beside_another_going_on_is_said_by_its_name_everywhere() {
+        let session = |w: &str| modal::Session { token_id: format!("ak-{w}"), token_secret: "as".into(), workspace: w.into() };
+        let aws_plane = |a: &str| Plane::Aws { account_id: a.into(), region: "us-east-1".into(), url: "https://x".into(), plane_id: "p0".into(), label: "superci".into() };
+        let modal_plane = |w: &str| Plane::Modal { workspace: w.into(), url: format!("https://{w}--superci-plane-p1.modal.run"), plane_id: "p1".into(), label: "superci".into() };
+        let mut d = Dashboard::new();
+        // AWS: 111111111111's ended (the one in hand), 222222222222's going on; Modal: acmeorg's ended, acme-two's going on.
+        (d.aws, d.aws_others, d.aws_ended) = (None, vec![aws::Session::for_test_until("222222222222", u64::MAX / 2)], true);
+        d.aws_ended_in = vec!["111111111111".into()];
+        (d.modal, d.modal_others, d.modal_ended) = (None, vec![session("acme-two")], true);
+        d.modal_workspace_ended("acmeorg");
+        d.modal_workspace_ended("acmeorg");
+        assert_eq!(d.modal_ended_in, vec!["acmeorg".to_string()], "said once");
+        d.planes = vec![aws_plane("111111111111")];
+        // What a command says beside what it did: each by its name, not "Modal no longer accepts the sign-in".
+        let notes = d.ended_notes();
+        assert!(notes.contains(&aws_ended_in("111111111111")) && notes.contains(&modal_ended_in("acmeorg")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.starts_with("Modal no longer accepts the sign-in")), "{notes:?}");
+        // The pages: no "your AWS sign-in has ended" for all of AWS, and each by its name.
+        assert_eq!(d.aws_ended_notice(), "");
+        let notices = d.others_ended_notice();
+        assert!(notices.contains("Your AWS sign-in to account 111111111111 has ended") && notices.contains("the workspace acmeorg") && !notices.contains("Modal no longer accepts your sign-in. "), "{notices}");
+        // Where a control plane runs: the other's sign-in reaches its own.
+        assert!(d.signed_in_at(&aws_plane("222222222222")) && !d.signed_in_at(&aws_plane("111111111111")) && d.signed_in_at(&modal_plane("acme-two")));
+        assert_eq!(d.modal_session_of("acme-two").map(|m| m.workspace.clone()), Ok("acme-two".to_string()));
+        assert_eq!(d.modal_session_of("acmeorg").err(), Some(modal_ended_in("acmeorg")));
+        // A change to one in the ended account or workspace: said as that, nothing changed.
+        let own = d.own();
+        assert_eq!(own.check(&aws_plane("111111111111")).err(), Some(format!("{} Nothing has changed.", aws_ended_in("111111111111"))));
+        assert_eq!(own.check(&modal_plane("acmeorg")).err(), Some(format!("{} Nothing has changed.", modal_ended_in("acmeorg"))));
+        assert!(own.check(&modal_plane("acme-two")).is_ok());
+        let creds = superci_core::aws::Credentials { access_key_id: "ASIATWO".into(), secret_access_key: "s".into(), session_token: None, expires_at_ms: u64::MAX };
+        let w = Writer { cf: None, aws: None, modal: None, modals: vec![session("acme-two")], aws_all: vec![("222222222222".into(), creds)], own };
+        assert_eq!(w.aws_of("111111111111").err(), Some(aws_ended_in("111111111111")));
+        assert_eq!(w.aws_of("333333333333").err(), Some("Sign in with AWS to account 333333333333 first: `superci login aws --add`.".to_string()));
+        assert_eq!(w.aws_of("222222222222").map(|c| c.access_key_id.clone()), Ok("ASIATWO".to_string()));
+        assert_eq!(w.modal_of("acmeorg").err(), Some(modal_ended_in("acmeorg")));
+        assert_eq!(w.modal_of("initech").err(), Some("Sign in with Modal to the workspace initech first: `superci login modal --add`.".to_string()));
+        // Modal stops taking a sign-in again with none in hand: still ended, nothing more said.
+        d.modal_over();
+        assert!(d.modal_ended && d.modal_ended_in == vec!["acmeorg".to_string()]);
+        // The other's gone too: all of Modal is said as ended, and nothing reaches a control plane there.
+        d.modal_others.clear();
+        assert!(!d.signed_in_at(&modal_plane("acme-two")));
+        assert!(d.ended_notes().iter().any(|n| n.starts_with("Modal no longer accepts the sign-in")));
+        assert!(d.others_ended_notice().contains("Modal no longer accepts your sign-in. "));
+    }
+
+    /// The AWS account a change is for, in hand after another SuperCI changed the sign-ins (the one in hand signed out
+    /// there): its credentials, as the file now has them, without asking AWS.
+    #[test]
+    fn an_aws_account_put_in_hand_by_another_superci_gives_its_credentials() {
+        let dir = std::env::temp_dir().join(format!("superci-hand-{}", random_token(6)));
+        let store = Store::at(&dir);
+        // In hand 111111111111's (due), and 222222222222's.
+        store.write(&crate::store::Kept { aws: Some(aws::Session::for_test("111111111111")), aws_more: vec![aws::Session::for_test_until("222222222222", u64::MAX / 2)], ..Default::default() }).unwrap();
+        let mut d = Dashboard::signed_in(Some(store.clone()));
+        d.keep();
+        assert_eq!(d.aws.as_ref().map(|a| a.account_id.as_str()), Some("111111111111"));
+        // Signed out of 111111111111 in a terminal: 222222222222's alone kept.
+        store.write(&crate::store::Kept { aws: Some(aws::Session::for_test_until("222222222222", u64::MAX / 2)), ..Default::default() }).unwrap();
+        assert!(d.aws_creds_of("222222222222").is_ok());
+        assert!(d.aws.as_ref().is_some_and(|a| a.account_id == "222222222222") && d.aws_others.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9817,7 +10917,7 @@ mod rest_tests {
         for (field, said) in [("max_jobs", "jobs at once"), ("monthly_usd", "monthly limit"), ("daily_usd", "daily limit"), ("regions", "regions"), ("off", "taken out of the order"), ("other", "other")] {
             assert_eq!(name(&["routing", "order", "modal", field]), format!("Modal's {said}"));
         }
-        for (field, said) in [("max_cpu", "the largest machine"), ("max_minutes", "the longest job"), ("public_repos", "public repositories"), ("aws_budget", "AWS's budget"), ("cache", "the cache"), ("rules", "repository rules"), ("order", "the order")] {
+        for (field, said) in [("max_cpu", "the largest machine"), ("max_minutes", "the longest job"), ("public_repos", "public repositories"), ("aws_budget", "AWS's budget"), ("cache", "the cache"), ("order", "the order")] {
             assert_eq!(name(&["routing", field]), said);
         }
         assert_eq!(name(&["routing", "account_usd", "aws"]), "AWS's monthly limit");
@@ -9834,6 +10934,64 @@ mod rest_tests {
 
     /// Where nothing answers (the discard port: refused at once).
     const NOWHERE: &str = "http://127.0.0.1:9";
+
+    /// Each small saying at its edges: seconds and waits in words, a request for pools of none, a price of nothing,
+    /// a start's steps from times of nothing or a day long, a first choice as dear as what was got, the jobs an
+    /// account's limit runs at once, a failed job in its hour, and what was saved when nothing was, or as much.
+    #[test]
+    fn what_the_pages_say_holds_at_each_edge() {
+        assert_eq!((secs(9_949), secs(9_950), secs(59_999)), ("9.9 s".to_string(), "10 s".to_string(), "60 s".to_string()));
+        assert_eq!(secs(60_000), span(60_000));
+        assert_eq!((wait_words(59_499), wait_words(59_999), wait_words(60_000)), ("59 s".to_string(), "60 s".to_string(), "1 min".to_string()));
+        assert_eq!((default_jobs_at_once(7), default_jobs_at_once(8)), ("One job of the default size at a time".to_string(), "2 jobs of the default size at a time".to_string()));
+        // A request said to be for no pools is one for its own type.
+        let one = serde_json::json!({ "asks": [{ "kind": "m8a.large", "spot": true, "said": "started", "zone": "us-east-1a", "pools": 0 }] });
+        assert_eq!(asks_said(&one), "spot m8a.large in us-east-1a");
+        // A price of nothing is not said.
+        let over = serde_json::json!({ "machine_type": "m8a.large", "asks": [{ "kind": "m7a.large", "zone": "us-east-1b", "spot": true, "said": "InsufficientInstanceCapacity", "usd": 0.0 }] });
+        assert_eq!(passed_over(&over), ["m7a.large in us-east-1b"]);
+        // A start heard at no time is none; a step a day long or more is left out, one a moment shorter said.
+        assert!(job_start(&serde_json::json!({ "at_ms": 0, "started_ms": 5 })).is_null());
+        let q = 1_790_000_000_000u64;
+        let steps = |heard: u64| job_start(&serde_json::json!({ "at_ms": heard, "queued_ms": q, "started_ms": heard + 1 }))["steps"].as_array().map_or(0, Vec::len);
+        assert_eq!((steps(q + 86_400_000), steps(q + 86_399_999)), (0, 1));
+        // The first choice as dear as what was got is not said as a cheaper one; a price of nothing not said at all.
+        let machine = |first: f64, got: f64| { let (a, b, c) = aws_machine(&serde_json::json!({ "cloud": "aws", "machine_type": "m8a.large", "cpu": 2, "asks": [
+            { "kind": "m7a.large", "zone": "us-east-1a", "spot": true, "said": "InsufficientInstanceCapacity", "usd": first },
+            { "kind": "m8a.large", "zone": "us-east-1b", "spot": true, "said": "started", "usd": got }] })).unwrap(); format!("{a} {b} {c}") };
+        assert!(!machine(0.03, 0.03).contains("its first choice") && machine(0.02, 0.03).contains("its first choice"), "{}", machine(0.03, 0.03));
+        assert!(!machine(0.02, 0.0).contains("$0.0000 an hour"), "{}", machine(0.02, 0.0));
+        // Usage: a wait of a minute; as much spent as the code host would have charged, or nothing at all.
+        let figures = |usd: f64, host: f64| plain(&usage_figures(&serde_json::json!({ "jobs": 1, "usd": usd, "host_usd": host, "wait_median_ms": 60_000, "steps": [] }), "day", &[]));
+        assert!(figures(2.0, 2.0).contains("1 min") && !figures(2.0, 2.0).contains("saved") && figures(1.0, 2.0).contains("saved"), "{}", figures(2.0, 2.0));
+        assert!(!figures(0.0, 0.0).contains("GitHub: "), "{}", figures(0.0, 0.0));
+        // Spent where the code host's would have cost nothing: compared all the same; nothing on either side: what it
+        // will say.
+        assert!(figures(1.0, 0.0).contains("Against GitHub's own runners") && !figures(1.0, 0.0).contains("Beside what"), "{}", figures(1.0, 0.0));
+        assert!(figures(0.0, 0.0).contains("Beside what GitHub would charge") && figures(0.0, 1.0).contains("saved"), "{}", figures(0.0, 0.0));
+        // Machine minutes: none, a fraction under a hundred, whole ones, and hours from 6,000 on.
+        let minutes = |m: f64, said: &str, caption: &str| usage_figures(&serde_json::json!({ "jobs": 1, "machine_minutes": m, "steps": [] }), "day", &[])
+            .contains(&format!(r#"<div class="kpi-num">{said}</div><div class="kpi-cap">{caption}</div>"#));
+        assert!(minutes(0.0, "0 min", "machine minutes") && minutes(50.0, "50.0 min", "machine minutes") && minutes(150.0, "150 min", "machine minutes")
+            && minutes(7_000.0, "117 h", "machine hours") && minutes(5_999.0, "5999 min", "machine minutes"));
+        // With jobs, the figures are no empty ones.
+        let raw = |jobs: u64| usage_figures(&serde_json::json!({ "jobs": jobs, "steps": [] }), "day", &[]);
+        assert!(raw(0).contains("kpi is-empty") && !raw(1).contains("is-empty"));
+        // A run's state in words, on its row and its page alike; GitLab's run with GitLab's mark.
+        for (status, said) in [("passed", ("good", "Passed")), ("failed", ("bad", "Failed")), ("cancelled", ("", "Cancelled")), ("running", ("accent", "Running")), ("done", ("good", "Done"))] {
+            assert_eq!(run_state(&serde_json::json!({ "status": status })), said);
+        }
+        let row = |host: &str| run_table(&[serde_json::json!({ "id": 1, "repo": "acme/app", "host": host, "status": "passed", "jobs": 1, "job_ids": [1] })]);
+        assert!(row("gitlab").contains(&logo("gitlab", 14)) && !row("gitlab").contains(&logo("github", 14)) && row("github").contains(&logo("github", 14)));
+        // A record's time.
+        assert_eq!((time_ms(&serde_json::json!("2026-11-29T14:00:00Z")), time_ms(&serde_json::json!(null))), (1_795_960_800_000, 0));
+        // Overview: a job that failed is counted in its hour.
+        let v = seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "jobs": [] }));
+        let at = now_ms() - 3_600_000;
+        let done = serde_json::json!({ "job_id": 1, "run_id": 1, "repo": "acme/web", "state": "done", "at_ms": at, "started_ms": at + 60_000, "ended_ms": at + 120_000, "cpu": 2, "cloud": "aws", "machine_id": "i-1", "usd_per_hour": 0.5 });
+        let failed = serde_json::json!({ "job_id": 2, "run_id": 1, "repo": "acme/web", "state": "failed", "at_ms": at, "started_ms": at + 60_000, "ended_ms": at + 120_000, "cpu": 2, "cloud": "aws" });
+        assert!(overview_cards(&v, &[done, failed], "day").contains("1 did not"));
+    }
 
     fn aws_plane(id: &str, url: &str) -> Plane { Plane::Aws { account_id: "123456789012".into(), region: "us-east-1".into(), url: url.into(), plane_id: id.into(), label: "superci".into() } }
     fn cf_plane(id: &str, url: &str) -> Plane { Plane::Cloudflare { account_id: "a1".into(), account_name: "Acme".into(), script: "superci".into(), url: url.into(), plane_id: id.into(), label: "superci".into() } }
@@ -9937,7 +11095,7 @@ mod rest_tests {
         // A key listed without its name or its end is none.
         assert_eq!(read_keys(&serde_json::json!({ "read_keys": [{ "until_ms": 1 }, { "name": "AGENT" }, { "name": "CI", "until_ms": 2 }] })), [("CI".to_string(), 2)]);
         // A job cancelled while its machine came up is cancelled.
-        for state in ["cancelled", "orphan"] { assert_eq!(job_words(&serde_json::json!({ "state": state }))["state"], "cancelled") }
+        for state in ["cancelled", "orphan"] { assert_eq!(job_words(&serde_json::json!({ "state": state }))["status"], "cancelled") }
         assert_eq!(plain_reason(&serde_json::json!({ "state": "waiting" })), "Waiting for a free runner");
         // GitLab's own, alone, is what runners are best near.
         let gitlab_only = PlaneView { plane: aws_plane("p1", NOWHERE), online: true, github: false, installed: false, aws: false, runners: false, gitlab: true, moved_to: None, standby: false, version: None,
@@ -10017,7 +11175,7 @@ mod rest_tests {
     fn a_control_plane_known_only_from_afar_is_changed_nowhere() {
         // Its settings are written nowhere: by the dashboard, or in the background.
         let seen = seen_plane("p3", NOWHERE);
-        let writer = Writer { cf: None, aws: None, modal: None, own: Own::default() };
+        let writer = Writer { cf: None, aws: None, modal: None, modals: vec![], aws_all: vec![], own: Own::default() };
         assert_eq!(writer.put(&seen, "NAME", "x").unwrap_err(), "Sign in where this control plane runs first.");
         assert_eq!(writer.drop(&seen, "NAME").unwrap_err(), "Sign in where this control plane runs first.");
         assert!(writer.names(&seen).is_empty() && writer.names(&modal_plane("p2", NOWHERE)).is_empty() && writer.names(&cf_plane("p1", NOWHERE)).is_empty());
@@ -10047,6 +11205,13 @@ mod rest_tests {
         assert_eq!(send(&mut d, "/plane/delete", &[("plane", "p4")]).err().as_deref(), Some("Sign in with AWS first."));
         d.modal = Some(modal_session("globex"));
         assert!(send(&mut d, "/plane/delete", &[("plane", "p2")]).unwrap_err().contains("the Modal workspace acme"));
+        // Signed in to its workspace too (`superci login modal --add`), as after a move between workspaces: deleted
+        // with that sign-in (Modal is not reached here, so it stops there), not refused.
+        d.modal_others = vec![modal_session("acme")];
+        crate::aws::clouds::with(&crate::aws::clouds::closed(), || {
+            let said = send(&mut d, "/plane/delete", &[("plane", "p2")]).err().unwrap_or_default();
+            assert!(!said.contains("the Modal workspace acme") && !said.contains("Sign in with Modal first"), "{said}");
+        });
     }
 
     #[test]
@@ -10067,6 +11232,83 @@ mod rest_tests {
         // With its own: a control plane that cannot let GitHub go yet is not deleted.
         d.modal = Some(modal_session("acme"));
         assert!(send(&mut d, "/plane/leave", &[("confirm", "superci")]).unwrap_err().starts_with("GitHub and GitLab could not be let go of yet"));
+    }
+
+    #[test]
+    fn updating_a_control_plane_of_another_account_leaves_the_one_in_hand() {
+        // (Neither answers: the update stops there, after taking the control plane it is for.)
+        let mut d = Dashboard::new();
+        let aws = |id: &str, account: &str| Plane::Aws { account_id: account.into(), region: "us-east-1".into(), url: NOWHERE.into(), plane_id: id.into(), label: "superci".into() };
+        let modal = |id: &str, workspace: &str| Plane::Modal { workspace: workspace.into(), url: NOWHERE.into(), plane_id: id.into(), label: "superci".into() };
+        d.planes = vec![aws("p0", "111111111111"), aws("p1", "222222222222"), modal("p2", "acme"), modal("p3", "globex")];
+        (d.aws, d.aws_others) = (Some(aws::Session::for_test("111111111111")), vec![aws::Session::for_test("222222222222")]);
+        (d.modal, d.modal_others) = (Some(modal_session("acme")), vec![modal_session("globex")]);
+        for id in ["p1", "p3"] {
+            let r = send(&mut d, "/plane/update", &[("plane", id)]).unwrap();
+            assert_eq!(r.status, 503, "{id}: {}", words_of(&r));
+            assert_eq!((d.selected, d.aws.as_ref().map(|a| a.account_id.as_str()), d.modal.as_ref().map(|m| m.workspace.as_str())), (0, Some("111111111111"), Some("acme")), "{id}");
+        }
+        // One found in a signed-in account but not kept here: that one is updated (it does not answer: stopped there),
+        // never the one in use.
+        d.found = vec![aws("p4", "111111111111")];
+        let r = send(&mut d, "/plane/update", &[("plane", "p4")]).unwrap();
+        assert_eq!((r.status, d.selected), (503, 0), "{}", words_of(&r));
+    }
+
+    #[test]
+    fn a_move_to_a_control_plane_in_an_aws_account_not_signed_in_to_stops_before_anything_moves() {
+        let mut d = Dashboard::new();
+        let aws = |id: &str, account: &str, url: &str| Plane::Aws { account_id: account.into(), region: "us-east-1".into(), url: url.into(), plane_id: id.into(), label: "superci".into() };
+        // (Both answer; the new one serves nothing yet, so it takes a move. The one in use is in Cloudflare, with
+        // nothing of AWS's to bring: only the new one's account needs AWS's sign-in, and there is none.)
+        let (from, to) = (plane_answering(serde_json::json!({ "jobs": [] })), plane_answering(serde_json::json!({ "jobs": [] })));
+        let cf = Plane::Cloudflare { account_id: "a".into(), account_name: "Acme".into(), script: "superci".into(), url: from, plane_id: "p0".into(), label: "superci".into() };
+        d.planes = vec![cf, aws("p1", "222222222222", &to)];
+        d.cf = Some(cloudflare::Session::from_token("test"));
+        let said = send(&mut d, "/plane/move", &[("plane", "p1")]).err().unwrap_or_default();
+        assert!(said.contains("Sign in with AWS"), "{said}");
+        assert!(lock(&d.moving).is_none(), "nothing moved");
+    }
+
+    #[test]
+    fn a_sign_in_ended_beside_others_is_kept_and_said_by_its_account_until_signed_in_again() {
+        let dir = std::env::temp_dir().join(format!("superci-ended-in-{}", random_token(6)));
+        let store = Store::at(&dir);
+        let mut d = Dashboard::new();
+        d.store = Some(store.clone());
+        // (Its credentials good for long: nothing is renewed, and AWS is not reached.)
+        (d.aws, d.modal, d.modal_others) = (Some(aws::Session::for_test_until("111111111111", u64::MAX)), Some(modal_session("acme")), vec![]);
+        d.planes = vec![aws_plane("p0", NOWHERE)];
+        d.aws_account_ended("222222222222");
+        d.modal_workspace_ended("globex");
+        d.aws_account_ended("222222222222");
+        assert_eq!((d.aws_ended_in.clone(), d.modal_ended_in.clone()), (vec!["222222222222".to_string()], vec!["globex".to_string()]));
+        let notes = d.ended_notes();
+        assert!(notes.contains(&aws_ended_in("222222222222")) && notes.contains(&modal_ended_in("globex")), "{notes:?}");
+        let page = d.others_ended_notice();
+        assert!(page.contains("Your AWS sign-in to account 222222222222 has ended") && page.contains("Modal no longer accepts your sign-in to the workspace globex"), "{page}");
+        // A change there says it by its name; the first's own are changed as before.
+        let p = |account: &str| Plane::Aws { account_id: account.into(), region: "us-east-1".into(), url: NOWHERE.into(), plane_id: "x".into(), label: "superci".into() };
+        assert_eq!(d.own().check(&p("222222222222")).unwrap_err(), format!("{} Nothing has changed.", aws_ended_in("222222222222")));
+        assert!(d.own().check(&p("111111111111")).is_ok() && d.own().check(&p("333333333333")).unwrap_err().contains("SuperCI is signed in to 111111111111"));
+        assert_eq!(d.aws_creds_of("222222222222").unwrap_err(), aws_ended_in("222222222222"));
+        assert_eq!(d.modal_session_of("globex").err(), Some(modal_ended_in("globex")));
+        assert_eq!(d.modal_needed("initech"), "Sign in with Modal to the workspace initech first: `superci login modal --add`.");
+        // Kept, and said by the next process.
+        d.keep();
+        let again = Dashboard::signed_in(Some(store.clone()));
+        assert_eq!((again.aws_ended_in.clone(), again.modal_ended_in.clone()), (vec!["222222222222".to_string()], vec!["globex".to_string()]));
+        // Signed in to again: not ended any more.
+        let mut again = again;
+        again.add_account(aws::Session::for_test_until("222222222222", u64::MAX));
+        again.came_modal(modal_session("globex"));
+        assert!(again.aws_ended_in.is_empty() && again.modal_ended_in.is_empty() && again.ended_notes().is_empty());
+        // With no other sign-in of its cloud left, it is said as before, as one.
+        let mut alone = Dashboard::new();
+        alone.modal_workspace_ended("acme");
+        alone.modal_ended = true;
+        assert_eq!(alone.ended_notes(), ["Modal no longer accepts the sign-in: what is in Modal was not looked at. `superci login modal` signs in again."]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10271,6 +11513,116 @@ mod rest_tests {
     }
 
     #[test]
+    fn adding_a_gcp_launcher_keeps_a_launcher_added_meanwhile() {
+        use superci_core::settings::{Change, apply};
+        let gcp = serving(|_, _, _| (200, r#"{"agent":"gcp"}"#));
+        let state = Arc::new(Mutex::new(serde_json::json!({ "settings": true, "launchers": [
+            { "cloud": "modal", "url": "https://modal.example" }
+        ] })));
+        let held = state.clone();
+        let plane = serving(move |method, path, body| match (method, path) {
+            ("GET", "/health") => (200, serde_json::json!({ "ok": true, "version": DASHBOARD_VERSION }).to_string()),
+            ("GET", "/status") => (200, lock(&held).to_string()),
+            ("POST", "/settings") => {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                let changes: Vec<Change> = serde_json::from_value(body["changes"].clone()).unwrap();
+                let mut current = lock(&held);
+                current["launchers"].as_array_mut().unwrap().push(serde_json::json!({ "cloud": "cloudflare", "url": "https://cf.example" }));
+                *current = apply(&current, &changes).unwrap();
+                (200, "{}".to_string())
+            }
+            _ => (500, r#"{"error":"unexpected request"}"#.into()),
+        });
+        let mut d = Dashboard::new();
+        d.planes = vec![modal_plane("p2", &plane)];
+        assert_eq!(send(&mut d, "/runners/gcp", &[("url", &gcp)]).unwrap().status, 303);
+        let current = lock(&state);
+        let urls: HashMap<&str, &str> = current["launchers"].as_array().unwrap().iter()
+            .map(|a| (a["cloud"].as_str().unwrap(), a["url"].as_str().unwrap())).collect();
+        assert_eq!(urls, HashMap::from([("modal", "https://modal.example"), ("cloudflare", "https://cf.example"), ("gcp", gcp.as_str())]));
+    }
+
+    #[test]
+    fn an_image_of_ones_own_is_checked_before_it_is_written_and_needs_a_control_plane_that_keeps_it() {
+        let add = |d: &mut Dashboard, name: &str, reference: &str, secret: &str| send(d, "/routing", &[("action", "image_add"), ("name", name), ("reference", reference), ("modal_secret", secret)]);
+        // A control plane from before images of one's own would drop it unsaid.
+        let mut d = modal_answering(serde_json::json!({ "routing": {} }));
+        let r = add(&mut d, "rust-ci", "ghcr.io/acme/ci:1", "").unwrap();
+        assert!(r.status == 409 && words_of(&r).contains("Images of your own need a newer control plane"), "{}", words_of(&r));
+        let mut d = modal_answering(serde_json::json!({ "routing": {}, "runner_images": true }));
+        for (name, reference, secret, says) in [("Rust", "ghcr.io/acme/ci:1", "", "Check the image's name"), ("ubuntu-ci", "ghcr.io/acme/ci:1", "", "begins with ubuntu"),
+            ("rust-ci", "", "", "Check the image's address"), ("rust-ci", "ghcr.io/acme/ci:1 --privileged", "", "Check the image's address"), ("rust-ci", "https://ghcr.io/acme/ci", "", "Check the image's address"),
+            ("rust-ci", "ghcr.io/acme/ci:1", "a secret", "Check the Modal Secret's name")] {
+            let r = add(&mut d, name, reference, secret).unwrap();
+            assert!(r.status == 400 && words_of(&r).contains(says), "{name} {reference}: {}", words_of(&r));
+        }
+        // What can be taken stops at writing it, without a sign-in to Modal.
+        for (reference, secret) in [("ghcr.io/acme/ci:1", ""), ("ghcr.io/acme/ci@sha256:0f1e", "ghcr-read"), ("acme/node-ci:22", "")] {
+            assert_eq!(add(&mut d, "rust-ci", reference, secret).err().as_deref(), Some("Sign in with Modal first."), "{reference}");
+        }
+        let mut d = modal_answering(serde_json::json!({ "routing": { "images": { "rust-ci": { "reference": "ghcr.io/acme/ci:1" } } }, "runner_images": true }));
+        assert_eq!(send(&mut d, "/routing", &[("action", "image_remove"), ("name", "rust-ci")]).err().as_deref(), Some("Sign in with Modal first."));
+    }
+
+    /// Modal's Functions, a row of their own: only on a control plane that keeps them, deployed in that workspace before
+    /// the row goes on (and again before an image is added), not taken out by a deploy, removed only with their runner.
+    #[test]
+    fn modals_functions_are_a_row_checked_and_deployed_before_it_goes_on() {
+        let put_back = |d: &mut Dashboard, cloud: &str| send(d, "/routing", &[("action", "put_back"), ("cloud", cloud), ("current", cloud)]);
+        let mut d = modal_answering(serde_json::json!({ "routing": {} }));
+        let r = put_back(&mut d, "modal-functions").unwrap();
+        assert!(r.status == 409 && words_of(&r).contains("Modal's Functions need a newer control plane"), "{}", words_of(&r));
+        let further = serde_json::json!({ "accounts": [{ "name": "modal-initech", "provider": "modal", "cloud_id": "initech" }], "runners": [{ "name": "modal-initech", "account": "modal-initech" }, { "name": "modal-initech-functions", "account": "modal-initech", "function": true }],
+            "launchers": [{ "cloud": "modal-initech", "url": "https://initech--superci-runners-p2.modal.run" }, { "cloud": "modal", "url": "https://acme--superci-runners-p2.modal.run" }] });
+        let with = |more: serde_json::Value| { let mut status = further.clone(); more.as_object().unwrap().iter().for_each(|(k, v)| status[k] = v.clone()); status };
+        let mut d = modal_answering(with(serde_json::json!({ "routing": {}, "function_mode": true })));
+        // Its Functions first, with that workspace's sign-in, whichever way the row goes on.
+        assert_eq!(put_back(&mut d, "modal-initech-functions").err().as_deref(), Some("Sign in with Modal to the workspace initech first: `superci login modal --add`."));
+        assert_eq!(put_back(&mut d, "modal-functions").err().as_deref(), Some("Sign in with Modal to the workspace acme first: `superci login modal --add`."));
+        let r = send(&mut d, "/routing", &[("action", "order"), ("cloud_0", "modal-functions"), ("cloud_1", "modal")]);
+        assert_eq!(r.err().as_deref(), Some("Sign in with Modal to the workspace acme first: `superci login modal --add`."));
+        // Taken out, or on already: straight to the one write.
+        let on = || with(serde_json::json!({ "routing": { "order": [{ "cloud": "modal-initech-functions" }, { "cloud": "modal" }] }, "function_mode": true }));
+        let mut d = modal_answering(on());
+        assert_eq!(send(&mut d, "/routing", &[("action", "take_out"), ("cloud", "modal-initech-functions")]).err().as_deref(), Some("Sign in with Modal first."));
+        let mut d = modal_answering(on());
+        assert_eq!(send(&mut d, "/routing", &[("action", "pool"), ("cloud", "modal-initech-functions"), ("max", "2")]).err().as_deref(), Some("Sign in with Modal first."));
+        // An image added while the row is on: its Function there first.
+        let mut d = modal_answering(with(serde_json::json!({ "routing": { "order": [{ "cloud": "modal-initech-functions" }] }, "runner_images": true, "function_mode": true })));
+        let r = send(&mut d, "/routing", &[("action", "image_add"), ("name", "rust-ci"), ("reference", "ghcr.io/acme/ci:1"), ("modal_secret", "")]);
+        assert_eq!(r.err().as_deref(), Some("Sign in with Modal to the workspace initech first: `superci login modal --add`."));
+        // Its own sandboxes switched on again, with the row on: its Functions first.
+        let own = serde_json::json!({ "routing": { "order": [{ "cloud": "modal-functions" }] }, "function_mode": true });
+        let mut d = modal_answering(own);
+        assert!(send(&mut d, "/runners/modal-own", &[]).is_err_and(|e| e.contains("Sign in with Modal to the workspace")));
+        // Its row goes with its runner.
+        let mut d = modal_answering(on());
+        let r = send(&mut d, "/runners/remove", &[("cloud", "modal-initech-functions")]).unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("modal-initech-functions goes with modal-initech"), "{}", words_of(&r));
+    }
+
+    #[test]
+    fn an_image_changes_in_place_only_when_the_control_plane_has_it_by_that_name() {
+        let update = |d: &mut Dashboard, fields: &[(&str, &str)]| send(d, "/routing", &[&[("action", "image_update")][..], fields].concat());
+        let mut d = modal_answering(serde_json::json!({ "routing": { "images": { "rust-ci": { "reference": "ghcr.io/acme/ci:1", "modal_secret": "ghcr-read" } } }, "runner_images": true }));
+        // A name it does not have: refused, saying how to add it; nothing written.
+        let r = update(&mut d, &[("name", "gone"), ("reference", "ghcr.io/acme/ci:2")]).unwrap();
+        assert!(r.status == 404 && words_of(&r).contains("There is no image gone here (`superci runner_images list`)"), "{}", words_of(&r));
+        // What it says is checked as a new one's is; what it leaves out is kept, so it is checked too.
+        for (fields, says) in [(&[("name", "rust-ci"), ("reference", "https://ghcr.io/acme/ci")][..], "Check the image's address"), (&[("name", "rust-ci"), ("modal_secret", "a secret")], "Check the Modal Secret's name")] {
+            let r = update(&mut d, fields).unwrap();
+            assert!(r.status == 400 && words_of(&r).contains(says), "{fields:?}: {}", words_of(&r));
+        }
+        // A new tag, a Secret taken off (empty), or both: each goes as far as the one write, without a sign-in to Modal.
+        for fields in [&[("name", "rust-ci"), ("reference", "ghcr.io/acme/ci:2")][..], &[("name", "rust-ci"), ("modal_secret", "")], &[("name", "rust-ci"), ("reference", "ghcr.io/acme/ci@sha256:0f1e"), ("modal_secret", "ghcr-other")]] {
+            assert_eq!(update(&mut d, fields).err().as_deref(), Some("Sign in with Modal first."), "{fields:?}");
+        }
+        // A control plane from before images of one's own has none to change.
+        let mut d = modal_answering(serde_json::json!({ "routing": {} }));
+        assert_eq!(update(&mut d, &[("name", "rust-ci"), ("reference", "ghcr.io/acme/ci:2")]).unwrap().status, 409);
+    }
+
+    #[test]
     fn the_kept_control_plane_is_read_with_its_key_also_when_it_is_listed_no_more() {
         let url = plane_answering(serde_json::json!({ "jobs": [] }));
         let mut d = Dashboard::new();
@@ -10340,7 +11692,7 @@ mod rest_tests {
         // Networks: a region with nothing after it.
         assert!(given_networks("us-east-1").unwrap_err().contains("name at least one subnet and one security group"));
         // Jobs before there is a control plane, and a week or a month with none.
-        assert!(plain(&jobs_card(None, 5)).contains("Once setup is done"));
+        assert!(plain(&jobs_card(None, 5, "")).contains("Once setup is done"));
         let v = seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "jobs": [], "usage": { "day": { "jobs": 0 }, "week": { "jobs": 0 }, "month": { "jobs": 0 } } }));
         let long_ago = [serde_json::json!({ "job_id": 1, "run_id": 1, "repo": "acme/web", "state": "done", "at_ms": 1 })];
         assert!(plain(&overview_cards(&v, &long_ago, "week")).contains("No jobs in the last 7 days") && plain(&overview_cards(&v, &long_ago, "month")).contains("No jobs in the last 30 days"));
@@ -10420,10 +11772,36 @@ mod rest_tests {
     }
 
     #[test]
+    fn the_control_planes_read_a_moment_ago_are_shown_again_only_when_nothing_would_change_them() {
+        let none = Asking { modal: false, quotas: false, look: false, github: false };
+        let (at, kept) = (1_000, views_kept_ms());
+        assert!(kept_views_do(true, false, &none, at + 1, at));
+        // Each alone sends the page to read them anew.
+        assert!(!kept_views_do(false, false, &none, at + 1, at), "others than those read");
+        assert!(!kept_views_do(true, true, &none, at + 1, at), "one restarting for an update");
+        for asking in [Asking { modal: true, ..none }, Asking { quotas: true, ..none }, Asking { look: true, ..none }, Asking { github: true, ..none }] {
+            assert!(!kept_views_do(true, false, &asking, at + 1, at), "{}{}{}{}", asking.modal, asking.quotas, asking.look, asking.github);
+        }
+        assert!(!kept_views_do(true, false, &none, at + kept, at), "read too long ago");
+    }
+
+    #[test]
+    fn the_control_planes_shown_again_are_read_anew_beside_the_page_once_three_seconds_old_and_one_reading_at_a_time() {
+        let at = 1_000;
+        assert!(kept_views_are_read_again(at + 3_001, at, false));
+        assert!(!kept_views_are_read_again(at + 3_000, at, false), "read a moment ago");
+        assert!(!kept_views_are_read_again(at + 3_001, at, true), "a reading on its way");
+    }
+
+    #[test]
     fn a_places_budget_and_a_repository_without_its_name_are_shown() {
         let v = PlaneView { aws: true, ..seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "routing": { "order": [{ "cloud": "aws", "monthly_usd": 50.0, "max_jobs": 4 }] } })) };
-        let card = pools_card(&v, &HashMap::new(), None, None, None);
+        let card = pools_card(&v, &HashMap::new(), None, &HashMap::new(), None);
         assert!(card.contains(r#"name="usd" min="1" step="1" placeholder="No limit" value="50""#) && card.contains("4 at once"), "{card}");
+        // A provider with no number set says the 20 it runs at once, on its row and in its settings: never "No limit".
+        let v = PlaneView { aws: true, ..seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "routing": { "order": [{ "cloud": "aws" }] } })) };
+        let card = pools_card(&v, &HashMap::new(), None, &HashMap::new(), None);
+        assert!(card.contains(r#"name="max" min="1" max="999" placeholder="20">"#) && card.contains("Left empty: 20.") && card.contains("20 at once"), "{card}");
         let cache = plain(&cache_card(&v, Some(&serde_json::json!({ "now_ms": 1, "repos": [{ "id": "gh123", "entries": 1, "bytes": 10, "used_ms": 1 }] }))));
         assert!(cache.contains("Repository 123"), "{cache}");
     }
@@ -10487,13 +11865,50 @@ mod rest_tests {
         let mut d = Dashboard::new();
         d.aws = Some(aws::Session::for_test_until("111111111111", u64::MAX));
         let look = aws::Look { regions: REGIONS.iter().map(|r| (r.to_string(), aws::Answer::Allowed)).collect(), asked_in: Some("us-east-1".into()), spot: Some(aws::Answer::Allowed), on_demand: Some(aws::Answer::Allowed),
-            spot_cpus: Some(96), on_demand_cpus: Some(64), images: vec![], organization_id: None, management_account: None };
+            spot_cpus: Some(96), on_demand_cpus: Some(64), images: vec![], organization_id: None, management_account: None, not_enabled: vec![] };
         d.aws_looks.insert("111111111111".into(), (now_ms(), look));
         let status = serde_json::json!({ "aws": { "account_id": "111111111111", "region": "us-east-1", "connected": true }, "aws_regions": ["us-east-1", "us-east-2", "us-west-2"],
             "routing": { "order": [{ "cloud": "aws", "regions": ["us-east-1", "us-east-2", "us-west-2"] }, { "cloud": "aws-on-demand", "regions": ["us-east-2", "us-west-2"] }] } });
         let v = PlaneView { aws: true, ..seen_as(Plane::Aws { account_id: "111111111111".into(), region: "us-east-1".into(), url: NOWHERE.into(), plane_id: "p0".into(), label: "superci".into() }, status) };
         let section = plain(&d.aws_account_section_for(Some(&v)));
         assert!(section.contains("Spot when cheaper · on-demand first") && section.contains("Spot when cheaper · on-demand when Ohio has none"), "{section}");
+    }
+
+    /// Kinds of runner image jobs asked for where a region had none: said in the account's own section with Copy, by
+    /// that account's id (the first's, and a further one's that is not this one's); none from a status without them.
+    #[test]
+    fn images_jobs_asked_for_are_offered_to_copy_in_by_their_own_account() {
+        let mut d = Dashboard::new();
+        d.aws = Some(aws::Session::for_test_until("111111111111", u64::MAX));
+        let look = aws::Look { regions: REGIONS.iter().map(|r| (r.to_string(), aws::Answer::Allowed)).collect(), asked_in: Some("us-east-1".into()), spot: Some(aws::Answer::Allowed), on_demand: Some(aws::Answer::Allowed),
+            spot_cpus: Some(96), on_demand_cpus: Some(64), images: vec![], organization_id: None, management_account: None, not_enabled: vec![] };
+        d.aws_looks.insert("111111111111".into(), (now_ms(), look));
+        let status = serde_json::json!({ "aws": { "account_id": "111111111111", "region": "us-east-1", "connected": true }, "aws_further": [{ "name": "acme", "account_id": "222222222222" }],
+            "images_asked": [{ "account": "aws", "region": "eu-north-1", "kind": "ubuntu26-full-arm64", "first_ms": 1, "last_ms": now_ms() - 7_200_000 },
+                { "account": "acme", "region": "eu-west-3", "kind": "windows25-full-x64", "first_ms": 1, "last_ms": 1 }, { "account": "gone", "region": "eu-west-3", "kind": "x", "last_ms": 1 },
+                { "region": "eu-west-3", "kind": "x", "last_ms": 1 }, { "account": "aws", "kind": "x", "last_ms": 1 }, { "account": "aws", "region": "eu-west-3", "last_ms": 1 }, { "account": "aws", "region": "eu-west-3", "kind": "x" }] });
+        let v = PlaneView { aws: true, ..seen_as(Plane::Aws { account_id: "111111111111".into(), region: "us-east-1".into(), url: NOWHERE.into(), plane_id: "p0".into(), label: "superci".into() }, status) };
+        assert_eq!(v.images_asked().iter().map(|(a, r, k, _)| format!("{a} {r} {k}")).collect::<Vec<_>>(), ["111111111111 eu-north-1 ubuntu26-full-arm64", "222222222222 eu-west-3 windows25-full-x64"]);
+        let section = d.aws_account_section_for(Some(&v));
+        assert!(section.contains("<dt>Image asked for</dt><dd>ubuntu26-full-arm64 in Stockholm<small>Jobs asked for it there (the last 2h ago) and ran elsewhere or waited") && section.contains(r#"<input type="hidden" name="kind" value="ubuntu26-full-arm64"><input type="hidden" name="next"><button class="button secondary sm">Copy into Stockholm</button>"#)
+            && !section.contains("windows25"), "{section}");
+        assert!(PlaneView { status: None, ..v.clone() }.images_asked().is_empty());
+    }
+
+    /// A spot row says what its account's jobs are kept off for now, for machines AWS took back (its regions, else its
+    /// pools, or spot everywhere from notes of before), and nothing of another account's.
+    #[test]
+    fn a_spot_row_says_what_its_jobs_are_kept_off_for_now() {
+        let row = |out: serde_json::Value| pool_text(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "spot_passed_over": out })), &Pool::of("aws")).2;
+        let pool = |account: &str| serde_json::json!({ "account": account, "region": "us-east-2", "type": "c8a.xlarge", "zone": "us-east-2a" });
+        assert!(!row(serde_json::json!({ "everywhere": false, "regions": [], "pools": [pool("acme")] })).contains("for now"));
+        // (A pool said without its type or zone is none to say.)
+        let partial = [serde_json::json!({ "account": "aws", "region": "us-east-2", "zone": "us-east-2b" }), serde_json::json!({ "account": "aws", "region": "us-east-2", "type": "m8a.xlarge" })];
+        assert!(row(serde_json::json!({ "everywhere": false, "regions": [], "pools": [pool("aws"), partial[0], partial[1]] })).ends_with(" · for now asked last: c8a.xlarge in us-east-2a (AWS took one back)"));
+        assert!(row(serde_json::json!({ "everywhere": false, "regions": [{ "account": "aws", "region": "us-east-2" }], "pools": [pool("aws")] })).ends_with(" · for now kept out of Ohio: AWS took back spot machines of two kinds there"));
+        assert!(row(serde_json::json!({ "everywhere": true, "regions": [], "pools": [] })).ends_with(" · for now passed over: AWS took back two spot machines within 15 minutes"));
+        // (A control plane from before says none.)
+        assert!(!pool_text(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({})), &Pool::of("aws")).2.contains("for now"));
     }
 
     #[test]
@@ -10515,13 +11930,22 @@ mod rest_tests {
         // A disk at a speed of its own; a week's usage with none.
         let card = plain(&machines_card(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "machine": { "disk_mibs": 500 } }))).0);
         assert!(card.contains("500 MiB/s disk"), "{card}");
+        // Held to a region the control plane no longer says it is in: still a choice in its dialog, where it is set.
+        let card = machines_card(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "aws_regions": ["us-east-1", "xx-new-1"], "machine": { "region": "eu-west-1" }, "region_label": true }))).0;
+        // (A region SuperCI has no name for, one AWS opened since: its id, once.)
+        assert!(card.contains(r#"<option value="xx-new-1">xx-new-1</option>"#) && card.contains(r#"<option value="us-east-1">US East (N. Virginia) (us-east-1)</option>"#), "{card}");
+        assert!(card.contains(r#"<option value="us-east-1""#) && card.contains(r#"<option value="eu-west-1" selected>"#), "{card}");
+        // A control plane from before `region=` (it would drop the region unsaid): no region to choose, in the dialog or
+        // the picker.
+        let (card, picker) = machines_card(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "aws_regions": ["us-east-1"] })));
+        assert!(!card.contains(r#"name="region""#) && !picker.contains(r#"name="region""#) && card.contains(r#"name="cpu""#), "{card}");
         let v = seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "jobs": [], "usage": { "day": { "jobs": 0 } } }));
         assert!(plain(&overview_cards(&v, &[serde_json::json!({ "job_id": 1, "run_id": 1, "repo": "acme/web", "state": "done", "at_ms": 1 })], "day")).contains("No jobs in the last 24 hours"));
         // Docker's images kept, and Cloudflare's place where its location is not said.
         let v = PlaneView { aws: true, ..seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "routing": {} })) };
         assert!(plain(&cache_card(&v, Some(&serde_json::json!({ "now_ms": 1, "repos": [], "images": { "layers": 3, "bytes": 2_000_000 } })))).contains("3 layers kept now (2.0 MB)."));
         let v = seen_as(cf_plane("p1", NOWHERE), serde_json::json!({ "cloudflare_location": null, "containers": true, "routing": { "order": [{ "cloud": "cloudflare" }] } }));
-        assert!(pools_card(&v, &HashMap::new(), None, None, None).contains(r#"<option value="enam" selected>"#));
+        assert!(pools_card(&v, &HashMap::new(), None, &HashMap::new(), None).contains(r#"<option value="enam" selected>"#));
         // What GitHub's App asks for anew of a control plane from before versions were said.
         let first = PlaneView { version: Some("0.0.1".into()), ..seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "gitlab": { "url": "https://gitlab.com" } })) };
         assert!(new_needs(&first, &[]).iter().any(|(cloud, _)| *cloud == "gitlab"));
@@ -10554,10 +11978,323 @@ mod rest_tests {
         assert!(d.current().unwrap().is_some_and(|v| !v.online));
     }
 
+    /// `superci login modal --add`: another Modal workspace goes beside those signed in to, is kept with them, and the
+    /// one in hand follows the control plane in use. By #6, Taras Kornichuk.
     #[test]
-    fn a_rule_replaces_the_one_for_its_repository_and_a_place_not_in_the_order_is_none_to_take_out() {
-        let mut d = modal_answering(serde_json::json!({ "routing": { "rules": [{ "repo": "acme/web", "cloud": "aws" }], "order": [{ "cloud": "aws" }] } }));
-        assert_eq!(send(&mut d, "/routing", &[("action", "add"), ("repo", "acme/web"), ("cloud", "modal")]).err().as_deref(), Some("Sign in with Modal first."));
+    fn modal_workspaces_are_kept_beside_each_other_and_the_control_planes_is_in_hand() {
+        let f = Folder::new("modal-more");
+        let store = Store::at(f.0.join("workspaces/default"));
+        let mut d = Dashboard::signed_in(Some(store.clone()));
+        d.modal = Some(modal_session("acme"));
+        // Signed in again with --add: not done until one comes back.
+        (d.adding, d.task) = (true, Some(Task::Login(Some("modal"))));
+        assert!(d.task_done().is_none());
+        d.came_modal(modal_session("acme-two"));
+        d.came_modal(modal_session("acme-three"));
+        // The same workspace again: its token is renewed, not listed twice.
+        d.came_modal(modal::Session { token_id: "ak-new".into(), ..modal_session("acme-two") });
+        let workspaces = |d: &Dashboard| d.modal_accounts().iter().map(|m| m.workspace.clone()).collect::<Vec<_>>();
+        assert_eq!(workspaces(&d), ["acme", "acme-three", "acme-two"]);
+        assert!(d.task_done().is_some_and(|t| t.contains("Modal workspace acme, Modal workspace acme-three, Modal workspace acme-two")), "{:?}", d.task_done());
+        assert_eq!(d.other_accounts_signed_in().iter().filter(|(c, _)| *c == "modal").count(), 3);
+        assert_eq!((d.modal_for("acme-two").map(|m| m.token_id.as_str()), d.modal_for("globex").is_none()), (Some("ak-new"), true));
+        assert_eq!(d.modal_of_launcher("https://acme-three--superci-runners-p1.modal.run").map(|m| m.workspace.as_str()), Some("acme-three"));
+        assert!(d.modal_of_launcher("https://globex--superci-runners-p1.modal.run").is_none());
+        // Kept, and read back as they were, the kept control plane's in hand.
+        d.planes = vec![modal_plane("p1", NOWHERE)];
+        d.select(0);
+        assert_eq!(d.modal.as_ref().map(|m| m.workspace.as_str()), Some("acme"));
+        d.keep();
+        let again = Dashboard::signed_in(Some(store.clone()));
+        assert_eq!((again.modal.as_ref().map(|m| m.workspace.clone()), workspaces(&again)), (Some("acme".into()), vec!["acme".to_string(), "acme-three".into(), "acme-two".into()]));
+        // Written by another process: taken in, in hand as it was.
+        let mut other = Dashboard::signed_in(Some(store.clone()));
+        other.came_modal(modal_session("acme-four"));
+        other.keep();
+        d.take_in();
+        assert_eq!(d.modal_accounts().len(), 4);
+        assert_eq!(d.modal.as_ref().map(|m| m.workspace.as_str()), Some("acme"));
+        // Only another workspace beside the one in hand, written by another process: taken in all the same.
+        let mut here = Dashboard::signed_in(Some(store.clone()));
+        let mut beside: crate::store::Kept = serde_json::from_str(&here.kept_as).unwrap();
+        beside.modal_more.push(modal_session("acme-five"));
+        store.write(&beside).unwrap();
+        here.take_in();
+        assert_eq!(here.modal_accounts().len(), 5);
+        // A control plane in a workspace kept: its sign-in in hand; in one not kept: as it was.
+        d.hold_workspace("globex");
+        assert_eq!(d.modal.as_ref().map(|m| m.workspace.as_str()), Some("acme"));
+        d.hold_workspace("acme-two");
+        assert_eq!(d.modal.as_ref().map(|m| m.workspace.as_str()), Some("acme-two"));
+        // Signed out: every one of them.
+        let said = d.sign_out().unwrap();
+        assert!(said.iter().any(|s| s.contains("SuperCI's Modal token is removed here")) && d.modal_accounts().is_empty(), "{said:?}");
+        d.modal_others = vec![modal_session("acme")];
+        assert!(d.sign_out().unwrap().iter().any(|s| s.contains("SuperCI's Modal token is removed here")));
+    }
+
+    /// A Modal control plane goes into the workspace asked for (one signed in to), not only the one in hand; Try again
+    /// goes there too.
+    #[test]
+    fn a_modal_control_plane_is_deployed_in_the_workspace_asked_for() {
+        let mut d = Dashboard::signed_in(None);
+        d.modal = Some(modal_session("acme"));
+        d.modal_others = vec![modal_session("acme-two")];
+        // A workspace not signed in to: said, nothing started.
+        assert_eq!(send(&mut d, "/plane/modal", &[("account", "globex")]).err().as_deref(), Some("Sign in with Modal to the workspace globex first: `superci login modal --add`."));
+        assert!(!d.deploy_running());
+        // One signed in to, beside the one in hand: deployed there (Modal is not reached here, so it stops), and Try
+        // again names it.
+        crate::aws::clouds::with(&crate::aws::clouds::closed(), || {
+            assert!(send(&mut d, "/plane/modal", &[("account", "acme-two")]).is_ok());
+            while lock(&d.deploying).as_ref().is_some_and(|x| x.result.is_none()) { std::thread::sleep(std::time::Duration::from_millis(20)) }
+        });
+        let deploy = lock(&d.deploying).as_ref().map(|x| (x.place.clone(), x.form.clone())).unwrap();
+        assert_eq!(deploy.0, "workspace acme-two");
+        assert!(deploy.1.iter().any(|(k, v)| *k == "account" && v == "acme-two"), "{:?}", deploy.1);
+    }
+
+    /// A Modal workspace's word for its runner, and what cannot be one (see `Records`).
+    #[test]
+    fn a_modal_runners_word_stays_with_its_workspace() {
+        let launcher = |word: &str, workspace: &str| Launcher { cloud: word.into(), url: format!("https://{workspace}--superci-runners-p1.modal.run") };
+        let none = Records::default();
+        let first = [launcher("modal", "acme")];
+        // The first of a control plane elsewhere; its own again; one asked for as `modal`.
+        assert_eq!(modal_word(&[], &none, false, "acme", ""), Ok("modal".to_string()));
+        assert_eq!(modal_word(&[], &none, false, "acme", "modal"), Ok("modal".to_string()));
+        assert_eq!(modal_word(&first, &none, false, "acme", ""), Ok("modal".to_string()));
+        assert_eq!(modal_word(&first, &none, false, "acme", "modal"), Ok("modal".to_string()));
+        assert!(modal_word(&first, &none, false, "acme", "other").is_err_and(|e| e.contains("runs jobs as modal")));
+        // A further one: from its name, made safe; or as asked. In a Modal control plane, even the first.
+        assert_eq!(modal_word(&first, &none, false, "Acme_Two-", ""), Ok("modal-acme-two".to_string()));
+        assert_eq!(modal_word(&[], &none, true, "acme", ""), Ok("modal-acme".to_string()));
+        assert_eq!(modal_word(&[], &none, false, "acme", "staging"), Ok("staging".to_string()));
+        assert_eq!(modal_word(&first, &none, false, "two", "staging"), Ok("staging".to_string()));
+        assert_eq!(modal_word(&first, &none, false, "a-very-long-workspace-name-that-goes-on", "").map(|w| w.len() <= 32), Ok(true));
+        assert!(modal_word(&first, &none, false, "two", "No Way").is_err_and(|e| e.contains("a word is")));
+        // Another's: said when asked for; a few characters more when it was only the default. Its own, deleted: back.
+        let records = Records { accounts: vec![Account { name: "modal-two".into(), provider: "modal".into(), cloud_id: Some("acme-two".into()) }], runners: vec![RunnerRecord { name: "modal-two".into(), account: "modal-two".into(), gone: true, on_demand: false, function: false }] };
+        assert!(modal_word(&first, &records, false, "other", "modal-two").is_err_and(|e| e.contains("another runner's word")));
+        assert!(modal_word(&first, &records, false, "other", "cloudflare").is_err_and(|e| e.contains("another runner's word")));
+        assert!(modal_word(&first, &records, false, "two", "").is_ok_and(|w| w.starts_with("modal-two-") && w.len() == 14));
+        assert_eq!(modal_word(&first, &records, false, "acme-two", ""), Ok("modal-two".to_string()));
+        assert_eq!(launcher_workspace("https://acme--x.modal.run"), "acme");
+        // A Cloudflare account: by its address, or kept; a Cloudflare control plane's own containers are the first.
+        let there = [Launcher { cloud: "cloudflare".into(), url: "https://superci-runners-p1.acme.workers.dev".into() }];
+        assert_eq!(cloudflare_word(&there, &none, false, "a1", "Acme", "acme", ""), Ok("cloudflare".to_string()));
+        assert_eq!(cloudflare_word(&there, &none, false, "a2", "Globex Inc", "globex", ""), Ok("cloudflare-globex-inc".to_string()));
+        assert_eq!(cloudflare_word(&[], &none, false, "a2", "Globex", "", ""), Ok("cloudflare".to_string()));
+        assert_eq!(cloudflare_word(&[], &none, true, "a2", "Globex", "", ""), Ok("cloudflare-globex".to_string()));
+        // (A Modal launcher is no Cloudflare one, whatever its address.)
+        assert_eq!(cloudflare_word(&first, &none, false, "a2", "Globex", "acme", ""), Ok("cloudflare".to_string()));
+        assert_eq!((launcher_workspace("https://nothing.modal.run"), launcher_workspace("nothing")), ("", ""));
+    }
+
+    /// A status with further Modal, Cloudflare and AWS runners, for the pages and forms below.
+    fn with_further_all(more: serde_json::Value) -> serde_json::Value {
+        let mut status = serde_json::json!({
+            "settings": true, "function_mode": true, "account_limits": true, "daily_limits": true, "runner_images": true, "own_cloud": "cloudflare", "containers": false, "jobs": [],
+            "aws": { "account_id": "123456789012", "region": "us-east-1", "connected": true },
+            "accounts": [{ "name": "modal-two", "provider": "modal", "cloud_id": "two" }, { "name": "cf-two", "provider": "cloudflare", "cloud_id": "a2" }, { "name": "aws-two", "provider": "aws", "cloud_id": "222222222222" }],
+            "runners": [{ "name": "modal-two", "account": "modal-two" }, { "name": "cf-two", "account": "cf-two" }, { "name": "aws-two", "account": "aws-two" }, { "name": "aws-two-on-demand", "account": "aws-two", "on_demand": true }, { "name": "modal-old", "account": "modal-two", "gone": true }, { "name": "modal-two-functions", "account": "modal-two", "function": true }, { "name": "modal-old-functions", "account": "modal-two", "gone": true, "function": true }],
+            "aws_further": [{ "name": "aws-two", "account_id": "222222222222", "region": "us-east-1", "regions": ["us-east-1"], "role_arn": "r", "connected": true, "error": null }, { "name": "aws-down", "account_id": "333333333333", "region": "us-east-1", "regions": [], "role_arn": "r", "connected": false, "error": "no" }],
+            "launchers": [{ "cloud": "modal", "url": "https://acme--superci-runners-p2.modal.run" }, { "cloud": "modal-two", "url": "https://two--superci-runners-p2.modal.run" }, { "cloud": "cf-two", "url": "https://superci-runners-p2.two.workers.dev" }],
+            "routing": { "order": [{ "cloud": "aws" }, { "cloud": "aws-two" }, { "cloud": "modal-two-functions" }, { "cloud": "modal-two" }, { "cloud": "modal" }, { "cloud": "cf-two" }] },
+            "permissions": { "denied": {} } });
+        more.as_object().unwrap().iter().for_each(|(k, v)| status[k] = v.clone());
+        status
+    }
+
+    /// What each page and word says of further runners, whichever cloud its control plane is in.
+    #[test]
+    fn further_runners_on_each_page_and_in_each_word() {
+        // A further AWS account asked of no control plane, or of one that does not answer.
+        assert!(send(&mut Dashboard::new(), "/runners/aws", &[("account", "222222222222"), ("region", "eu-west-1")]).is_err());
+        let mut d = Dashboard::new();
+        d.planes = vec![aws_plane("p0", NOWHERE)];
+        let r = send(&mut d, "/runners/aws", &[("account", "222222222222"), ("region", "eu-west-1")]).unwrap();
+        assert!(r.status == 503 && words_of(&r).contains("The control plane did not answer yet"), "{}", words_of(&r));
+        // Limits with AWS alone: no other account's row.
+        let card = plain(&spending_card(&seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "account_limits": true, "aws": { "account_id": "123456789012" }, "routing": { "order": [{ "cloud": "aws" }] } })), 0));
+        assert!(card.contains("All providers together") && !card.contains("Modal account") && !card.contains("Cloudflare account"), "{card}");
+        // Spend a control plane says that is not a number: none.
+        let v = seen_as(aws_plane("p0", NOWHERE), serde_json::json!({ "spend": { "aws": "a lot", "modal": 1.0 }, "spend_today": { "aws": null, "modal": 2.0 } }));
+        assert_eq!((v.spend_account("modal"), v.spend_today_account("modal"), v.spend_account("aws")), (1.0, 2.0, 0.0));
+        // A second Cloudflare account beside a control plane in Cloudflare: not its own Worker's containers, but a launcher
+        // under a word of its own, which a control plane from before cannot keep.
+        let mut d = Dashboard::new();
+        d.planes = vec![cf_plane("p1", &plane_answering(serde_json::json!({ "routing": {}, "launchers": [] })))];
+        d.cf = Some(serde_json::from_value(serde_json::json!({ "access": "t", "refresh": null, "expires_at_ms": 4102444800000u64 })).unwrap());
+        d.cf_accounts = vec![("a1".into(), "Acme".into()), ("a2".into(), "Globex".into())];
+        let r = send(&mut d, "/runners/cloudflare", &[("account", "a2")]).unwrap();
+        assert!(r.status == 409 && words_of(&r).contains("A further runner needs a newer control plane"), "{}", words_of(&r));
+        // Modal's Functions: their row says this month's preemptions; a word too long for a second row is refused only
+        // where a runner has one; Cloudflare's has none.
+        let v = seen_as(modal_plane("p2", NOWHERE), with_further_all(serde_json::json!({ "preempted": { "month": 2, "rerun": 1 } })));
+        let card = plain(&pools_card(&v, &HashMap::new(), None, &HashMap::new(), None));
+        assert!(card.contains("2 preempted · 1 run again"), "{card}");
+        assert!(!plain(&machines_card(&v).1).contains("modal-two-functions"));
+        let (long, none) = ("a-word-of-twenty-three-c", Records::default());
+        assert_eq!(cloudflare_word(&[], &none, true, "a2", "Globex", "", long), Ok(long.to_string()));
+        assert!(modal_word(&[], &none, false, "two", long).is_err_and(|e| e.contains("no room for its second runner")));
+        // Bills: a workspace's only by a Modal runner of it; a control plane's own only when it runs in Modal.
+        let month = modal::Month { metered: 1.0, billed: 1.0, superci: 1.0 };
+        let elsewhere = serde_json::json!({ "containers": true, "own_cloud": "cloudflare", "launchers": [{ "cloud": "cf-two", "url": "https://acme--superci-runners-p2.modal.run" }],
+            "accounts": [{ "name": "cf-two", "provider": "cloudflare", "cloud_id": "a2" }], "runners": [{ "name": "cf-two", "account": "cf-two" }] });
+        assert!(bills_of(&seen_as(modal_plane("p2", NOWHERE), elsewhere.clone()), &elsewhere, &[("acme".to_string(), month)], &[]).is_empty());
+        // A further AWS account's machine started in its region is said as AWS's, by that.
+        assert!(job_start(&serde_json::json!({ "cloud": "aws-two", "region": "us-east-1", "machine_id": "i-1", "at_ms": 1, "asked_ms": 2, "launched_ms": 3 })).to_string().contains("AWS gave a machine"));
+        // The same workspace signed in again: one sign-in, none left over.
+        let session = || modal::Session { token_id: "ak".into(), token_secret: "as".into(), workspace: "acme".into() };
+        let mut d = Dashboard::new();
+        d.came_modal(session());
+        d.came_modal(session());
+        assert!(d.modal_others.is_empty());
+        // A job on a further AWS account's machine is AWS's, by its region; one elsewhere is not.
+        assert!(job_disk(&serde_json::json!({ "cloud": "aws-two", "region": "us-east-1", "disk_gb": 60 })).is_object());
+        assert!(job_disk(&serde_json::json!({ "cloud": "modal-two", "disk_gb": 60 })).is_null());
+        // A run with its first attempt taken back and nothing after it yet is going; with its next, as that one is.
+        let taken = serde_json::json!({ "job_id": 1, "run_id": 7, "repo": "acme/a", "provider": "local", "state": "failed", "interrupted": true, "at_ms": now_ms(), "ended_ms": now_ms() });
+        assert_eq!(runs_of(std::slice::from_ref(&taken))[0]["status"], "running");
+        let next = serde_json::json!({ "job_id": 2, "run_id": 7, "repo": "acme/a", "provider": "local", "state": "done", "conclusion": "success", "no_spot": true, "at_ms": now_ms(), "ended_ms": now_ms() });
+        assert_eq!(runs_of(&[taken.clone(), next])[0]["status"], "passed");
+        // Words: a name with capitals and digits made safe; taken by a runner with no account, or a kept one.
+        let none = Records::default();
+        assert_eq!(modal_word(&[Launcher { cloud: "modal".into(), url: "https://acme--x.modal.run".into() }], &none, false, "Two2", ""), Ok("modal-two2".to_string()));
+        let runner_only = Records { accounts: vec![], runners: vec![RunnerRecord { name: "modal-two".into(), account: "modal".into(), gone: false, on_demand: false, function: false }] };
+        assert!(modal_word(&[Launcher { cloud: "modal".into(), url: "https://acme--x.modal.run".into() }], &runner_only, false, "two", "").is_ok_and(|w| w.starts_with("modal-two-")));
+        let other_provider = Records { accounts: vec![Account { name: "cf-two".into(), provider: "cloudflare".into(), cloud_id: Some("two".into()) }], runners: vec![] };
+        assert_eq!(modal_word(&[], &other_provider, false, "two", ""), Ok("modal".to_string()), "an id of another provider's is not this one's");
+        // A pool's name: a further runner's; a deleted one's no more.
+        let records = view::records_in(&with_further_all(serde_json::json!({})));
+        assert!(pool_name_ok("modal-two", &records) && !pool_name_ok("modal-old", &records) && !pool_name_ok("nothing", &records));
+        // What is connected: a further AWS account by its connection.
+        let status = with_further_all(serde_json::json!({}));
+        assert!(provider_connected(&status, "aws-two") && !provider_connected(&status, "aws-down") && provider_connected(&status, "modal-two") && !provider_connected(&status, "cloudflare"));
+        // Bills, by word: each Modal workspace's and Cloudflare account's; a workspace it has no launcher in, none; Cloudflare's first with what has no record.
+        let v = seen_as(aws_plane("p2", NOWHERE), status.clone());
+        let month = modal::Month { metered: 1.0, billed: 0.5, superci: 0.25 };
+        let bills = bills_of(&v, &status, &[("two".to_string(), month.clone()), ("elsewhere".to_string(), month.clone())], &[("a2".to_string(), (2.0, 1.0)), ("a9".to_string(), (3.0, 1.0))]);
+        assert_eq!((bills.get("modal-two").map(|b| b["superci"].clone()), bills.get("cf-two").map(|b| b["metered"].clone()), bills.contains_key("cloudflare")), (Some(serde_json::json!(0.25)), Some(serde_json::json!(2.0)), false), "{bills:?}");
+        let own = with_further_all(serde_json::json!({ "containers": true, "own_cloud": "modal", "launchers": [{ "cloud": "cloudflare", "url": "https://superci-runners-p2.acme.workers.dev" }] }));
+        let v = seen_as(modal_plane("p2", NOWHERE), own.clone());
+        let bills = bills_of(&v, &own, &[("acme".to_string(), month.clone()), ("other".to_string(), month.clone())], &[("a9".to_string(), (3.0, 1.0))]);
+        assert_eq!((bills.len(), bills["modal"]["superci"].clone(), bills["cloudflare"]["metered"].clone()), (2, serde_json::json!(0.25), serde_json::json!(3.0)), "{bills:?}");
+        let cf_own = with_further_all(serde_json::json!({ "containers": true, "own_cloud": "cloudflare", "launchers": [] }));
+        let v = seen_as(cf_plane("p2", NOWHERE), cf_own.clone());
+        assert!(bills_of(&v, &cf_own, &[("acme".to_string(), month.clone())], &[("a1".to_string(), (1.0, 0.0))]).contains_key("cloudflare"));
+        // The Runners and Add pages, on a control plane in each cloud, with every kind of sign-in beside it.
+        let mut status = status;
+        status["launchers"].as_array_mut().unwrap().push(serde_json::json!({ "cloud": "cloudflare", "url": "https://superci-runners-p2.acme.workers.dev" }));
+        // (Accounts whose runners were removed are offered again; one not signed in to is not.)
+        for (word, provider, id) in [("aws-gone", "aws", "555555555555"), ("cf-gone", "cloudflare", "a4"), ("aws-far", "aws", "999999999999")] {
+            status["accounts"].as_array_mut().unwrap().push(serde_json::json!({ "name": word, "provider": provider, "cloud_id": id }));
+            status["runners"].as_array_mut().unwrap().push(serde_json::json!({ "name": word, "account": word, "gone": true }));
+        }
+        for (plane, say) in [(aws_plane("p2", &plane_answering(status.clone())), "Runner providers"), (cf_plane("p2", &plane_answering(status.clone())), "Runner providers"), (modal_plane("p2", &plane_answering(status.clone())), "Runner providers")] {
+            let mut d = Dashboard::new();
+            d.modal = Some(modal_session("two"));
+            d.modal_others = vec![modal_session("three")];
+            d.cf = Some(serde_json::from_value(serde_json::json!({ "access": "t", "refresh": null, "expires_at_ms": 4102444800000u64 })).unwrap());
+            d.cf_accounts = vec![("a1".into(), "Acme".into()), ("a2".into(), "Two".into()), ("a3".into(), "Three".into()), ("a4".into(), "Four".into())];
+            d.aws = Some(aws::Session::for_test("123456789012"));
+            d.aws_others = vec![aws::Session::for_test("222222222222"), aws::Session::for_test("444444444444"), aws::Session::for_test("555555555555")];
+            d.planes = vec![plane.clone()];
+            let mut v = seen_as(plane.clone(), status.clone());
+            v.aws = true;
+            let page = plain(&d.runners_page(Some(&v)));
+            assert!(page.contains(say) && page.contains("aws-two: AWS account 222222222222") && page.contains("modal-two"), "{page}");
+            let adds = plain(&d.add_runners_page(Some(&v)));
+            assert!(adds.contains("in account 555555555555") && adds.contains("Cloudflare account Four") && !adds.contains("in account 999999999999"), "{adds}");
+            assert!(adds.contains("in account 444444444444") && !adds.contains("in account 222222222222") && adds.contains("Cloudflare account Three") && !adds.contains("Cloudflare account Two") && adds.contains("Modal workspace three"), "{adds}");
+        }
+        // A further account's refusals, on the permissions page.
+        let d = Dashboard::new();
+        for (denied, says) in [(serde_json::json!({}), "Its role in account 222222222222"), (serde_json::json!({ "aws-two:Prices": {} }), "AWS refused 1 permission in account 222222222222"), (serde_json::json!({ "aws-two:Prices": {}, "aws-two:ReadNetwork": {} }), "AWS refused 2 permissions in account 222222222222")] {
+            let st = with_further_all(serde_json::json!({ "permissions": { "denied": denied } }));
+            let v = seen_as(aws_plane("p2", NOWHERE), st);
+            let (a, b) = d.permissions_card(&v);
+            let page = plain(&format!("{a}{b}"));
+            assert!(page.contains(says), "{says}: {page}");
+        }
+    }
+
+    /// The forms of further runners, each stopping where it should; what each sign-in needs.
+    #[test]
+    fn further_runners_forms_stop_where_they_should() {
+        // A Modal sign-in with none in hand; one taken in hand with none in hand before.
+        let mut d = Dashboard::new();
+        d.came_modal(modal_session("one"));
+        assert_eq!(d.modal.as_ref().map(|m| m.workspace.as_str()), Some("one"));
+        d.modal = None;
+        d.modal_others = vec![modal_session("two")];
+        d.hold_workspace("two");
+        assert_eq!((d.modal.as_ref().map(|m| m.workspace.as_str()), d.modal_others.len()), (Some("two"), 0));
+        // Removing: a deleted one's word is no runner; jobs on it; and a sign-in that does not reach its account.
+        let remove = |d: &mut Dashboard, cloud: &str, more: &[(&str, &str)]| send(d, "/runners/remove", &[&[("cloud", cloud)][..], more].concat());
+        let mut d = modal_answering(with_further_all(serde_json::json!({})));
+        let r = remove(&mut d, "modal-old", &[]).unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("Unknown provider"), "{}", words_of(&r));
+        let r = remove(&mut d, "aws-two-on-demand", &[]).unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("goes with aws-two"), "{}", words_of(&r));
+        for (active, says) in [(serde_json::json!({ "aws-two": 1 }), "1 job is running on aws-two"), (serde_json::json!({ "aws-two": 2, "aws-two-on-demand": 1 }), "3 jobs are running on aws-two")] {
+            let mut d = modal_answering(with_further_all(serde_json::json!({ "active": active })));
+            let r = remove(&mut d, "aws-two", &[]).unwrap();
+            assert!(r.status == 409 && words_of(&r).contains(says), "{}", words_of(&r));
+            // Told to stop them, it goes on to what it needs next: its account's sign-in.
+            let r = remove(&mut d, "aws-two", &[("stop", "on")]).unwrap();
+            assert!(r.status == 403 && words_of(&r).contains("Sign in to account 222222222222"), "{}", words_of(&r));
+        }
+        let mut d = modal_answering(with_further_all(serde_json::json!({})));
+        let r = remove(&mut d, "cf-two", &[]).unwrap();
+        assert!(r.status == 403 && words_of(&r).contains("Sign in with cf-two first"), "{}", words_of(&r));
+        d.cf = Some(serde_json::from_value(serde_json::json!({ "access": "t", "refresh": null, "expires_at_ms": u64::MAX })).unwrap());
+        d.cf_accounts = vec![("a1".into(), "Acme".into())];
+        let r = remove(&mut d, "cf-two", &[]).unwrap();
+        assert_eq!(r.status, 403, "its account out of this sign-in's reach");
+        // A Modal runner with no launcher to find it by, not signed in: said with no workspace.
+        let mut d = modal_answering(with_further_all(serde_json::json!({ "launchers": [] })));
+        let r = remove(&mut d, "modal-two", &[]).unwrap();
+        assert!(r.status == 403 && words_of(&r).contains("Sign in to delete what SuperCI made there"), "{}", words_of(&r));
+        // Adding a further AWS account: with no first, on one that is the first, and not signed in to it.
+        let aws_add = |d: &mut Dashboard, account: &str| send(d, "/runners/aws", &[("account", account), ("region", "us-east-1")]);
+        let mut d = modal_answering(with_further_all(serde_json::json!({ "aws": null })));
+        let r = aws_add(&mut d, "222222222222").unwrap();
+        assert!(r.status == 409 && words_of(&r).contains("A further account comes after the first"), "{}", words_of(&r));
+        let mut d = modal_answering(with_further_all(serde_json::json!({})));
+        let r = aws_add(&mut d, "123456789012").unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("runs jobs as aws"), "{}", words_of(&r));
+        let r = aws_add(&mut d, "555555555555").unwrap();
+        assert!(r.status == 403 && words_of(&r).contains("Sign in to account 555555555555"), "{}", words_of(&r));
+        // Its regions: not its account's sign-in; one it has no connection for.
+        let regions = |d: &mut Dashboard, cloud: &str, r: &[(&str, &str)]| send(d, "/routing", &[&[("action", "pool"), ("cloud", cloud), ("current", "aws-two,modal-two")][..], r].concat());
+        let r = regions(&mut d, "aws-two", &[("region_0", "eu-west-1")]).unwrap();
+        assert!(r.status == 403 && words_of(&r).contains("Sign in to account 222222222222"), "{}", words_of(&r));
+        let r = regions(&mut d, "aws-two", &[("region_0", "nowhere")]).unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("Choose a region"), "{}", words_of(&r));
+        let mut gone = with_further_all(serde_json::json!({}));
+        gone["aws_further"] = serde_json::json!([]);
+        let mut d = modal_answering(gone);
+        let r = regions(&mut d, "aws-two", &[("region_0", "eu-west-1")]).unwrap();
+        assert!(r.status == 400 && words_of(&r).contains("Unknown provider"), "{}", words_of(&r));
+        // Functions put in: its workspace's sign-in for them, from the launcher's address; its own for a control plane in Modal.
+        let put_back = |d: &mut Dashboard, cloud: &str| send(d, "/routing", &[("action", "put_back"), ("cloud", cloud), ("current", &format!("{cloud},modal"))]);
+        let mut d = modal_answering(with_further_all(serde_json::json!({ "launchers": [] })));
+        assert!(put_back(&mut d, "modal-functions").is_err_and(|e| e.starts_with("Sign in with Modal to the workspace")));
+        // Already on: nothing to deploy, what else the form says is written.
+        let mut d = modal_answering(with_further_all(serde_json::json!({})));
+        assert!(put_back(&mut d, "modal-two-functions").is_err_and(|e| e.contains("not here")), "straight to the write");
+        // An image added: only the rows of Functions that are on, and only a runner's still here.
+        let on = serde_json::json!({ "routing": { "order": [{ "cloud": "modal-two-functions" }, { "cloud": "modal-functions", "off": true }, { "cloud": "aws-two" }, { "cloud": "modal" }, { "cloud": "modal-old-functions" }] } });
+        let mut d = modal_answering(with_further_all(on));
+        let r = send(&mut d, "/routing", &[("action", "image_add"), ("name", "rust-ci"), ("reference", "ghcr.io/acme/ci:1"), ("modal_secret", "")]);
+        assert_eq!(r.err().as_deref(), Some("Sign in with Modal to the workspace two first: `superci login modal --add`."));
+    }
+
+    #[test]
+    fn a_place_not_in_the_order_is_none_to_take_out() {
+        let mut d = modal_answering(serde_json::json!({ "routing": { "order": [{ "cloud": "aws" }] } }));
         let r = send(&mut d, "/routing", &[("action", "take_out"), ("cloud", "modal"), ("current", "aws")]).unwrap();
         assert!(r.status == 400 && words_of(&r).contains("Unknown provider"));
         // A run whose jobs are over, said by no conclusion: done.

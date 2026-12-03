@@ -126,15 +126,102 @@ fn jobs_kept_without_how_they_ended_their_price_their_cloud_or_their_runner_are_
     assert_eq!(code, 0, "{listed}");
     let of = |id: u64| listed["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap_or_default();
     // Ended, how not said: done, and nothing more.
-    assert!(of(unsaid)["state"] == "done" && of(unsaid)["ended"].is_null(), "{}", of(unsaid));
+    assert!(of(unsaid)["status"] == "done", "{}", of(unsaid));
     // Its price as Cloudflare's containers were priced then.
-    assert!(of(unpriced)["usd"].as_f64().is_some_and(|u| u > 0.0), "{}", of(unpriced));
+    assert!(of(unpriced)["cost_usd"].as_f64().is_some_and(|u| u > 0.0), "{}", of(unpriced));
     // Its container not kept running, the cloud unsaid: Cloudflare's, whose containers those are.
     assert_eq!(of(nowhere)["why"], "Cloudflare could not keep its container running", "{listed}");
     // Its start as far as its machine said it: made and booted, no runner yet.
     let (code, one) = common::json(&home, &["jobs", "retrieve", &booted.to_string()]);
     let steps: Vec<String> = one["job"]["start"]["steps"].as_array().into_iter().flatten().filter_map(|s| s["what"].as_str().map(str::to_string)).collect();
     assert!(code == 0 && steps.contains(&"it booted".to_string()) && !steps.iter().any(|s| s.contains("runner")), "{one}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Runs and Jobs pages take a filter, as `--filter` does, in their address: what it holds a page at a time,
+/// "Show more" for the next, what it does not take said; with none, the latest as before. An older control plane
+/// gives its latest, said as that.
+#[test]
+fn the_runs_and_jobs_pages_list_what_a_filter_holds_a_page_at_a_time() {
+    let served = serve(|_| {});
+    served.connect_github();
+    let home = signed_in(&served);
+    let now = served.now_ms();
+    {
+        let mut m = served.store.0.lock().unwrap();
+        for n in 0..60u64 {
+            let (id, at) = (5_000 + n, now - 3_600_000 + n);
+            m.insert(format!("job:{id}"), serde_json::json!({ "job_id": id, "run_id": 600 + n, "repo": if n == 3 { "acme/web" } else { "acme/app" }, "name": format!("tests {n}"), "workflow": "CI", "state": "done", "conclusion": if n == 3 { "failure" } else { "success" }, "at_ms": at, "started_ms": at + 1_000, "ended_ms": at + 60_000, "installation_id": 42, "cloud": "aws", "seen_in_progress": true }).to_string());
+            m.insert(format!("recent:{at:013}:{id}"), String::new());
+            m.insert(format!("runjob:{}:0:{id}", 600 + n), String::new());
+        }
+        m.insert("runs-indexed".into(), String::new());
+    }
+    // (A page once the dashboard has read its control plane.)
+    let read = |link: &str, path: &str| {
+        // (Within the browser tests' wait: a dashboard among many tests at once, under coverage, may take a while.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(std::env::var("SUPERCI_BROWSER_WAIT_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30));
+        loop { let (status, page) = common::part(link, path); assert_eq!(status, 200, "{path}"); if !page.contains("Reading your control plane") || std::time::Instant::now() > until { break page } std::thread::sleep(std::time::Duration::from_millis(250)) }
+    };
+    let (mut child, link) = dashboard(&home);
+    let shown = |path: &str| read(&link, path);
+    // None: the latest, the box empty.
+    let page = shown("/?p=runs&fragment=1");
+    assert!(page.contains("<h2>Recent runs</h2>") && page.contains(r#"name="filter" value="""#) && !page.contains(">Clear<"), "{page}");
+    // One: what it holds, the box keeping it.
+    let page = shown("/?p=jobs&filter=status%3Afailed&fragment=1");
+    assert!(page.contains("tests 3") && !page.contains("tests 4") && page.contains(r#"value="status:failed""#) && page.contains(">Clear<") && !page.contains("Show more"), "{}", common::words(&page));
+    let page = shown("/?p=runs&filter=repo%3Aacme%2Fweb&fragment=1");
+    assert!(common::words(&page).contains("web") && !page.contains("Show more"), "{}", common::words(&page));
+    // More than a page: the newest fifty, and the next page from where it ended.
+    let page = shown("/?p=jobs&filter=repo%3Aacme%2Fapp&fragment=1");
+    assert!(page.contains("tests 59") && !page.contains("tests 9<") && page.contains("Show more ›") && page.contains("&after=5010\""), "{}", &page[page.len().saturating_sub(800)..]);
+    let page = shown("/?p=jobs&filter=repo%3Aacme%2Fapp&after=5010&fragment=1");
+    assert!(page.contains("tests 9") && page.contains("tests 0") && !page.contains("tests 10<") && !page.contains("Show more"), "{}", common::words(&page));
+    let page = shown("/?p=runs&filter=status%3Apassed&fragment=1");
+    assert!(page.contains("Show more ›"), "{}", common::words(&page));
+    // A page further on with no filter: from where the last ended; none held by a filter among runs either.
+    let page = shown("/?p=jobs&after=5010&fragment=1");
+    assert!(page.contains("tests 9") && !page.contains("tests 10<"), "{}", common::words(&page));
+    assert!(common::words(&shown("/?p=runs&filter=status%3Acancelled&fragment=1")).contains("No runs hold to that filter"));
+    // Nothing held, and what is not taken: said, with the box to change it.
+    assert!(common::words(&shown("/?p=jobs&filter=status%3Acancelled&fragment=1")).contains("No jobs hold to that filter"));
+    let page = common::words(&shown("/?p=runs&filter=nope%3A1&fragment=1"));
+    assert!(page.contains("no key `nope` here (the keys: id, attempt, repo"), "{page}");
+    let _ = child.kill();
+    // An older control plane: its latest, said as that.
+    // (Answering as 0.20.5 did, at its own address: this computer's key for it is made with that address.)
+    *served.aws.old_version.lock().unwrap() = Some("0.20.5".into());
+    let (mut child, link) = dashboard(&home);
+    let page = read(&link, "/?p=jobs&filter=status%3Apassed&fragment=1");
+    assert!(common::words(&page).contains("Its latest only: an older control plane") && page.contains("tests 59") && !page.contains("Show more"), "{}", common::words(&page));
+    let page = read(&link, "/?p=runs&filter=status%3Afailed&fragment=1");
+    assert!(common::words(&page).contains("Its latest only: an older control plane"), "{}", common::words(&page));
+    // Runs all still going when a page ends (each begun hours ago, its newest job minutes ago): Show more goes on from
+    // where its reading stopped, and that page is read from there.
+    *served.aws.old_version.lock().unwrap() = None;
+    {
+        let mut m = served.store.0.lock().unwrap();
+        for r in 1..=210u64 {
+            for (id, at) in [(70_000 + r, now - 3 * 3_600_000 + r), (80_000 + r, now - 600_000 + r)] {
+                m.insert(format!("job:{id}"), serde_json::json!({ "job_id": id, "run_id": 900 + r, "repo": "acme/app", "name": format!("open {r}"), "workflow": "CI", "state": "running", "at_ms": at, "installation_id": 42, "cloud": "aws", "seen_in_progress": true }).to_string());
+                m.insert(format!("recent:{at:013}:{id}"), String::new());
+                m.insert(format!("runjob:{}:0:{id}", 900 + r), String::new());
+            }
+        }
+    }
+    // (Once the dashboard has read the control plane's status again: until then it knows the version it said before.)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(std::env::var("SUPERCI_BROWSER_WAIT_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30));
+    let page = loop {
+        let page = read(&link, "/?p=runs&filter=repo%3Aacme%2Fapp&fragment=1");
+        if !page.contains("Its latest only") || std::time::Instant::now() > until { break page }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let more = page.split("&amp;after=").nth(1).or_else(|| page.split("&after=").nth(1)).and_then(|rest| rest.split('"').next()).unwrap_or_default().to_string();
+    assert!(page.contains("Show more") && more.contains("%3A"), "{}", &page[page.len().saturating_sub(600)..]);
+    let page = read(&link, &format!("/?p=runs&filter=repo%3Aacme%2Fapp&after={more}&fragment=1"));
+    assert!(page.contains(r#"class="jt-row"#) && !page.contains("did not answer") && !page.contains("after is an id"), "{}", common::words(&page));
+    let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -716,7 +803,7 @@ fn the_aws_account_section_and_its_regions_say_what_more_kinds_of_account_allow(
         ("kept out of other regions by its role", others("us-east-1").into_iter().map(|o| (o, 403, role("ec2:DescribeVpcs"))).collect(), "planes",
             &["Restricted", "Some of what SuperCI does there is refused", "By the permissions of the role or user signed in as."]),
         ("kept by its organization to a region without the image", others("us-east-1").into_iter().map(|o| (o, 403, scp("ec2:DescribeVpcs"))).chain([("DescribeImages".to_string(), 200, no_images.clone())]).collect(), "planes",
-            &["Restricted", "Not in N. Virginia", "No job can start there until it is copied in"]),
+            &["Restricted", "Not in N. Virginia", "It is copied in as a control plane or its runners are set up there"]),
         ("N. Virginia refused by the role", vec![("DescribeVpcs|ec2.us-east-1.".to_string(), 403, role("ec2:DescribeVpcs"))], "add-runners",
             &["us-east-1 · not allowed for this sign-in", "Change region"]),
         ("its spot CPUs not said", vec![("L-34B43A08".to_string(), 400, superci_testkit::json_error("NoSuchResourceException", "The request failed because the specified service does not exist."))], "planes",
@@ -1621,7 +1708,7 @@ fn an_accounts_copy_of_an_older_build_is_said_once_looked_at_and_the_newer_one_c
     account.replaying(include_str!("../fixtures/aws/images/05-update-newest.jsonl"), &[("20261006080844", "20250101000000"), ("ca-central-1", "us-east-1")]);
     let (mut child, link) = common::dashboard(&home);
     let copied = || account.asked.lock().unwrap().iter().filter(|a| a["asked"].as_str().is_some_and(|s| s.starts_with("Action=CopyImage")) && a["url"].as_str().is_some_and(|u| u.contains("us-east-1"))).count();
-    until("the copy said as behind", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("Your copy in N. Virginia is the build of 1 January 2025. Its maker has one of"));
+    until("the copy said as behind", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("Your copy in N. Virginia is the build of 1 January 2025. This SuperCI uses the build of"));
     let (status, to, said) = common::post(&link, "/aws/image", &[("region", "us-east-1"), ("newer", "1")]);
     assert!(status == 303 && to == "/?p=planes#aws-account" && copied() == 1, "{status} {to} {} {}", common::words(&said), copied());
     let _ = child.kill();
@@ -1819,7 +1906,7 @@ fn a_newer_image_asked_for_where_the_copy_is_the_newest_copies_nothing() {
     until("the account looked at", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("N. Virginia"));
     let (status, to, said) = common::post(&link, "/aws/image", &[("region", "us-east-1"), ("newer", "1")]);
     assert!(status == 303 && to == "/?p=planes#aws-account" && copied() == 0, "{status} {to} {} {}", common::words(&said), copied());
-    assert!(!common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("Its maker has one of"));
+    assert!(!common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("This SuperCI uses the build of"));
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
     let account = superci_testkit::Aws::serve();
@@ -1828,7 +1915,7 @@ fn a_newer_image_asked_for_where_the_copy_is_the_newest_copies_nothing() {
     let (mut child, link) = common::dashboard(&home);
     until("the account looked at", || common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("N. Virginia"));
     let page = common::words(&common::part(&link, "/?p=plane&fragment=1").1);
-    assert!(!page.contains("Its maker has one of"), "{page}");
+    assert!(!page.contains("This SuperCI uses the build of"), "{page}");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -2280,7 +2367,14 @@ fn modal_runners_month_with_nothing_metered_but_something_billed_says_no_share_b
         modal_answered("WorkspaceBillingReport", &[pb(&[Pb::B(1, b"ap-1".to_vec()), Pb::B(2, b"superci-runners-testplane0001".to_vec()), Pb::B(5, b"1.25".to_vec())])])].concat(), &[]);
     let (mut child, link) = dashboard(&home);
     until("its month", || common::words(&common::part(&link, "/?p=runners&fragment=1").1).contains("$1.25 this month · $0.00 billed"));
+    // Kept in the control plane: the figures alone, and another computer of this CI, signed in to no Modal, shows them.
+    until("its bill kept", || served.store.0.lock().unwrap().get("bills").is_some_and(|b| b.contains("\"superci\":1.25")));
     let _ = child.kill();
+    let elsewhere = signed_in(&served);
+    let (mut child, link) = dashboard(&elsewhere);
+    until("its month elsewhere", || common::words(&common::part(&link, "/?p=runners&fragment=1").1).contains("$1.25 this month · $0.00 billed"));
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3301,12 +3395,22 @@ fn the_default_machine_is_picked_on_workflows_and_the_workspace_renamed_in_setti
     // 8 CPUs, arm64, no spot machines: what the picker says runs it, then saved.
     b.click(r#"button[onclick*="'default-machine'"]"#, "Change");
     b.wait("document.getElementById('default-machine').open");
-    b.eval("(() => { const f = document.querySelector('form[action=\"/machine\"]'); f.cpu.value = '8'; f.arch.value = 'arm64'; f.nospot.checked = true; f.dispatchEvent(new Event('change', {bubbles: true})); })()");
+    // (And held to the control plane's AWS region: a region its jobs' network is in.)
+    b.eval("(() => { const f = document.querySelector('form[action=\"/machine\"]'); f.cpu.value = '8'; f.arch.value = 'arm64'; f.nospot.checked = true; f.region.value = 'us-east-1'; f.dispatchEvent(new Event('change', {bubbles: true})); })()");
     b.click(r#"form[action="/machine"] button.primary"#, "Save");
     until("the default machine", || setting("MACHINE").is_some_and(|m| serde_json::from_str::<serde_json::Value>(&m).is_ok_and(|m| m["cpu"] == 8)));
     let machine: serde_json::Value = serde_json::from_str(&setting("MACHINE").unwrap()).unwrap();
-    assert_eq!((machine["arch"].as_str(), machine["spot"].as_bool()), (Some("arm64"), Some(false)), "{machine}");
+    assert_eq!((machine["arch"].as_str(), machine["spot"].as_bool(), machine["region"].as_str()), (Some("arm64"), Some(false), Some("us-east-1")), "{machine}");
     b.wait(&shows("8 CPU"));
+    b.wait(&shows("only in N. Virginia"));
+    // The picker: a region in a job's label, and only AWS's runners said to run it.
+    // (Its button shows once GitHub or GitLab is connected; the dialog is on the page either way.)
+    b.eval("document.getElementById('label-picker').showModal()");
+    b.wait("document.getElementById('label-picker').open");
+    b.eval("(() => { const f = document.querySelector('#label-picker form'); f.region.value = 'us-east-1'; f.cpu.value = '4'; f.dispatchEvent(new Event('change', {bubbles: true})); })()");
+    b.wait("document.querySelector('#label-picker [data-label]').textContent === 'superci/cpu=4/region=us-east-1'");
+    assert_eq!(b.eval("[...document.querySelectorAll('#label-picker .fit')].map(x => (x.dataset.aws !== undefined) + ':' + x.classList.contains('no')).join(',')").as_str().map(|s| s.split(',').all(|f| f == "true:false" || f == "false:true")), Some(true));
+    b.eval("document.getElementById('label-picker').close()");
 
     // The workspace's id: its folder on this computer is renamed, and the dashboard goes on in it.
     b.click("nav a", "Settings");
@@ -3475,6 +3579,11 @@ fn what_runners_and_workflows_refuse_is_said_in_the_browser_and_changes_nothing(
         let (status, _, said) = common::post(&link, "/routing", fields);
         assert!(status == 400 && common::words(&said).contains("Unknown provider"), "{fields:?}: {status}");
     }
+    // One not named at all stays as it was, after those named, each once.
+    let (status, _, _) = common::post(&link, "/routing", &[("action", "order"), ("cloud_0", "aws")]);
+    let routing: serde_json::Value = serde_json::from_str(&setting("ROUTING").unwrap_or_default()).unwrap_or_default();
+    let clouds: Vec<&str> = routing["order"].as_array().into_iter().flatten().filter_map(|p| p["cloud"].as_str()).collect();
+    assert!(status < 400 && clouds.first() == Some(&"aws") && clouds.iter().filter(|c| **c == "aws").count() == 1 && clouds.iter().filter(|c| **c == "cloudflare").count() == 1, "{clouds:?}");
     // The default machine: Windows only on x64.
     let (status, _, said) = common::post(&link, "/machine", &[("os", "windows"), ("arch", "arm64")]);
     assert!(status == 400 && common::words(&said).contains("Windows machines are x64"), "{status} {}", common::words(&said));
@@ -3995,7 +4104,6 @@ fn what_settings_forms_must_not_take_is_refused_or_left_out_and_nothing_else_cha
         (&[("action", "account_usd"), ("account", "aws"), ("usd", "10"), ("budget", "lift")], "There is no budget in AWS to lift"),
         (&[("action", "account_usd"), ("account", "aws"), ("usd", ""), ("budget", "emails")], "A budget in AWS needs the monthly limit"),
         (&[("action", "account_usd"), ("account", "aws"), ("usd", "40"), ("budget", "emails"), ("email", "not an address")], "That is no email address"),
-        (&[("action", "add"), ("repo", "not a repository"), ("cloud", "aws")], "A repository is owner/name, owner/* or *"),
         (&[("action", "max_hours"), ("max_hours", "0")], "From 1 to 120 hours"),
         (&[("action", "max_hours"), ("max_hours", "121")], "From 1 to 120 hours"),
         (&[("action", "public_add"), ("repo", "acme")], "A repository is owner/name or owner/*"),
@@ -4039,11 +4147,7 @@ fn what_settings_forms_must_not_take_is_refused_or_left_out_and_nothing_else_cha
     }
     post(&mut b, "/routing", &[("action", "max_cpu"), ("max_cpu", "16")]);
     until("the largest machine", || routing()["max_cpu"] == 16);
-    // A rule for every repository, and taken out; a public repository added once however often it is asked.
-    post(&mut b, "/routing", &[("action", "add"), ("repo", "*"), ("cloud", "aws")]);
-    until("the rule", || routing()["rules"].as_array().is_some_and(|r| r.iter().any(|r| r["repo"] == "*")));
-    post(&mut b, "/routing", &[("action", "remove"), ("repo", "*")]);
-    until("the rule gone", || !routing()["rules"].as_array().is_some_and(|r| r.iter().any(|r| r["repo"] == "*")));
+    // A public repository added once however often it is asked.
     // A provider's settings: what is no number left out, a region named twice once, Cloudflare's location.
     let said = post(&mut b, "/routing", &[("action", "pool"), ("cloud", "aws"), ("max", "0"), ("usd", "-1"), ("region_0", "us-east-1"), ("region_1", ""), ("region_2", "us-east-1")]);
     assert_eq!(said.1, "redirected", "{said:?}");
@@ -4688,10 +4792,9 @@ fn a_first_control_plane_is_set_up_in_aws_from_the_browser_started_over_once_and
         let (got, text) = post(&mut b, "/plane/aws", fields);
         assert!(got == status && text.contains(said), "{fields:?}: {got} {text}");
     }
-    // As a classic account answered: a region where the image jobs run on is not yet, refused. As a project of AWS's
-    // new sign-up: a region its organization refuses, refused, saying whose rule it is.
-    for (look, region, marker, said) in [(include_str!("../fixtures/aws/classic/look.jsonl"), "ca-central-1", "Not in Canada", "No job could start in Canada"),
-        (include_str!("../fixtures/aws/project-activated/look.jsonl"), "us-east-1", "The other 11 are refused", "AWS account 111111111111 cannot use N. Virginia")] {
+    // As a project of AWS's new sign-up: a region its organization refuses, refused, saying whose rule it is. (A region
+    // the image jobs run on is not in yet is set up, its image copied in with it.)
+    for (look, region, marker, said) in [(include_str!("../fixtures/aws/project-activated/look.jsonl"), "us-east-1", "The other 11 are refused", "AWS account 111111111111 cannot use N. Virginia")] {
         account.replaying(look, &[]);
         // (Looked at again, as its Refresh does; the page shows that account before anything is asked of it.)
         post(&mut b, "/aws/look", &[("next", "?p=plane")]);
@@ -4718,6 +4821,18 @@ fn a_first_control_plane_is_set_up_in_aws_from_the_browser_started_over_once_and
         assert!(std::time::Instant::now() < end, "{}", b.text("main"));
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    // A region AWS will not let it read: said, before anything is made there.
+    account.fail("DescribeVpcs", 403, &superci_testkit::ec2_error("UnauthorizedOperation", "You are not authorized to perform this operation."), None);
+    let (got, text) = post(&mut b, "/plane/aws", &[("region", "us-east-1"), ("account", "111111111111")]);
+    assert!(got < 400, "{got} {text}");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !common::words(&common::part(&link, "/?p=plane&fragment=1").1).contains("Try again") { assert!(std::time::Instant::now() < end, "{}", common::words(&common::part(&link, "/?p=plane&fragment=1").1)); std::thread::sleep(std::time::Duration::from_millis(300)) }
+    let page = common::words(&common::part(&link, "/?p=plane&fragment=1").1);
+    assert!(page.contains("us-east-1: ") && page.contains("not authorized"), "{page}");
+    assert!(!account.asked.lock().unwrap().iter().any(|a| a["asked"].as_str().unwrap_or_default().contains("CreateRole")), "nothing made");
+    account.fail_none();
+    let (got, text) = post(&mut b, "/plane/start-over", &[]);
+    assert!(got < 400, "{got} {text}");
     // With nothing answered by AWS it stops, and says so; started over, what it made is removed.
     let (got, text) = post(&mut b, "/plane/aws", &[("region", "us-east-1"), ("account", "111111111111")]);
     assert!(got < 400, "{got} {text}");
@@ -5348,7 +5463,7 @@ fn an_accounts_look_says_its_organizations_policy_without_a_management_account_a
 fn an_image_copy_comes_from_another_region_of_the_same_continent_of_those_the_makers_list_writes_as_aws_does() {
     let served = serve(|_| {});
     let home = signed_in(&served);
-    let body = "### `ubuntu24-full-x64`\n\n| Region | AMI ID |\n| --- | --- |\n| US-EAST-1 | `ami-0123456789abcdef0` |\n| us_east_2 | `ami-0123456789abcdef1` |\n| ca-central-1 | `ami-0123456789abcdef2` |\n| ca-west-1 | `ami-0123456789abcdef3` |\n| us-east-1 | `ami-0123456789abcdef4` |\n";
+    let body = "### `ubuntu26-full-x64`\n\n| Region | AMI ID |\n| --- | --- |\n| US-EAST-1 | `ami-0123456789abcdef0` |\n| us_east_2 | `ami-0123456789abcdef1` |\n| ca-central-1 | `ami-0123456789abcdef2` |\n| ca-west-1 | `ami-0123456789abcdef3` |\n| us-east-1 | `ami-0123456789abcdef4` |\n";
     let releases = serde_json::json!([{ "tag_name": "linux-20261006080844", "body": body }]).to_string();
     served.github.answer_with("GET", "runner-images-for-aws/releases", 200, &[("content-type", "application/json")], &releases);
     let o = common::superci(&home, &["images", "create", "ca-central-1", "--dry-run"]);
@@ -5711,9 +5826,14 @@ fn gitlab_events_logs_runners_and_webhooks_are_read_as_gitlab_answers_them_each_
 fn keys_signatures_and_policies_are_taken_in_each_form_their_issuers_give_them() {
     // The App's key as GitHub gives it.
     let served = serve(|_| {});
-    let mut openssl = std::process::Command::new("openssl").args(["rsa", "-traditional"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("openssl");
-    { use std::io::Write; openssl.stdin.take().unwrap().write_all(superci_testkit::GitHub::app()["pem"].as_str().unwrap().as_bytes()).unwrap(); }
-    let pkcs1 = String::from_utf8(openssl.wait_with_output().unwrap().stdout).unwrap();
+    // (OpenSSL 3 writes PKCS#1 with -traditional; LibreSSL, macOS's own, has no such flag and writes PKCS#1 as it is.)
+    let rsa = |args: &[&str]| {
+        let mut openssl = std::process::Command::new("openssl").arg("rsa").args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("openssl");
+        // (One that refused its flag has ended before reading the key: nothing to say of that write.)
+        { use std::io::Write; let _ = openssl.stdin.take().unwrap().write_all(superci_testkit::GitHub::app()["pem"].as_str().unwrap().as_bytes()); }
+        String::from_utf8(openssl.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let pkcs1 = Some(rsa(&["-traditional"])).filter(|k| k.contains("BEGIN RSA PRIVATE KEY")).unwrap_or_else(|| rsa(&[]));
     assert!(pkcs1.contains("BEGIN RSA PRIVATE KEY"), "{pkcs1}");
     let mut app = superci_testkit::GitHub::app();
     app["pem"] = pkcs1.into();
@@ -6819,7 +6939,7 @@ fn a_control_plane_that_stops_taking_the_key_while_its_reading_is_kept_is_read_a
 }
 
 #[test]
-fn an_account_that_may_run_only_where_the_image_is_not_is_offered_the_copy_first_then_waits_for_it() {
+fn an_account_that_may_run_only_where_the_image_is_not_is_set_up_there_with_the_image_copied_in() {
     // As a project of AWS's new sign-up answered (Stockholm alone allowed), without the image jobs run on there yet.
     let account = superci_testkit::Aws::serve();
     let none = r#"<?xml version="1.0" encoding="UTF-8"?><DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>00000000-0000-4000-8000-000000000001</requestId><imagesSet/></DescribeImagesResponse>"#;
@@ -6828,14 +6948,15 @@ fn an_account_that_may_run_only_where_the_image_is_not_is_offered_the_copy_first
     let home = common::aws_only(&account);
     let (mut child, link) = common::dashboard(&home);
     let page = || common::words(&common::part(&link, "/?p=plane&fragment=1").1);
+    // Set up there all the same: its image is copied in as it is set up, and said.
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !page().contains("Needed before Set up: about ten minutes Copy the image into Stockholm") { assert!(std::time::Instant::now() < end, "{}", page()); std::thread::sleep(std::time::Duration::from_millis(300)) }
-    // Copied in (as AWS copied it into Canada): the row waits for the copy.
+    while !page().contains("Stockholm · its runner image is copied in Set up") { assert!(std::time::Instant::now() < end, "{}", page()); std::thread::sleep(std::time::Duration::from_millis(300)) }
+    // Copied in by itself (as AWS copied it into Canada): the account's section says it is on its way.
     account.replaying(include_str!("../fixtures/aws/images/01-create.jsonl"), &[("ca-central-1", "eu-north-1")]);
     let (status, to, said) = common::post(&link, "/aws/image", &[("region", "eu-north-1")]);
     assert!(status == 303 && to == "/?p=plane", "{status} {to} {}", common::words(&said));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !page().contains("Copying the image into Stockholm: about ten minutes") { assert!(std::time::Instant::now() < end, "{}", page()); std::thread::sleep(std::time::Duration::from_millis(300)) }
+    while !page().contains("It is being copied in: about ten minutes.") { assert!(std::time::Instant::now() < end, "{}", page()); std::thread::sleep(std::time::Duration::from_millis(300)) }
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -6847,7 +6968,7 @@ fn removing_aws_when_aws_answers_nothing_forgets_it_and_says_what_is_left_there(
     let served = serve(|c| {
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"account_usd":{"aws":100.0},"aws_budget":{"stop":false},"default":"aws","rules":[{"repo":"acme/*","cloud":"aws"}],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare"}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"account_usd":{"aws":100.0},"aws_budget":{"stop":false},"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare"}]}"#);
     let home = signed_in(&served);
     let (mut child, link) = dashboard(&home);
     // (Runners is not opened in the browser: while AWS is asked about the account it reads itself again every few
@@ -6857,10 +6978,10 @@ fn removing_aws_when_aws_answers_nothing_forgets_it_and_says_what_is_left_there(
     b.goto(&format!("{}/job/view?id=0", link.split("/?").next().unwrap()));
     let (got, text) = post(&mut b, "/runners/remove", &[("cloud", "aws")]);
     assert!(got < 400, "{got} {text}");
-    // Forgotten: out of the order (on-demand with it), its rule and default gone, its budget too.
+    // Forgotten: out of the order (on-demand with it), its budget too.
     until("forgotten", || served.aws.settings(PLANE).iter().any(|(k, v)| k == "AWS_RUNNERS" && v == "off"));
     let routing: serde_json::Value = serde_json::from_str(&served.aws.settings(PLANE).into_iter().find(|(k, _)| k == "ROUTING").unwrap().1).unwrap();
-    assert!(routing["order"].as_array().unwrap().iter().all(|p| p["cloud"] != "aws" && p["cloud"] != "aws-on-demand") && routing["rules"].as_array().unwrap().is_empty() && routing["aws_budget"].is_null(), "{routing}");
+    assert!(routing["order"].as_array().unwrap().iter().all(|p| p["cloud"] != "aws" && p["cloud"] != "aws-on-demand") && routing["aws_budget"].is_null(), "{routing}");
     // Said on the next page, with what could not be deleted there (AWS answering nothing): its role, its budget.
     // (Read by this test alone, as the page's own look reads it: kept until a read takes it, and set only once what
     // the removal tried in AWS has ended, which with AWS answering nothing takes its time on a slow runner.)
@@ -7207,17 +7328,17 @@ fn repositories_on_a_control_plane_too_old_for_more_organizations_or_gitlabs_say
 }
 
 #[test]
-fn providers_in_the_order_that_this_control_plane_has_not_added_are_said_and_rules_from_before_shown() {
+fn providers_in_the_order_that_this_control_plane_has_not_added_are_said() {
     let Some(mut b) = Browser::open(1300, 900) else { eprintln!("no Chrome here: skipped"); return };
     // Cloudflare's containers added; the order (as after a move) names Modal too, then AWS's on-demand machines.
     let served = serve(|_| {});
     let home = home(&served);
     for (order, said) in [(r#"[{"cloud":"cloudflare"},{"cloud":"modal"}]"#, "Modal is not added to this control plane yet · Add it"),
         (r#"[{"cloud":"cloudflare"},{"cloud":"modal"},{"cloud":"aws-on-demand"}]"#, "are not added to this control plane yet · Add them")] {
-        served.aws.put(&format!("/superci/{PLANE}/ROUTING"), &format!(r#"{{"default":null,"rules":[{{"repo":"acme/*","cloud":"cloudflare"}}],"order":{order}}}"#));
+        served.aws.put(&format!("/superci/{PLANE}/ROUTING"), &format!(r#"{{"order":{order}}}"#));
         let (mut child, link) = dashboard(&home);
         b.goto(&format!("{link}&p=runners"));
-        b.wait(&format!("{} && {}", reads(said), reads("acme/* only uses")));
+        b.wait(&reads(said));
         let _ = child.kill();
     }
     let _ = std::fs::remove_dir_all(&home);
@@ -7446,10 +7567,11 @@ fn a_change_needing_a_cloud_noted_as_ended_or_given_for_the_run_says_which() {
     served.aws.put(&format!("/superci/{PLANE}/LAUNCHERS"), r#"[{"cloud":"cloudflare","url":"https://superci-runners.acme.workers.dev"},{"cloud":"modal","url":"https://acme--superci-runners.modal.run"}]"#);
     let home = signed_in(&served);
     let file = home.join("workspaces/default/sign-ins.json");
-    let (mut child, link) = dashboard(&home);
+    let (child, link) = dashboard(&home);
     b.goto(&link);
     b.wait("document.querySelector('main') !== null");
-    let _ = child.kill();
+    // Reap the old dashboard before changing its saved sign-ins. Its last write must have ended.
+    drop(child);
     let mut kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     for k in ["aws", "aws_more"] { kept.as_object_mut().unwrap().remove(k); }
     for k in ["aws_ended", "cloudflare_ended", "modal_ended"] { kept[k] = true.into(); }
@@ -8120,7 +8242,7 @@ fn the_upkeep_forgets_what_is_past_waits_a_job_tried_again_for_room_and_says_why
     let job = |id: u64| served.store.under(&format!("job:{id}")).into_iter().find(|(k, _)| *k == format!("job:{id}")).map(|(_, j)| j).unwrap_or_default();
     assert!(job(a)["state"] == "running" && job(b)["state"] == "launched", "{} {}", job(a), job(b));
     // One at once on Cloudflare from now on.
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"cloudflare","max_jobs":1}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"cloudflare","max_jobs":1}]}"#);
     served.later(4 * 60_000);
     served.upkeep();
     assert!(served.store.under("live:81").is_empty() && served.store.under("live:82").is_empty(), "past caring for");
@@ -8284,7 +8406,7 @@ fn runs_from_a_computer_cancelled_or_failed_on_their_machines_are_ended_by_the_u
     let served = serve(|c| {
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"cloudflare"}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"cloudflare"}]}"#);
     served.github.put_object(&format!("{}/{}", superci_core::cache::bucket(PLANE, "us-east-1"), superci_core::cache::program_key("x86_64")), b"program");
     let key = format!("superci_run_{}", "02".repeat(16));
     served.aws.put(&format!("/superci/{PLANE}/READ_KEY_4102444800_bot+x"), &format!("{}:runs", superci_core::crypto::sha256_hex(key.as_bytes())));
@@ -8400,7 +8522,7 @@ fn jobs_off_the_usual_way_are_noted_failed_at_once_or_taken_back_as_their_events
     assert!(job(i)["state"] == "done" && job(i)["conclusion"] == "failure", "{}", job(i));
 
     // Kept waiting: one with no label, nowhere to run it now (the containers off); a GitLab one of a connection gone.
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"cloudflare","off":true}]}"#);
     let waiting = |id: u64, provider: &str, gitlab: &str, label: &str| serde_json::json!({ "job_id": id, "run_id": 1, "repo": "acme/app", "state": "waiting", "provider": provider, "gitlab": gitlab, "label": label,
         "project_id": superci_testkit::gitlab::PROJECT, "at_ms": now, "installation_id": 42, "cloud": "", "seen_in_progress": false }).to_string();
     // A machine whose GitHub job ended untold, its runner's name not kept; a GitLab job's, the same.
@@ -8452,7 +8574,7 @@ fn aws_starts_that_find_no_image_run_out_of_time_or_meet_the_accounts_limit_say_
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
-    let routing = |order: &str| served.aws.put(&format!("/superci/{PLANE}/ROUTING"), &format!(r#"{{"default":null,"rules":[],"order":{order}}}"#));
+    let routing = |order: &str| served.aws.put(&format!("/superci/{PLANE}/ROUTING"), &format!(r#"{{"order":{order}}}"#));
     let state = |id: u64| served.store.under(&format!("job:{id}")).into_iter().find(|(k, _)| *k == format!("job:{id}")).map(|(_, j)| j).unwrap_or_default();
     let edit = |id: u64, f: &dyn Fn(&mut serde_json::Value)| { let mut j = state(id); f(&mut j); served.store.0.lock().unwrap().insert(format!("job:{id}"), j.to_string()); };
     let fresh = || { served.aws.fail_none(); served.aws.during.lock().unwrap().clear(); served.store.0.lock().unwrap().retain(|k, _| !k.starts_with("aws:") && !k.starts_with("spot:")); served.store.0.lock().unwrap().insert("aws:no-fleet".into(), served.now_ms().to_string()); };
@@ -8571,7 +8693,7 @@ fn aws_networks_refused_to_the_role_or_by_the_organization_and_traffic_refused_a
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws-on-demand"},{"cloud":"aws","off":true},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws-on-demand"},{"cloud":"aws","off":true},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -8730,14 +8852,8 @@ fn jobs_named_for_aws_where_it_is_not_connected_say_so_and_account_limits_with_r
         served.store.under(&format!("job:{id}"))[0].1.clone()
     };
     let not_here = |j: &serde_json::Value| j["machine_id"].is_null() && j["state"] != "launched";
-    // By its label; by a rule for its repository; by the default.
+    // By its label.
     let j = job("superci/provider=aws");
-    assert!(not_here(&j), "{j}");
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"rules":[{"repo":"acme/*","cloud":"aws"}]}"#);
-    let j = job("superci");
-    assert!(not_here(&j), "{j}");
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":"aws"}"#);
-    let j = job("superci");
     assert!(not_here(&j), "{j}");
     // Limits on its own account, with room left: started.
     served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"account_usd":{"cloudflare":500},"account_daily_usd":{"cloudflare":50}}"#);
@@ -10221,6 +10337,34 @@ fn the_changelog_says_what_updating_asks_for_and_nothing_of_a_control_plane_that
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A control plane whose spot machines start in two regions, each allowing 300 spot CPUs: its page, opened first (no
+/// Runners page before it), says 600 at once across both, and each region's own 300.
+#[test]
+fn the_control_plane_page_adds_up_the_spot_cpus_of_each_region_its_spot_machines_start_in() {
+    let served = serve(|c| {
+        (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
+    });
+    served.connect_github();
+    served.aws.put(&format!("/superci/{PLANE}/AWS_REGIONS"), r#"["us-east-1","us-east-2"]"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws","regions":["us-east-1","us-east-2"]},{"cloud":"aws-on-demand","regions":["us-east-1"]}]}"#);
+    for region in ["us-east-1", "us-east-2"] {
+        served.aws.fail(&format!("ServiceQuotasV20190624.GetServiceQuota|servicequotas.{region}"), 200, r#"{"Quota":{"QuotaCode":"L-34B43A08","ServiceCode":"ec2","Value":300.0}}"#, None);
+    }
+    let home = signed_in(&served);
+    let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_VIEWS_S", "0")]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let page = loop {
+        let page = common::words(&common::part(&link, "/?p=plane&fragment=1").1);
+        if page.contains("600 spot") { break page }
+        assert!(std::time::Instant::now() < end, "{page}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    assert!(page.contains("150 jobs of the default size at a time on spot, across N. Virginia, Ohio"), "{page}");
+    assert!(page.contains("Ohio us-east-2") && page.matches("300 spot CPUs").count() == 2, "each region's own: {page}");
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn aws_spot_in_one_region_far_from_github_with_few_cpus_and_refused_by_the_role_is_said_in_its_settings() {
     let served = serve(|c| {
@@ -10490,7 +10634,7 @@ fn jobs_waiting_for_room_start_once_there_is_some_and_one_waiting_a_day_is_given
     let served = serve(|_| {});
     served.connect_github();
     served.connect_gitlab();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"cloudflare","max_jobs":1}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"cloudflare","max_jobs":1}]}"#);
     let (a, q) = served.github.queue("first", "superci", served.now_ms()); served.webhook(q); served.webhook(served.github.start(a));
     let (_, q) = served.github.queue("waits", "superci", served.now_ms()); served.webhook(q);
     let (_, p) = served.gitlab.pending("gl-waits", &["superci"], served.now_ms()); served.gitlab_webhook(p);
@@ -10559,7 +10703,7 @@ fn a_cloud_that_answers_nothing_is_a_note_on_the_pages_which_keep_working() {
     let Some(mut b) = Browser::open(1300, 900) else { eprintln!("no Chrome here: skipped"); return };
     // A control plane in AWS with a Modal launcher; Modal signed in, and answering nothing at all.
     let served = serve(|_| {});
-    served.aws.put(&format!("/superci/{PLANE}/LAUNCHERS"), r#"[{"cloud":"modal","url":"https://acme--superci-runners.modal.run"}]"#);
+    served.aws.put(&format!("/superci/{PLANE}/LAUNCHERS"), r#"[{"cloud":"modal","url":"https://acmeorg--superci-runners.modal.run"}]"#);
     let home = signed_in(&served);
     let file = home.join("workspaces/default/sign-ins.json");
     let mut kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -10610,7 +10754,7 @@ fn the_aws_account_card_says_what_each_kind_of_account_allows_and_whose_rule_a_r
         ("AWS not answering", vec![("DescribeVpcs".into(), 503, superci_testkit::ec2_error("Unavailable", "The service is unavailable. Please try again shortly."))],
             &["Not known", "AWS did not answer when asked what this account allows"]),
         ("the runner image in none of its regions", vec![("DescribeImages".into(), 200, "<DescribeImagesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\"><requestId>00000000-0000-4000-8000-000000000001</requestId><imagesSet/></DescribeImagesResponse>".into())],
-            &["Runner image\nNot in", "No job can start there until it is copied in"]),
+            &["Runner image\nNot in", "It is copied in as a control plane or its runners are set up there"]),
     ];
     for (what, fails, says) in cases {
         let served = serve(|c| {
@@ -10674,7 +10818,7 @@ fn jobs_aws_refuses_say_on_their_pages_what_became_of_them_for_every_pair_of_ref
     });
     served.connect_github();
     // AWS only (its containers off in the order): a refusal is not passed on to Cloudflare.
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     // What AWS answers that is not refused: as it answered Test (its images, network, a machine started).
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let refusal = |code: &str| match code {
@@ -10693,11 +10837,11 @@ fn jobs_aws_refuses_say_on_their_pages_what_became_of_them_for_every_pair_of_ref
     let (mut said, mut later): (std::collections::BTreeMap<String, usize>, std::collections::BTreeMap<String, usize>) = Default::default();
     // Each kind of job, and three setups beside: on-demand turned off, Cloudflare after AWS (a refusal passes the job
     // on), and a second region (the first refusing, the second as answered).
-    let only_aws = r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#;
+    let only_aws = r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#;
     let kinds: Vec<(&str, &str, Option<&str>)> = vec![("superci", only_aws, None), ("superci/spot=false", only_aws, None), ("superci/gpu=any", only_aws, None), ("superci/gpu=any/spot=false", only_aws, None),
         ("superci/cpu=2/arch=arm64", only_aws, None),
-        ("superci", r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand","off":true},{"cloud":"cloudflare","off":true}]}"#, None),
-        ("superci", r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare"}]}"#, None),
+        ("superci", r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand","off":true},{"cloud":"cloudflare","off":true}]}"#, None),
+        ("superci", r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare"}]}"#, None),
         ("superci", only_aws, Some(r#"["us-east-1","us-east-2"]"#))];
     for (label, routing, regions) in kinds {
         served.aws.put(&format!("/superci/{PLANE}/ROUTING"), routing);
@@ -10805,7 +10949,7 @@ fn each_kind_of_label_gets_its_aws_machine_and_its_page_says_which() {
     served.connect_gitlab();
     // (Behind its public address: its machines get their own links, Linux's and Windows'.)
     *served.public.lock().unwrap() = Some("https://plane.acme.test".into());
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let labels = ["superci", "superci/cpu=8", "superci/cpu=2/ram=16", "superci/arch=arm64", "superci/os=windows", "superci/scratch=ramdisk", "superci/scratch=localdisk", "superci/family=c8id",
         "superci/family=m7gd/scratch=localdisk", "superci/disk=200/disk-speed=500", "superci/disk-iops=6000", "superci/gpu=any", "superci/image=ubuntu26", "superci/image=ubuntu26/docker-cache=true",
@@ -11282,7 +11426,7 @@ mod github_in_browser {
         // Listed, with its repository and its page at GitHub.
         let jobs = json(&home, &["jobs", "list"]).1;
         let listed = &jobs["jobs"][0];
-        assert_eq!((listed["job"].as_str(), listed["ended"].as_str()), (Some("test"), Some("passed")), "{jobs}");
+        assert_eq!((listed["job"].as_str(), listed["status"].as_str()), (Some("test"), Some("passed")), "{jobs}");
         assert!(listed["link"].as_str().unwrap().starts_with("https://github.com/acme/app/actions/runs/"), "{jobs}");
         // Its log, from GitHub.
         let o = superci(&home, &["jobs", "retrieve", &id.to_string()]);
@@ -12183,7 +12327,7 @@ mod gitlab_in_browser {
 
         let jobs = json(&home, &["jobs", "list"]).1;
         let listed = &jobs["jobs"][0];
-        assert_eq!((listed["job"].as_str(), listed["ended"].as_str()), (Some("test"), Some("passed")), "{jobs}");
+        assert_eq!((listed["job"].as_str(), listed["status"].as_str()), (Some("test"), Some("passed")), "{jobs}");
         assert_eq!(listed["link"].as_str(), Some(format!("https://gitlab.com/acme/app/-/jobs/{id}").as_str()), "{jobs}");
         let o = superci(&home, &["jobs", "retrieve", &id.to_string()]);
         let said = String::from_utf8_lossy(&o.stdout);
@@ -12887,7 +13031,7 @@ mod runs_suite_in_browser {
 
     #[test]
     fn a_run_is_started_as_a_labelled_pull_request_or_a_manual_start_with_its_inputs_as_github_would_send_them() {
-        let workflow = "on:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      record:\n        type: boolean\n        default: false\njobs:\n  tests:\n    if: contains(github.event.pull_request.labels.*.name, 'e2e-recordings') || inputs.record\n    runs-on: superci\n    steps:\n      - run: make test\n";
+        let workflow = "on:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      record:\n        type: boolean\n        default: false\njobs:\n  tests:\n    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (contains(github.event.pull_request.labels.*.name, 'e2e-recordings') || inputs.record)\n    runs-on: superci\n    steps:\n      - run: make test\n";
         let started = |args: &[&str], runs: bool| {
             let served = serve(|_| {});
             let dir = checkout();
@@ -12907,9 +13051,13 @@ mod runs_suite_in_browser {
             let _ = std::fs::remove_dir_all(&dir);
             (said, kept, taken)
         };
-        // A pull request with the label: its job runs, the payload labelled; without it, skipped.
+        // A pull request with the label: its job runs, the payload labelled; without it, skipped. It is one of the
+        // repository's own branches, said as GitHub says it: a job kept from forks' pull requests runs.
         let (_, kept, taken) = started(&["--event=pull_request", "--label=wip", "--label=e2e-recordings"], true);
         assert!(taken.contains("e2e-recordings") && taken.contains("head_ref"), "{taken}");
+        let (pr, repository) = (&kept["event"]["pull_request"], &kept["event"]["repository"]);
+        assert!(repository["full_name"].is_string() && pr["head"]["repo"] == *repository && pr["base"]["repo"] == *repository && pr["base"]["ref"] == repository["default_branch"], "{kept}");
+        assert_eq!(pr["head"]["label"].as_str(), Some(format!("{}:{}", repository["owner"]["login"].as_str().unwrap(), pr["head"]["ref"].as_str().unwrap()).as_str()), "{kept}");
         assert_eq!((kept["event"]["action"].as_str(), kept["event"]["label"]["name"].as_str(), kept["event"]["pull_request"]["labels"][1]["name"].as_str(), kept["event"]["pull_request"]["head"]["ref"].is_string()), (Some("labeled"), Some("e2e-recordings"), Some("e2e-recordings"), true), "{kept}");
         let (said, _, _) = started(&["--event=pull_request"], false);
         assert!(said.contains("skipped"), "{said}");
@@ -13468,6 +13616,8 @@ mod runs_suite_in_browser {
             (job("    steps:\n      - run: echo\n        id: a\n      - wait: [b]\n"), &[], false),
             (job("    steps:\n      - wait: [a]\n        run: echo\n"), &[], false),
             (job("    steps:\n      - wait-all: true\n        if: always()\n"), &[], false),
+            // (A background step with an `if`, and the `wait` for it with one too, as written in a run that was dropped.)
+            (job("    steps:\n      - id: a\n        run: sleep 1\n        background: true\n        if: github.event_name == 'push'\n      - wait: [a]\n        if: always()\n"), &[], false),
             (job("    steps:\n      - parallel: []\n"), &[], false),
             (job("    steps:\n      - parallel:\n          - run: echo a\n        name: two keys\n"), &[], false),
             (job("    steps:\n      - parallel:\n          - parallel:\n              - run: echo\n"), &[], false),
@@ -13493,9 +13643,50 @@ mod runs_suite_in_browser {
             let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
             assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"), "case {i}: {said}");
             if *ok { assert!(o.status.success(), "case {i}: {said}\n{text}") }
+            // A step that cannot be handed to its runner: refused here, saying where, and nothing started. (Started, its
+            // job was never handed out, and the run never ended.)
+            if i <= 9 {
+                assert!(!o.status.success() && !said.contains("started") && (said.contains(".github/workflows/ci.yml, the job t: line ") || said.contains("has no steps")), "case {i}: {said}");
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // The same in a workflow a job calls: refused by the control plane as the run is made, saying which job.
+        let called = "on: workflow_call\njobs:\n  t:\n    runs-on: superci\n    steps:\n      - id: a\n        run: sleep 1\n        background: true\n      - wait: [a]\n        if: always()\n";
+        let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  c:\n    uses: ./.github/workflows/called.yml\n"), (".github/workflows/called.yml", called)]);
+        let runs = served.store.under("run:").len();
+        let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains("the job c / t: line 9: a `wait` step always runs; it takes no `if`"), "{said}");
+        assert_eq!(served.store.under("run:").len(), runs, "no run made");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A called workflow's job with no steps: refused by the control plane as it is, not said as a line.
+        let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  c:\n    uses: ./.github/workflows/called.yml\n"), (".github/workflows/called.yml", "on: workflow_call\njobs:\n  t:\n    runs-on: superci\n")]);
+        let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains("has no steps") && !said.contains("the job c / t:"), "{said}");
+        assert_eq!(served.store.under("run:").len(), runs, "no run made");
+        let _ = std::fs::remove_dir_all(&dir);
         super::seen_in_browser(&served);
+    }
+
+    /// A job nothing can run (macOS): followed, it is said as ended with the control plane's word for why.
+    #[test]
+    fn a_followed_job_nothing_can_run_is_said_as_ended_with_why() {
+        let served = serve(|_| {});
+        let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  mac:\n    runs-on: superci/os=macos\n    steps:\n      - run: echo\n")]);
+        // (Followed: the control plane's upkeep moves the run on, as its schedule would; a minute at most.)
+        let mut child = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > end { let _ = child.kill(); panic!("the run was never said to end") }
+            served.later(30_000);
+            served.upkeep();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let o = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains("Ended: failure: nowhere to run macOS"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13598,6 +13789,50 @@ mod runs_suite_in_browser {
     }
 
     #[test]
+    fn a_matrix_with_max_parallel_starts_no_more_of_its_jobs_at_once_and_the_next_as_one_ends() {
+        let served = serve(|_| {});
+        // (Beside a job of its own, going all along: only the matrix's own jobs count toward its limit.)
+        let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  lint:\n    runs-on: superci\n    steps:\n      - run: echo\n  test:\n    runs-on: superci\n    strategy:\n      max-parallel: 2\n      matrix:\n        shard: [1, 2, 3]\n    steps:\n      - run: echo ${{ matrix.shard }}\n")]);
+        let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let run = run_of(&served);
+        let states = || served.store.under(&format!("run:{run}"))[0].1["jobs"].as_array().unwrap().iter().filter(|j| j["name"] != "lint").map(|j| j["state"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let lint = runner_of(&served, &run, "lint");
+        assert_eq!(states(), ["started", "started", "pending"]);
+        let first = runner_of(&served, &run, "test (1)");
+        assert_eq!(plain(&first.handed(&served)["contextData"]["strategy"])["max-parallel"], 2.0);
+        first.take();
+        first.finish("succeeded");
+        // One ended: the third starts, and no more than two are going.
+        let third = runner_of(&served, &run, "test (3)");
+        assert_eq!(states(), ["done", "started", "started"]);
+        for r in [runner_of(&served, &run, "test (2)"), third, lint] { r.take(); r.finish("succeeded"); }
+        let record = served.store.under(&format!("run:{run}"))[0].1.clone();
+        assert!(record["jobs"].as_array().unwrap().iter().all(|j| j["result"] == "success"), "{record}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let with = |most: &str| checkout_with(&[(".github/workflows/ci.yml", format!("jobs:\n  test:\n    runs-on: superci\n    strategy:\n      max-parallel: {most}\n      matrix:\n        shard: [1, 2]\n    steps:\n      - run: echo\n").as_str())]);
+        // Written as no number of jobs (none, 0): the run is refused, saying so, and nothing starts.
+        for most in ["none", "0"] {
+            let dir = with(most);
+            let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && said.contains("the job test's max-parallel is not a number of jobs"), "{most}: {said}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // An expression read as the job starts: one that comes to no number of jobs sets no limit, and both start.
+        for most in ["${{ 'x' }}", "${{ 0 }}"] {
+            let dir = with(most);
+            let before: Vec<String> = served.store.under("run:").into_iter().map(|(k, _)| k).collect();
+            let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
+            assert!(o.status.success(), "{most}: {}", String::from_utf8_lossy(&o.stderr));
+            let (_, record) = served.store.under("run:").into_iter().find(|(k, _)| !before.contains(k)).unwrap();
+            assert!(record["jobs"].as_array().unwrap().iter().all(|j| j["state"] == "started"), "{most}: {record}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        super::seen_in_browser(&served);
+    }
+
+    #[test]
     fn a_job_that_may_fail_lets_the_run_go_on_and_one_past_its_timeout_is_ended() {
         let served = serve(|_| {});
         let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  flaky:\n    runs-on: superci\n    continue-on-error: true\n    steps:\n      - run: exit 1\n  after:\n    needs: flaky\n    runs-on: superci\n    timeout-minutes: 1\n    steps:\n      - run: sleep 600\n")]);
@@ -13658,7 +13893,7 @@ mod runs_suite_in_browser {
         assert!(out.status.success() && said.contains("The run ended: success"), "{said}");
         // Its summary says it was started again, and which job its first attempt was.
         let first_id = first_job["job_id"].to_string();
-        assert!(said.contains(&format!("Started again on an on-demand machine: AWS took back its spot machine (its first attempt was job {first_id}).")), "{said}");
+        assert!(said.contains(&format!("Started again further down the order: AWS took back its spot machine (its first attempt was job {first_id}).")), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
         super::seen_in_browser(&served);
     }
@@ -14563,7 +14798,7 @@ jobs:\n  first:\n    runs-on: &on superci\n    env: *envs\n    steps:\n      - i
         served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
         served.aws.replaying(include_str!("../fixtures/aws/launch/at-limits.jsonl"), &[("mixplane0001", superci_testkit::PLANE)]);
         // (Only AWS: Cloudflare off in the order, nowhere else to go.)
-        served.aws.put(&format!("/superci/{}/ROUTING", superci_testkit::PLANE), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+        served.aws.put(&format!("/superci/{}/ROUTING", superci_testkit::PLANE), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
         let dir = checkout_with(&[(".github/workflows/ci.yml", "jobs:\n  tests:\n    runs-on: superci/cpu=2\n    steps:\n      - run: make test\n")]);
         let o = superci(&served, &dir, &["runs", "create", "--workflow=.github/workflows/ci.yml", "--detach"]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -15381,16 +15616,7 @@ mod dashboard_suite_in_browser {
         let served = superci_testkit::serve(|_| {});
         let home = common::signed_in(&served);
         let (mut child, link) = common::dashboard(&home);
-        let routing = || served.aws.settings(superci_testkit::PLANE).into_iter().find(|(k, _)| k == "ROUTING").and_then(|(_, v)| serde_json::from_str::<serde_json::Value>(&v).ok()).unwrap_or_default();
         let post = |path: &str, fields: &[(&str, &str)]| common::post(&link, path, fields);
-        assert!(post("/routing", &[("action", "default"), ("cloud", "aws")]).0 < 400);
-        assert_eq!(routing()["default"], "aws");
-        assert!(post("/routing", &[("action", "add"), ("repo", "acme/*"), ("cloud", "cloudflare")]).0 < 400);
-        assert_eq!(routing()["rules"], serde_json::json!([{ "repo": "acme/*", "cloud": "cloudflare" }]));
-        let (status, _, said) = post("/routing", &[("action", "add"), ("repo", "not a repository"), ("cloud", "aws")]);
-        assert!(status == 400 && common::words(&said).contains("A repository is owner/name, owner/* or *"), "{status} {}", common::words(&said));
-        assert!(post("/routing", &[("action", "remove"), ("repo", "acme/*")]).0 < 400);
-        assert_eq!(routing()["rules"], serde_json::json!([]));
         assert_eq!(post("/routing", &[("action", "nothing-like-it")]).0, 400);
         let (status, _, said) = post("/routing", &[("action", "account_usd"), ("account", "aws"), ("usd", "40"), ("budget", "maybe")]);
         assert!(status == 400 && common::words(&said).contains("What AWS does at the limit is none, emails or stops"), "{status} {}", common::words(&said));
@@ -15413,9 +15639,9 @@ mod dashboard_suite_in_browser {
     fn changes_to_a_control_plane_that_does_not_answer_say_to_try_again() {
         let served = serve(|_| {});
         let home = common::signed_in(&served);
-        let silent = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://127.0.0.1:{}", l.local_addr().unwrap().port()) };
+        let silent = "http://127.0.0.1:1";
         let file = home.join("workspaces/default/sign-ins.json");
-        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace(&served.url, &silent)).unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace(&served.url, silent)).unwrap();
         let (mut child, link) = dashboard(&home);
         for (path, fields) in [("/routing", &[("action", "default"), ("cloud", "aws")][..]), ("/plane/update", &[("plane", "")]), ("/labels", &[("label", "superci-gpu")]),
             ("/runners/remove", &[("cloud", "cloudflare")])] {
@@ -15516,7 +15742,7 @@ fn a_machines_own_word_its_start_its_runners_log_its_lines_and_aws_taking_it_bac
     // (Behind its public address, as a deployed one is: its machines get links of their own.)
     *served.public.lock().unwrap() = Some("https://plane.acme.test".into());
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -15632,7 +15858,6 @@ fn where_each_job_goes_by_the_order_its_limits_rules_and_labels_is_said_on_its_p
             vec![("superci", "Starting"), ("superci", "Cloudflare runs 1 at once")]),
         ("a job too large for Cloudflare goes to AWS", r#"{"order":[{"cloud":"cloudflare"},{"cloud":"aws"}]}"#, false, vec![("superci/cpu=8", "m8a.2xlarge · 8 CPU"), ("superci", "4 CPU · 12 GB")]),
         ("a job only Cloudflare may run, too large for it", r#"{"order":[{"cloud":"cloudflare"},{"cloud":"aws"}]}"#, false, vec![("superci/provider=cloudflare/cpu=16", "Cloudflare")]),
-        ("a rule sends the repository to Cloudflare", r#"{"order":[{"cloud":"aws"},{"cloud":"cloudflare"}],"rules":[{"repo":"acme/*","cloud":"cloudflare"}]}"#, false, vec![("superci", "4 CPU · 12 GB")]),
         ("AWS spot past its month's limit: on-demand", r#"{"order":[{"cloud":"aws","monthly_usd":1.0},{"cloud":"cloudflare","off":true}]}"#, true, vec![("superci", "c8a.xlarge · 4 CPU Spot or on-demand On-demand")]),
         ("past its limit with on-demand off: nowhere", r#"{"order":[{"cloud":"aws","monthly_usd":1.0},{"cloud":"aws-on-demand","off":true},{"cloud":"cloudflare","off":true}]}"#, true, vec![("superci", "Nowhere to run the default machine: AWS reached its $1 a month")]),
         ("the whole CI past its month's limit", r#"{"order":[{"cloud":"aws"}],"monthly_usd":1.0}"#, true, vec![("superci", "reached its limit")]),
@@ -15647,12 +15872,8 @@ fn where_each_job_goes_by_the_order_its_limits_rules_and_labels_is_said_on_its_p
     let more: Vec<(&'static str, &'static str, bool, Vec<(&'static str, &'static str)>, Vec<(&str, &str)>)> = vec![
         ("the AWS account past its month's limit", r#"{"order":[{"cloud":"aws"},{"cloud":"cloudflare","off":true}],"account_usd":{"aws":1.0}}"#, true, vec![("superci", "the AWS account reached its $1 a month")], vec![]),
         ("the AWS account past its day's limit", r#"{"order":[{"cloud":"aws"},{"cloud":"cloudflare","off":true}],"account_daily_usd":{"aws":1.0}}"#, true, vec![("superci", "the AWS account reached its $1 a day")], vec![]),
-        ("a default and no order", r#"{"default":"aws"}"#, false, vec![("superci", "c8a.xlarge")], vec![]),
-        ("a default not added here", r#"{"default":"modal"}"#, false, vec![("superci", "Modal is not connected")], vec![]),
-        ("a rule naming a provider not added here", r#"{"rules":[{"repo":"acme/*","cloud":"modal"}]}"#, false, vec![("superci", "Modal is not connected")], vec![]),
         ("a label naming a provider not added here", r#"{"order":[{"cloud":"aws"}]}"#, false, vec![("superci/provider=modal", "Its label needs Modal runners")], vec![]),
         ("a label naming AWS, which the order leaves out", r#"{"order":[{"cloud":"cloudflare"}]}"#, false, vec![("superci/provider=aws", "c8a.xlarge")], vec![]),
-        ("a rule naming AWS, which the order leaves out", r#"{"order":[{"cloud":"cloudflare"}],"rules":[{"repo":"acme/*","cloud":"aws"}]}"#, false, vec![("superci", "c8a.xlarge")], vec![]),
         ("nothing connected", r#"{}"#, false, vec![("superci", "No cloud connected for jobs")], vec![("CONTAINERS", "off"), ("-aws", "")]),
         ("Cloudflare through a launcher", r#"{}"#, false, vec![("superci", "Status")], vec![("CONTAINERS", "off"), ("LAUNCHERS", launcher), ("-aws", "")]),
         ("Cloudflare's own containers and a launcher beside", r#"{}"#, false, vec![("superci", "Status")], vec![("LAUNCHERS", launcher), ("-aws", "")]),
@@ -15895,7 +16116,7 @@ mod commands_dashboard_in_browser {
                 &["A project of AWS's new sign-up: it works in Stockholm only", "The other 11 are refused. By its AWS organization (policy p-example1)", "16 on-demand · 32 spot", "Runner image In Stockholm", "Managed from account 222222222222"]),
             ("project-paid/look", include_str!("../fixtures/aws/project-paid/look.jsonl"), "Kind          an AWS project (AWS's new sign-up): it works in eu-north-1 only, and spot machines are refused",
                 &["AWS keeps it to Stockholm and allows it no spot machines, so jobs run on on-demand machines", "Spot machines Not allowed By its AWS organization (policy p-example2)", "5 on-demand · 5 spot",
-                    "Not in Stockholm No job can start there until it is copied in", "Managed from account 222222222222"]),
+                    "Not in Stockholm It is copied in as a control plane or its runners are set up there", "Managed from account 222222222222"]),
         ];
         for (name, recording, said, shown) in cases {
             let served = serve(|_| {});
@@ -16338,7 +16559,7 @@ fn the_sweep_places_a_cut_off_start_again_settles_what_a_machine_sent_and_takes_
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -16393,7 +16614,7 @@ fn the_sweep_finds_out_what_became_of_jobs_whose_events_were_lost_and_says_it_on
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -16655,7 +16876,7 @@ fn a_runner_taking_another_jobs_work_swaps_machines_for_each_way_the_two_jobs_st
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -16743,7 +16964,7 @@ fn a_jobs_end_is_settled_for_each_way_its_record_stands_and_said_on_its_page() {
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -16834,7 +17055,7 @@ fn jobs_aws_took_back_are_run_again_once_their_runs_end_or_say_why_not_for_each_
         (c.aws_own, c.aws_own_creds) = (Some(("111111111111".into(), "us-east-1".into())), Some(superci_core::aws::Credentials { access_key_id: "ASIAX".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()), expires_at_ms: u64::MAX }));
     });
     served.connect_github();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -17240,7 +17461,7 @@ fn gitlab_jobs_on_aws_taken_back_retried_on_anothers_runner_and_cancelled_are_sa
     });
     *served.public.lock().unwrap() = Some("https://plane.acme.test".into());
     served.connect_gitlab();
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws","max_jobs":100},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -17489,6 +17710,10 @@ fn a_working_trees_parts_are_taken_or_refused_and_no_run_comes_of_them() {
     assert!(status == 200 && said.contains("\"url\":\"https://") && said.contains("\"later\":true"), "{status} {said}");
     let chain = (0..17).map(|i| format!("layer{i:04}")).collect::<Vec<_>>().join(",");
     assert_eq!(send(&served, &format!("id={tree}&part=0&link=1&layer=l0123456789abcdef&base={chain}"), vec![]).0, 400);
+    // (Sixteen is as many as a chain may have: taken, its layers looked for.)
+    let sixteen = (0..16).map(|i| format!("layer{i:04}")).collect::<Vec<_>>().join(",");
+    let (status, said) = send(&served, &format!("id={tree}&part=0&link=1&layer=l0123456789abcdef&base={sixteen}"), vec![]);
+    assert!(status == 200 && said.contains("\"base\":false"), "{status} {said}");
     let (status, said) = send(&served, &format!("id={tree}&part=0&link=1&layer=l0123456789abcdef&base=bgone0123456789"), vec![]);
     assert!(status == 200 && said.contains("\"base\":false"), "a base the bucket no longer has: {status} {said}");
     let (status, said) = send(&served, &format!("id={tree}&part=0&link=1&base=bgone0123456789"), vec![]);
@@ -17517,7 +17742,7 @@ fn a_gitlab_jobs_cache_is_kept_as_its_projects_once_its_job_began_and_settings_l
     served.connect_gitlab();
     // (Behind its public address: machines reach the cache at it.)
     *served.public.lock().unwrap() = Some("https://plane.acme.test".into());
-    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"default":null,"rules":[],"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
+    served.aws.put(&format!("/superci/{PLANE}/ROUTING"), r#"{"order":[{"cloud":"aws"},{"cloud":"aws-on-demand"},{"cloud":"cloudflare","off":true}]}"#);
     served.aws.replaying(include_str!("../fixtures/aws/launch/spot.jsonl"), &[]);
     let started: String = include_str!("../fixtures/aws/launch/on-demand.jsonl").lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["asked"].as_str().unwrap_or_default().contains("Action=RunInstances") && v["status"] == 200).map(|v| v["answer"].as_str().unwrap_or_default().to_string()).unwrap();
@@ -17640,6 +17865,11 @@ fn each_kind_of_machine_gets_the_cache_in_its_start_script_unless_it_is_turned_o
         { "digest": digest('b'), "size": 1000, "sources": [{ "registry": "ghcr.io", "repository": "acme/app" }, { "registry": "evil.example", "repository": "x" }, { "registry": "eu.gcr.io", "repository": "p/i" }, { "registry": "us-docker.pkg.dev", "repository": "../up" }] },
         { "digest": digest('c'), "size": 0 }, { "digest": digest('d'), "size": 999_999_999_999u64 }, { "digest": "sha256:short", "size": 10 }] }));
     assert!(status == 200 && said["layers"].is_object(), "{status} {said}");
+    // As large as a layer is converted: asked for; a byte more, not.
+    let (_, most) = call("layers-propose", serde_json::json!({ "layers": [{ "digest": digest('e'), "size": 4u64 << 30 }, { "digest": digest('f'), "size": (4u64 << 30) + 1 }] }));
+    assert!(most["layers"][digest('e')]["do"] == "upload" && most["layers"][digest('f')]["do"] != "upload", "{most}");
+    // An upload's id of sixteen characters at least: one of fifteen not even looked for.
+    assert_eq!((call("layers-uploaded", serde_json::json!({ "id": "fifteen-chars-a" })).0, call("layers-uploaded", serde_json::json!({ "id": "sixteen-chars-ab" })).0), (400, 404));
     // Its uploads said done: one with no id, one no upload has, and one it was given (nothing put there).
     let given = said["layers"].as_object().unwrap().values().find_map(|a| a["id"].as_str().map(str::to_string)).unwrap_or_default();
     assert!(!given.is_empty(), "an upload link for one of them: {said}");
@@ -18082,8 +18312,19 @@ fn a_modal_control_plane_is_deployed_given_sandboxes_and_deleted_from_the_dashbo
     until_page(&mut b, "p=planes", "acmeorg--superci-plane-mdplane00001");
     step("03-use");
     until_page(&mut b, "c=mdplane00001&p=planes", "Modal · acmeorg");
+    // Its Functions put in the order first (deployed then), so its own sandboxes deploy them again as they go on.
+    let functions = || {
+        served.aws.replaying(include_str!("../fixtures/runners/04-modal-agent.jsonl").lines().find(|l| l.contains("/AppList\"")).unwrap(), &[]);
+        let deploy: Vec<&str> = include_str!("../fixtures/modal/further/01-add.jsonl").lines().filter(|l| !l.contains("/AppList\"")).collect();
+        served.aws.replaying(&deploy.join("\n"), &[("mdplane00002", "mdplane00001")]);
+    };
+    functions();
+    quiet(&mut b);
+    let (got, text) = post(&mut b, "/routing?c=mdplane00001", &[("action", "put_back"), ("cloud", "modal-functions"), ("current", "modal-functions")]);
+    assert!(got < 400, "{got} {text}");
     // Its own sandboxes, switched on.
     step("04-sandboxes");
+    functions();
     quiet(&mut b);
     assert!(post(&mut b, "/runners/modal-own?c=mdplane00001", &[]).0 < 400);
     step("05-dashboard");
@@ -18224,9 +18465,9 @@ fn a_change_needing_a_cloud_whose_sign_in_is_over_says_so() {
     }
 }
 
-/// A control plane asked for in AWS where it could not run: a region the account's organization closes, one without
-/// the image jobs run on (both said before anything is made); then one that AWS stops, asked for again meanwhile,
-/// and started over, what it made removed (or said as left).
+/// A control plane asked for in AWS where it could not run: a region the account's organization closes (said before
+/// anything is made); then one that AWS stops, asked for again meanwhile, and started over, what it made removed (or
+/// said as left).
 #[test]
 fn a_control_plane_asked_for_where_it_cannot_run_is_refused_and_one_stopped_is_started_over() {
     let Some(mut b) = Browser::open(1300, 1000) else { eprintln!("no Chrome here: skipped"); return };
@@ -18240,8 +18481,6 @@ fn a_control_plane_asked_for_where_it_cannot_run_is_refused_and_one_stopped_is_s
     b.goto(&format!("{}/job/view?id=0", link.split("/?").next().unwrap()));
     let (got, text) = post(&mut b, "/plane/aws", &[("region", "eu-west-1"), ("account", "111111111111")]);
     assert!(got == 409 && text.contains("cannot use Ireland") && text.contains("organization"), "{got} {text}");
-    let (got, text) = post(&mut b, "/plane/aws", &[("region", "ca-central-1"), ("account", "111111111111")]);
-    assert!(got == 409 && text.contains("No job could start in Canada"), "{got} {text}");
     // One AWS stops (it answers nothing more), asked for again while it runs; then started over.
     served.aws.fail_none();
     served.aws.fail("CreateRole", 503, &superci_testkit::ec2_error("ServiceUnavailable", "Service is unavailable."), None);
@@ -19810,6 +20049,65 @@ fn finding_control_planes_with_awss_sign_in_over_or_the_only_cloud_not_answering
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A control plane that does not take this computer's key (it expired): Overview, which does not wait for the key,
+/// says why and what to do once the wait is over, rather than "Reading your control plane…" for ever.
+#[test]
+fn overview_says_its_control_plane_refuses_the_key_rather_than_reading_for_ever() {
+    let Some(mut b) = Browser::open(1300, 900) else { eprintln!("no Chrome here: skipped"); return };
+    let served = serve(|_| {});
+    let home = home(&served);
+    let plane = superci_testkit::PLANE;
+    served.aws.params.lock().unwrap().remove(&format!("/superci/{plane}/DEVICE_KEY_4102444800_TEST"));
+    let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_KEY_WAIT_S", "1")]);
+    b.goto(&link);
+    b.wait(&format!("{} && {}", shows("does not take this computer's key"), shows("superci login")));
+    let page = b.eval("document.querySelector('main').innerText").as_str().unwrap_or_default().to_string();
+    assert!(!page.contains("Reading your control plane"), "{page}");
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// This computer's key ended with its AWS sign-in (none can be handed until it signs in again): Overview says so at
+/// once, with the sign-in, rather than reading for ever or waiting to say it.
+#[test]
+fn overview_asks_for_the_sign_in_at_once_when_the_key_ended_with_it() {
+    let Some(mut b) = Browser::open(1300, 900) else { eprintln!("no Chrome here: skipped"); return };
+    let served = serve(|_| {});
+    let home = home(&served);
+    let plane = superci_testkit::PLANE;
+    served.aws.params.lock().unwrap().remove(&format!("/superci/{plane}/DEVICE_KEY_4102444800_TEST"));
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    k.as_object_mut().unwrap().remove("aws");
+    k.as_object_mut().unwrap().remove("key");
+    k["aws_ended"] = true.into();
+    std::fs::write(&file, k.to_string()).unwrap();
+    let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_KEY_WAIT_S", "600")]);
+    b.goto(&link);
+    b.wait(&format!("{} && {}", shows("Sign in to read your control plane"), shows("This computer's key for it has ended, and so has your AWS sign-in")));
+    let page = b.eval("document.querySelector('main').innerText").as_str().unwrap_or_default().to_string();
+    assert!(!page.contains("Reading your control plane") && !page.contains("superci login"), "{page}");
+    assert_eq!(b.eval(r#"!!document.querySelector('main form[action="/aws/signin"] button')"#), serde_json::json!(true));
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+    // Signed in, the key not taken (AWS refuses its write): no sign-in asked for, but why, once the wait is over.
+    let home = common::signed_in(&served);
+    served.aws.params.lock().unwrap().retain(|n, _| !n.contains("/DEVICE_KEY_"));
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    k.as_object_mut().unwrap().remove("key");
+    std::fs::write(&file, k.to_string()).unwrap();
+    served.aws.fail("AmazonSSM.PutParameter|DEVICE_KEY_", 400, &superci_testkit::json_error("AccessDeniedException", "User is not authorized to perform: ssm:PutParameter"), None);
+    let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_KEY_WAIT_S", "1")]);
+    b.goto(&link);
+    b.wait(&shows("does not take this computer's key"));
+    let page = b.eval("document.querySelector('main').innerText").as_str().unwrap_or_default().to_string();
+    assert!(!page.contains("Sign in to read your control plane"), "{page}");
+    served.aws.fail_none();
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A workspace whose control plane does not take this computer's key: its Settings still has what is this
 /// computer's own (its id, removing it when there are others), under the card that says why, and it is removed.
 #[test]
@@ -19985,6 +20283,26 @@ fn what_modal_says_beside_its_answers_is_a_line_above_the_pages() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A kind of image whose build this version pins RunsOn has deleted, as the control plane in use noted it: a line above
+/// every page with the build jobs boot instead and the way on (an update); nothing of another version's note, nor of a
+/// note without the build used.
+#[test]
+fn an_image_whose_pinned_build_runs_on_deleted_is_a_line_above_the_pages() {
+    let served = serve(|_| {});
+    let home = signed_in(&served);
+    let (mut child, link) = dashboard(&home);
+    let page = || common::words(&common::part(&link, "/?p=overview&fragment=1").1);
+    for (kind, used, version) in [("ubuntu26-full-x64", Some("20261120081426"), superci_core::plane::VERSION), ("ubuntu24-full-x64", Some("20261120081424"), "0.1.0"), ("ubuntu24-full-arm64", None, superci_core::plane::VERSION)] {
+        served.store.0.lock().unwrap().insert(format!("image:left:{kind}"), serde_json::json!({ "kind": kind, "pinned": "20261102081426", "used": used, "version": version }).to_string());
+    }
+    served.store.0.lock().unwrap().insert("image:left:windows25-full-x64".into(), serde_json::json!({ "pinned": "20261022175853", "used": "20261120175853", "version": superci_core::plane::VERSION }).to_string());
+    until("the line", || page().contains("RunsOn no longer has the Ubuntu 26.04 (x64) image this SuperCI was tested with. Jobs use its oldest one left, of 20 November 2026. Update SuperCI, then the control plane."));
+    let page = page();
+    assert!(page.matches("RunsOn no longer has").count() == 1, "{page}");
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A change a teammate makes on another computer, through the control plane (as their dashboard makes it).
 fn teammate_changes(served: &superci_testkit::Served, changes: serde_json::Value) {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
@@ -20041,6 +20359,87 @@ fn a_dialog_saved_after_a_teammate_changed_one_of_its_fields_keeps_theirs_or_say
     b.click("button.button", "Set it anyway");
     b.wait(&page_shows("Cloudflare's jobs at once is 2 now"));
     assert_eq!(pool()["max_jobs"], 2);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two AWS accounts signed in to, the runners page of a control plane in Cloudflare: AWS's Add carries the account its
+/// row names (the one in hand, 222222222222 here, not the first signed in to), and pressing it makes the runners there,
+/// with that account's sign-in alone; nothing asks which.
+#[test]
+fn the_runners_pages_add_for_aws_goes_into_the_account_its_row_names() {
+    let Some(mut b) = Browser::open(1300, 1000) else { eprintln!("no Chrome here: skipped"); return };
+    let served = serve(|_| {});
+    let plane = superci_testkit::front(&served.url, |method, target, status, body| if method == "POST" && target.starts_with("/aws/callback") { (200, br#"{"connected":true}"#.to_vec()) } else { (status, body) });
+    *served.aws.plane_url.lock().unwrap() = plane.clone();
+    let home = signed_in(&served);
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    k["plane"] = serde_json::json!({ "Cloudflare": { "account_id": "1111111111111111111111111111111a", "account_name": "Acme", "script": "superci", "url": plane, "plane_id": PLANE, "label": "superci" } });
+    let first = k["aws"].clone();
+    let mut other = first.clone();
+    other["account_id"] = "222222222222".into();
+    other["creds"]["access_key_id"] = "ASIATWO".into();
+    (k["aws"], k["aws_more"]) = (other, serde_json::json!([first]));
+    std::fs::write(&file, k.to_string()).unwrap();
+    served.aws.second_account("aws:ASIATWO", "222222222222");
+    // (Its role and network, as AWS answered them for a control plane in Cloudflare.)
+    for region in ["us-east-1", "us-east-2", "us-west-2"] { served.aws.replaying(include_str!("../fixtures/runners/08-move.jsonl"), &[("http://new-plane.test", &plane), ("us-east-1", region)]) }
+    let (mut child, link) = dashboard(&home);
+    b.goto(&format!("{link}&p=add-runners"));
+    b.wait("document.querySelector('form.aws-add input[name=account]')");
+    assert_eq!(b.eval("document.querySelector('form.aws-add input[name=account]').value"), "222222222222");
+    // (What connecting makes; looking for control planes reads IAM too, and is no change.)
+    let made = || served.aws.callers.lock().unwrap().iter().filter(|c| c["what"].as_str().is_some_and(|w| w.contains("iam.amazonaws.com") && (w.contains("Action=CreateRole") || w.contains("Action=PutRolePolicy")))).map(|c| c["who"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    assert!(made().is_empty());
+    // (Signed in to Cloudflare, where the control plane is told of its role, only now: its control plane is no Worker the
+    // stand-in's Cloudflare lists, and a page finding control planes there would take it for one that is gone.)
+    let mut k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    k["cloudflare"] = serde_json::json!({ "access": "cloudflare-access-for-tests", "expires_at_ms": 4102444800000u64, "refresh": "cloudflare-refresh-for-tests" });
+    std::fs::write(&file, k.to_string()).unwrap();
+    b.eval("document.querySelector('form.aws-add button.primary').click()");
+    until("the control plane told of its role", || served.aws.worker_secrets.lock().unwrap().get("superci").is_some_and(|m| m.contains_key("AWS_CONNECT")));
+    assert!(!made().is_empty() && made().iter().all(|w| w == "aws:ASIATWO"), "{:?}", made());
+    assert!(!b.eval("document.body.innerText").as_str().unwrap_or_default().contains("Which AWS account?"));
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two Modal workspaces signed in to: the runners page's Add for Modal carries the workspace its row names (the one in
+/// hand, acme-two here), and pressing it deploys there, with that workspace's sign-in alone; nothing asks which.
+#[test]
+fn the_runners_pages_add_for_modal_goes_into_the_workspace_its_row_names() {
+    let Some(mut b) = Browser::open(1300, 1000) else { eprintln!("no Chrome here: skipped"); return };
+    let served = serve(|_| {});
+    let home = signed_in(&served);
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let session = |w: &str| serde_json::json!({ "token_id": format!("ak-{w}"), "token_secret": format!("as-{w}"), "workspace": w });
+    (k["modal"], k["modal_more"]) = (session("acme-two"), serde_json::json!([session("acmeorg")]));
+    std::fs::write(&file, k.to_string()).unwrap();
+    // (Each its own: acme-two's sign-in reaches acme-two's apps alone. Each workspace's token, as Modal answered one.)
+    served.aws.apart("modal:ak-acme-two", "acme-two");
+    // (Its launcher deployed as Modal answered a real deploy; no app of a control plane listed.)
+    let deployed: Vec<&str> = include_str!("../fixtures/modal/further/01-add.jsonl").lines().filter(|l| !l.contains("/AppList\"")).collect();
+    served.aws.replaying(include_str!("../fixtures/runners/04-modal-agent.jsonl").lines().find(|l| l.contains("/AppList\"")).unwrap(), &[]);
+    served.aws.replaying(&deployed.join("\n"), &[("mdplane00002", PLANE)]);
+    // (Its address, once deployed, served here.)
+    served.aws.workers.lock().unwrap().insert(format!("acme-two--superci-runners-{PLANE}.modal.run"), served.url.clone());
+    let (mut child, link) = dashboard(&home);
+    b.goto(&format!("{link}&p=add-runners"));
+    let field = r#"document.querySelector('form[action="/runners/modal"] input[name=account]')"#;
+    b.wait(field);
+    assert_eq!(b.eval(&format!("{field}.value")), "acme-two");
+    // (What a deploy asks of Modal; finding control planes only reads.)
+    let changes = |who: &str| served.aws.callers.lock().unwrap().iter().filter(|c| c["who"] == who && c["what"].as_str().is_some_and(|w| ["AppGetOrCreate ", "ImageGetOrCreate ", "SandboxCreate "].iter().any(|m| w.starts_with(m)))).count();
+    let (two, org) = (changes("modal:ak-acme-two"), changes("modal:ak-acmeorg"));
+    b.eval(r#"document.querySelector('form[action="/runners/modal"] button').click()"#);
+    // Its launcher, in acme-two, kept as the control plane's.
+    let kept = || format!("{:?} {:?}", served.aws.settings(PLANE), served.store.0.lock().unwrap().get("settings"));
+    until("its launcher kept", || kept().contains(&format!("https://acme-two--superci-runners-{PLANE}")));
+    assert!(changes("modal:ak-acme-two") > two && !kept().contains("https://acmeorg--"), "{}", kept());
+    assert!(!b.eval("document.body.innerText").as_str().unwrap_or_default().contains("Which Modal workspace?"));
+    assert_eq!(changes("modal:ak-acmeorg"), org, "nothing done in acmeorg");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
 }

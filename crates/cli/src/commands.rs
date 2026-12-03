@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::dashboard::{day_of, job_start_lines, job_words, plane_json, read_keys, run_words, runs_of, with_hosts, Background, Dashboard, Task, AWS_ENDED, NOT_SIGNED_IN};
+use crate::dashboard::{day_of, now_ms, job_start_lines, job_words, plane_json, read_keys, run_words, runs_of, with_hosts, Background, Dashboard, Task, AWS_ENDED, NOT_SIGNED_IN};
 use crate::plane::Plane;
 use crate::view::{PlaneView, DASHBOARD_VERSION};
 use crate::store;
@@ -20,38 +20,40 @@ const HELP: &[(&str, &str, &str)] = &[
     ("dashboard", "  superci dashboard                 Opens your dashboard in the browser (on this machine only, while it runs).",
         "Set up or find SuperCI in your cloud, connect repositories and runner providers, and see your jobs. It opens signed in\nonce you have signed in before. Ctrl-C stops it; your runners keep working without it. With several workspaces it opens on the\none shown last, and the name at the top of its sidebar switches between them.\n\n  --no-browser    Prints its link without opening it."),
     ("login", "  superci login [CLOUD]             Signs in with a cloud in the browser (aws, cloudflare, modal), and ends.",
-        "A person signs in once; SuperCI keeps that sign-in in its own folder (~/.superci, by workspace) and commands use it\nfrom then on.\nWithout a cloud, the first screen asks which. AWS ends a sign-in after twelve hours at most: looking still works\nafter that, and a change in AWS asks for `superci login aws` again. A sign-in adds an account beside the others:\n`superci login aws --add` signs in to one more AWS account.\n\n  --no-browser    Prints the link without opening it.\n  --add           One more AWS account, beside those signed in to."),
+        "A person signs in once; SuperCI keeps that sign-in in its own folder (~/.superci, by workspace) and commands use it\nfrom then on.\nWithout a cloud, the first screen asks which. AWS ends a sign-in after twelve hours at most: looking still works\nafter that, and a change in AWS asks for `superci login aws` again. A sign-in adds an account beside the others:\n`superci login aws --add` signs in to one more AWS account, `superci login modal --add` to one more Modal workspace.\n\n  --no-browser    Prints the link without opening it.\n  --add           One more AWS account, beside those signed in to."),
     ("logout", "  superci logout                    Removes SuperCI's sign-ins from this machine (the workspace's).",
         "It also asks Cloudflare to end its sign-in, and the control plane to forget this machine's key. Your control plane\nand runners keep working."),
     ("status", "  superci status                    The control plane in use: where, its version, whether jobs can run.",
         "With --json: the control plane, and under \"status\" everything it says of itself (repositories, runner providers,\nlimits, the latest jobs)."),
-    ("jobs", "  superci jobs list [--run=ID]\n  superci jobs retrieve ID [--bytes=N] [--out=FILE] [--tests]\n  superci jobs retrieve --run=ID [--job=NAME] [--out=FILE] [--tests]",
-        "list      The latest jobs: each one's id, how it ended, where it ran, how long, its cost, and why it failed. --run=ID:\n          that run's jobs only.\nretrieve  One job: how its start went step by step (what AWS was asked and answered, when its machine booted, when\n          its runner listened), and the end of its log: GitHub's (read with your App's token) or GitLab's, as far back as --bytes\n          says (200000 unless given, four million at most). --out=FILE: its whole log into FILE, whatever its size. GitHub keeps a job's log once the job has ended.\n          --tests: its tests instead, from its whole log: the ones that failed, each with its file and error, and how many\n          passed, failed and were skipped (what Vitest, Jest, Playwright, pytest, cargo and Go say in their output)."),
-    ("runs", "  superci runs list\n  superci runs retrieve ID [--tests]\n  superci runs create --workflow=FILE [--job=NAME] [--event=push|pull_request|workflow_dispatch] [--repo=OWNER/NAME] [--quiet] [--detach]\n  superci runs wait ID [--quiet]\n  superci runs cancel ID",
-        "A run is a workflow's jobs together (on GitLab, a pipeline's).\n\nlist      The latest runs: each one's id, how it stands, how many of its jobs ran here, how long it took (from its\n          first job queued to its last one over), what its machines cost together, and the job that was over last:\n          the one the run waited for.\nretrieve  One run with its jobs (every attempt of it, when it was run again). --tests: each failed job's tests too,\n          from its whole log: the ones that failed, with their files and errors, and where its artifacts are.\ncreate    Runs a workflow's job from this computer, as GitHub would run it, on a machine as any job here: the working\n          tree as it is (what git tracks, and new files it does not ignore), with nothing pushed. --workflow=FILE runs its\n          jobs (each combination of a matrix a job of its own, each job once those it needs have ended); --job=NAME\n          runs that job and those it needs. --event=push|pull_request|workflow_dispatch (push unless given), with the\n          payload GitHub would send (`github.event`) made from the working tree: --label=NAME, as often as needed,\n          a pull request's labels (added: its action labeled); --input=NAME=VALUE, a manual start's inputs (the rest\n          their defaults); --event-payload=FILE, JSON put over the payload. And what GitHub would give it and cannot\n          here: --secret=NAME=VALUE and --var=NAME=VALUE, as often as needed. --repo=OWNER/NAME: the GitHub repository
+    ("jobs", "  superci jobs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci jobs retrieve ID [--bytes=N] [--out=FILE] [--tests]\n  superci jobs retrieve --run=ID [--job=NAME] [--out=FILE] [--tests]",
+        "list      Jobs, the newest first: each one's id, how it stands, where it ran, how long, its cost, and why it failed.\n          --filter: only those it holds, as GitHub's search writes it (keys below): `repo:acme/app status:failed\n          created:>=-7d`; a value with spaces in double quotes; `key:a,b` either; `-key:a` not; times, numbers and\n          money compared (`>`, `<=`, `a..b`). --limit: how many (20 unless said, 100 at most). --after=ID: the page\n          after that job (the last line says the command). Any job the control plane keeps (ninety days).\nretrieve  One job the control plane keeps, the latest or an older one: how its start went step by step (what AWS was asked and answered, when its machine booted, when\n          its runner listened), and the end of its log: GitHub's (read with your App's token) or GitLab's, as far back as --bytes\n          says (200000 unless given, four million at most). --out=FILE: its whole log into FILE, whatever its size. GitHub keeps a job's log once the job has ended.\n          --tests: its tests instead, from its whole log: the ones that failed, each with its file and error, and how many\n          passed, failed and were skipped (what Vitest, Jest, Playwright, pytest, cargo and Go say in their output)."),
+    ("runs", "  superci runs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci runs retrieve ID [--tests]\n  superci runs create --workflow=FILE [--job=NAME] [--event=push|pull_request|workflow_dispatch] [--repo=OWNER/NAME] [--quiet] [--detach]\n  superci runs wait ID [--quiet]\n  superci runs cancel ID",
+        "A run is a workflow's jobs together (on GitLab, a pipeline's).\n\nlist      Runs, the newest first: each one's id, how it stands, how many of its jobs ran here, how long it took (from\n          its first job queued to its last one over), what its machines cost together, and the job that was over last:\n          the one the run waited for. --filter, --limit and --after as `superci jobs list` takes them (keys below).\nretrieve  One run kept (ninety days) with its jobs (every attempt of it, when it was run again). --tests: each failed job's tests too,\n          from its whole log: the ones that failed, with their files and errors, and where its artifacts are.\ncreate    Runs a workflow's job from this computer, as GitHub would run it, on a machine as any job here: the working\n          tree as it is (what git tracks, and new files it does not ignore), with nothing pushed. --workflow=FILE runs its\n          jobs (each combination of a matrix a job of its own, each job once those it needs have ended); --job=NAME\n          runs that job and those it needs. --event=push|pull_request|workflow_dispatch (push unless given), with the\n          payload GitHub would send (`github.event`) made from the working tree: --label=NAME, as often as needed,\n          a pull request's labels (added: its action labeled); --input=NAME=VALUE, a manual start's inputs (the rest\n          their defaults); --event-payload=FILE, JSON put over the payload. And what GitHub would give it and cannot\n          here: --secret=NAME=VALUE and --var=NAME=VALUE, as often as needed. --repo=OWNER/NAME: the GitHub repository
           it is of, when the checkout's origin is not GitHub's (else its cache is its own, apart from GitHub's jobs').\n          It waits for the run and prints its jobs' lines, then each step's result and time and what its machines cost;\n          it fails when the run does.\n          --quiet: each step's result, and the last lines of one that failed, not every line (for a coding agent).\n          --detach: says the run's id and ends; `superci runs wait ID` follows it.\nwait      Follows a run from a computer to its end, as create does.\ncancel    Stops a run, as GitHub's Cancel does: its jobs not started end (one whose `if` holds after a cancel, as\n          `always()`, runs), and a running one is told to stop (its steps have five minutes), then its machine ends. A GitHub run is cancelled by GitHub, asked with your App's token.\n\nOnly the jobs SuperCI ran are counted: a run's jobs on other runners are not known here."),
-    ("planes", "  superci planes list\n  superci planes create aws --region=us-east-1 [--account=ID] | cloudflare [--account=ID] | modal\n  superci planes update [ID]\n  superci planes move ID\n  superci planes allow [ID]\n  superci planes delete ID --confirm",
+    ("planes", "  superci planes list\n  superci planes create aws --region=us-east-1 [--account=ID] | cloudflare [--account=ID] | modal [--account=WORKSPACE]\n  superci planes update [ID]\n  superci planes move ID\n  superci planes allow [ID]\n  superci planes delete ID --confirm",
         "list      Every control plane found in the clouds signed in to. One is in use at a time.\ncreate    Puts a control plane in a cloud you are signed in to. Nothing else is needed first.\nupdate    Brings the control plane in use (or the one named) to this program's version.\nmove      Moves to another control plane you created: settings, history and runner providers go along, then\n          GitHub and GitLab are switched over. No job is lost.\nallow     Gives its AWS role what this version asks for (the dashboard's Control plane → Permissions → Allow).\ndelete    Deletes one that is not in use, with what was made for it in its cloud."),
-    ("runners", "  superci runners list\n  superci runners create aws [--region=us-east-1] | cloudflare [--account=ID] | modal | gcp --url=https://…\n  superci runners update CLOUD [--max-jobs=N|none] [--monthly-usd=N|none]\n                               [--regions=a,b,c] [--networks=\"REGION subnet-… sg-… [private]\"|none]\n                               [--location=enam|weur|auto|…] [--image=https://…|none]\n  superci runners order CLOUD...\n  superci runners delete CLOUD --confirm [--only-here] [--stop-jobs]",
-        "list      Runner providers in order, with their limits.\ncreate    Lets a cloud you are signed in to run jobs. --region: where AWS machines start, for a control plane that\n          is not in AWS itself. gcp needs no sign-in: --url is the address of the launcher you deployed there.\nupdate    A provider's settings: jobs at once, dollars a month (`none` lifts one), and where it starts machines:\n          --regions for aws and aws-on-demand (each its own; aws's spot machines start where a job costs least, the\n          first counted 15% cheaper; aws-on-demand's in order), --location for cloudflare. --networks (AWS's, a\n          network of your own per region; give it once per region) and --image (Cloudflare's) are the account's.\norder     aws (its spot machines), aws-on-demand, cloudflare, modal, gcp: the ones named, in that order; any not named is\n          taken out (its settings kept). A job goes to the first that can run it and is within its limits; when one\n          cannot start it, to the next.\ndelete    Takes it out and deletes what SuperCI made for it there (for gcp nothing: its launcher keeps running).\n          --only-here: forgets it without deleting its part (for when you cannot sign in there). --stop-jobs: also\n          when jobs are running on it."),
+    ("runners", "  superci runners list\n  superci runners create aws [--region=us-east-1] [--account=ID --name=WORD] | cloudflare [--account=ID] [--name=WORD] | modal [--account=WORKSPACE] [--name=WORD] | gcp --url=https://…\n  superci runners update CLOUD [--max-jobs=N|none] [--monthly-usd=N|none]\n                               [--regions=a,b,c] [--networks=\"REGION subnet-… sg-… [private]\"|none]\n                               [--location=enam|weur|auto|…] [--image=https://…|none]\n  superci runners order CLOUD...\n  superci runners delete CLOUD --confirm [--only-here] [--stop-jobs]",
+        "list      Runner providers in order, with their limits.\ncreate    Lets a cloud you are signed in to run jobs. --region: where AWS machines start, for a control plane that\n          is not in AWS itself. gcp needs no sign-in: --url is the address of the launcher you deployed there.\nupdate    A provider's settings: jobs at once, dollars a month (`none` lifts one), and where it starts machines:\n          --regions for aws and aws-on-demand (each its own; aws's spot machines start where a job costs least, the\n          first counted 15% cheaper; aws-on-demand's in order), --location for cloudflare.\n          --networks (AWS's, a\n          network of your own per region; give it once per region) and --image (Cloudflare's) are the account's.\norder     aws (its spot machines), aws-on-demand, cloudflare, modal (its sandboxes), modal-functions (preemptible, a third of a sandbox's price; deployed when put in, taken out until then), gcp: the ones named, in that order; any not named is\n          taken out (its settings kept). A job goes to the first that can run it and is within its limits; when one\n          cannot start it, to the next.\ndelete    Takes it out and deletes what SuperCI made for it there (a GCP launcher keeps running). --only-here: forgets it without deleting its\n          part (for when you cannot sign in there). --stop-jobs: also when jobs are running on it."),
     ("labels", "  superci labels list\n  superci labels create NAME\n  superci labels delete NAME --confirm",
         "The labels workflows name in `runs-on`: a list, `superci` alone unless you add others. A workflow may name any\nof them (`runs-on: acmeci`, `acmeci/cpu=8`).\n\ncreate    Adds NAME to the list: 2 to 24 lowercase letters and digits. It becomes the one shown in examples.\ndelete    Stops answering to NAME: jobs that still name it wait for a runner that never comes. The last one stays."),
     ("name", "  superci name retrieve\n  superci name update NAME",
         "What your CI is called where people read it: the dashboard's header, the GitHub App's name for an organization\nadded from then on, and what a job's page says when it could not be run. SuperCI unless you name it.\n\nupdate    Calls it NAME (\"AcmeCI\", \"Acme CI\"): 2 to 24 letters, digits, spaces and dashes. `SuperCI` puts it back.\n          The command stays `superci`; what workflows name is `superci labels`."),
-    ("machine", "  superci machine retrieve\n  superci machine update [--cpu=N] [--ram=GB] [--disk=GB] [--disk-speed=MIBS] [--disk-iops=N] [--arch=x64|arm64]\n                         [--os=linux|windows] [--image=ubuntu26|ubuntu24] [--gpu=any|NAME] [--family=m8a+r8a] [--scratch=ramdisk|localdisk]\n                         [--provider=aws|cloudflare|modal] [--spot=true|false] [--docker-cache=true|false]",
-        "The machine `runs-on: superci` alone gets. A job's label says another with the same keys, as key=value pairs\nafter its name: `superci/cpu=8/arch=arm64`. What a label leaves out is the default machine's.\n\nEach flag is a key (see superci.dev/docs/labels). `--KEY=default` leaves one to each provider's standard again.\n\n--disk-speed  On AWS a disk's speed follows the machine's size (31.25 MiB a second for each CPU, up to 1,000; the\n              extra is in a job's price). 125 is what AWS includes at no extra price; a number sets it (125 to\n              2000).\n--spot        false: never a spot machine. --scratch: a job's files in memory or on a machine's own disk.\n--family      Only these AWS machine families. --provider: only this provider.\n--docker-cache  false: Docker as it comes, no images from the cache or kept for it; true: from the cache from a\n              job's start, even one whose last run used no images (Ubuntu 26.04 machines)."),
+    ("machine", "  superci machine retrieve\n  superci machine update [--cpu=N] [--ram=GB] [--disk=GB] [--disk-speed=MIBS] [--disk-iops=N] [--arch=x64|arm64]\n                         [--os=linux|windows] [--image=ubuntu26|ubuntu24|NAME] [--gpu=any|NAME] [--family=m8a+r8a] [--scratch=ramdisk|localdisk]\n                         [--provider=aws|cloudflare|modal] [--region=REGION] [--spot=true|false] [--docker-cache=true|false]",
+        "The machine `runs-on: superci` alone gets. A job's label says another with the same keys, as key=value pairs\nafter its name: `superci/cpu=8/arch=arm64`. What a label leaves out is the default machine's.\n\nEach flag is a key (see superci.dev/docs/labels). `--KEY=default` leaves one to each provider's standard again.\n\n--disk-speed  On AWS a disk's speed follows the machine's size (31.25 MiB a second for each CPU, up to 1,000; the\n              extra is in a job's price). 125 is what AWS includes at no extra price; a number sets it (125 to\n              2000).\n--spot        false: never a spot machine. --scratch: a job's files in memory or on a machine's own disk.\n--family      Only these AWS machine families. --provider: only this provider.\n--region      Only this AWS region (us-east-1): AWS's runners that start machines there, no other provider.\n--docker-cache  false: Docker as it comes, no images from the cache or kept for it; true: from the cache from a\n              job's start, even one whose last run used no images (Ubuntu 26.04 machines)."),
     ("limits", "  superci limits retrieve\n  superci limits update [--max-cpu=N] [--max-hours=N] [--monthly-usd=N|none] [--daily-usd=N|none]",
         "--monthly-usd The most the CI may spend on machines in a month, all providers together (no limit unless set).\n              At it no job starts until next month or a higher limit. A cloud account's own limit is\n              `superci accounts update aws --monthly-usd=N`; a provider's, `superci runners update`.\n--daily-usd   The same for a day (UTC): a day that runs away stops that day.\n--max-cpu     The largest machine a label may ask for (32 unless set). A label asking for more is refused.\n--max-hours   The longest a job may run: its machine is ended after this (6 unless set, as on GitHub's own runners;\n              120 at most). Whatever is set, a machine on Cloudflare lives 6 hours at most and one on Modal 24. A\n              workflow's timeout-minutes ends a job sooner."),
     ("public_repos", "  superci public_repos list\n  superci public_repos create OWNER/REPO\n  superci public_repos delete OWNER/REPO",
         "Public repositories allowed to run here. Jobs from public repositories are refused unless the repository is allowed.\nEven then, a fork's pull request and `pull_request_target` runs are refused."),
+    ("runner_images", "  superci runner_images list\n  superci runner_images create NAME --reference=REGISTRY/IMAGE:TAG [--modal-secret=SECRET]\n  superci runner_images update NAME [--reference=REGISTRY/IMAGE:TAG] [--modal-secret=SECRET|--modal-secret=]\n  superci runner_images delete NAME",
+        "Images of your own for jobs on Modal, with a repository's tools in them already: a job names one by its name in its\nlabel (`runs-on: superci/image=NAME`) and its sandbox starts from it in place of GitHub's runner image. Other providers\nrefuse such a job, saying why. A label is split at each /, so it says the name; the control plane keeps the address.\n\ncreate    NAME: 2 to 32 lowercase letters, digits and dashes (not beginning with ubuntu). --reference: where the image\n          is, as `docker pull` takes it. Make it FROM ghcr.io/actions/actions-runner: GitHub's runner\n          (/home/runner/run.sh) starts the job, and a job whose image has none fails, saying so. Modal keeps an\n          image by its address and does not fetch a tag pushed again: give each build a tag of its own, or its\n          digest (…@sha256:…). A public image needs nothing more. For a private registry, --modal-secret names a\n          Secret with REGISTRY_USERNAME and REGISTRY_PASSWORD (for ghcr.io, a token that reads packages), in each\n          Modal workspace that runs jobs (each reads its own); only its name is kept here.\nupdate    The same name, a new --reference (a new build's tag) or --modal-secret (empty: none), in one change:\n          a job that names it starts from the new image, and none finds the name missing meanwhile. What it does\n          not say stays as it is. A name there is not is refused.\ndelete    Jobs that still name it fail, saying so."),
     ("connections", "  superci connections list\n  superci connections create github OWNER [--host=https://github.example.com]\n  superci connections create gitlab --url=https://gitlab.com [--gitlab=ID|new]\n  superci connections delete github OWNER --confirm\n  superci connections delete gitlab [ID] --confirm",
         "Where jobs come from: the GitHub accounts and the GitLabs connected.\n\nlist      Each GitHub account with where its App is installed, and each GitLab.\ncreate    github: opens GitHub in the browser, where a person creates the App for OWNER (an organization, or your\n          own name) and chooses its repositories. GitHub offers that nowhere else. It ends when the App is\n          installed. --host: a GitHub Enterprise Server, or GitHub Enterprise Cloud with data residency.\n          gitlab: the token is read from SUPERCI_GITLAB_TOKEN (--token-env=NAME for another variable): a project,\n          group or personal access token with the scopes api, create_runner and manage_runner. It goes to your\n          control plane and is not kept on this machine. --gitlab=new: a further connection beside the first.\ndelete    github: a further organization; its App is uninstalled and forgotten (the first one goes with\n          `superci leave`). gitlab: its projects stop sending jobs here, and its token is forgotten."),
     ("deliveries", "  superci deliveries list\n  superci deliveries retrieve ID",
         "What GitHub says of the events it sent your control plane lately: for a job that never got a machine.\n\nlist      The newest hundred: when, what (a job queued, begun, ended), and how it was answered. A job that is in no\n          line was never sent by GitHub; the control plane finds such jobs by asking, within a few minutes.\nretrieve  One of them, with the job it was about, the address it was sent to and what was answered."),
     ("projects", "  superci projects list [--gitlab=ID]\n  superci projects update PROJECT_ID --enabled=true|false [--gitlab=ID]\n  superci projects update --all --enabled=true [--gitlab=ID]",
         "The projects a GitLab connection's token reaches (on GitHub, repositories are chosen where the App is installed).\n\nlist      Each with its id and whether its jobs come here.\nupdate    --enabled=true: the project's jobs with `tags: [superci]` run here from then on."),
-    ("accounts", "  superci accounts list\n  superci accounts retrieve aws [--account=ID]\n  superci accounts update aws [--monthly-usd=N|none] [--daily-usd=N|none]\n                              [--aws-budget=none|emails|stops|lift] [--email=ADDRESS]",
-        "list      The cloud accounts signed in to: each cloud, its account, and who is signed in.\nupdate    The most the AWS account may spend on machines in a month and in a day (UTC), its spot and on-demand\n          machines together (`none` lifts one). At a limit, jobs go to the providers of other accounts in the\n          order. The whole CI's limits are `superci limits update`.\n          --aws-budget: a budget in the AWS account itself for the monthly limit, made with your sign-in (the\n          control plane gets no permission for it). AWS counts the account's real bill, all of it and hours late.\n          emails: AWS writes to --email at 80% and at 100%. stops: that, and at 100% AWS refuses new machines to\n          the control plane until the next month. lift: takes that refusal off now. none: removes all of it.\nretrieve  What an AWS account allows of what SuperCI does there: the regions, spot and on-demand machines, how many\n          vCPUs it may run at once, and whether the image jobs run on is published there. It is asked with reads and\n          dry runs only: nothing is made, started or changed. An account in an AWS organization can be held to some\n          regions or kept from spot by the organization's policies, which nothing inside the account lifts; this\n          says so, with the policy and whose it is. --account: which, when signed in to several."),
+    ("accounts", "  superci accounts list\n  superci accounts retrieve aws [--account=ID]\n  superci accounts update ACCOUNT [--monthly-usd=N|none] [--daily-usd=N|none]\n                                  [--aws-budget=none|emails|stops|lift] [--email=ADDRESS]",
+        "list      The cloud accounts signed in to: each cloud, its account, and who is signed in.\nupdate    The most an account (aws, cloudflare, modal, or a further one by its word) may spend on machines in a month\n          and in a day (UTC), its runners together (`none` lifts one). At a limit, jobs go to the providers of other accounts in the\n          order. The whole CI's limits are `superci limits update`.\n          --aws-budget: a budget in the AWS account itself for the monthly limit, made with your sign-in (the\n          control plane gets no permission for it). AWS counts the account's real bill, all of it and hours late.\n          emails: AWS writes to --email at 80% and at 100%. stops: that, and at 100% AWS refuses new machines to\n          the control plane until the next month. lift: takes that refusal off now. none: removes all of it.\nretrieve  What an AWS account allows of what SuperCI does there: the regions, spot and on-demand machines, how many\n          vCPUs it may run at once, and whether the image jobs run on is published there. It is asked with reads and\n          dry runs only: nothing is made, started or changed. An account in an AWS organization can be held to some\n          regions or kept from spot by the organization's policies, which nothing inside the account lifts; this\n          says so, with the policy and whose it is. --account: which, when signed in to several."),
     ("usage", "  superci usage retrieve [--period=day|week|month]",
         "What jobs used in the last 24 hours (day, unless given), 7 days or 30 days: how many ran, their machines' minutes and\nthe minutes GitHub or GitLab would bill (each job rounded up to a minute), what they cost, and what the code host's\nown runners of the same sizes would have charged."),
     ("artifacts", "  superci artifacts list --run=ID\n  superci artifacts retrieve NAME --run=ID [--out=DIR]",
@@ -62,8 +64,8 @@ const HELP: &[(&str, &str, &str)] = &[
         "Secrets kept for runs from a computer (`superci runs create`), as a repository's secrets are kept for its runs on\nGitHub. A run gets the ones its workflows name (${{ secrets.NAME }}) and nothing else; one it names that is not kept is\nempty, as on GitHub, and said before its jobs start. Jobs GitHub sends keep getting GitHub's own secrets.\n\nThey are written with this computer's sign-in into your control plane's own cloud (SSM on AWS, the Worker's secrets\non Cloudflare, a Dict on Modal) and are never read back out: `list` says names, where each may be used, when it was\nset and last given to a run, and who started that run. A run key (`superci keys create NAME --runs`) starts runs\nthat get them; nothing but a computer signed in changes them.\n\ncreate    Keeps NAME (letters, digits and _; not GITHUB_…), its value typed hidden when asked in a terminal, else read from\n          stdin or the variable --value-env names, never from the command (`printf %s \"$NPM_TOKEN\" | superci secrets create NPM_TOKEN`).\n          4 KB at most. --repo, --branch, --workflow (a file's name or path) and --environment (a job's\n          environment:) narrow where it may be used; patterns are GitHub's (release/*). The same name may be kept\n          for several scopes: a job gets the narrowest (an environment's, then a repository's, a workflow's, a\n          branch's). A value given with the run (--secret=NAME=VALUE) wins over all of them.\nupdate    A new value for NAME as kept for that scope.\ndelete    Takes it out."),
     ("keys", "  superci keys list\n  superci keys create NAME [--days=30] [--runs]\n  superci keys delete NAME",
         "Read keys and run keys, for a coding agent or a script. (Each device that looks after the CI has a key of its own,\nits device key, listed here too.)\n\ncreate    Makes a read key and shows it once. With it and the control plane's address, anything that looks works with no\n          sign-in on that machine, and nothing can be changed:\n            SUPERCI_PLANE=https://… SUPERCI_KEY=superci_read_… superci jobs list\n          Only the key's SHA-256 is kept, in your control plane. It ends by itself (30 days unless --days says\n          otherwise, 366 at most).\n          With --runs, a run key: it also starts runs from a computer (`superci runs create`), and nothing else. Its jobs keep\n          to this control plane's limits, as every job does (`superci limits`). For a coding agent that should run the\n          tests without pushing and without your sign-in.\ndelete    Ends one at once: a read or run key by its name, a computer key by its DEVICE_KEY_… name."),
-    ("images", "  superci images list [--account=ID]\n  superci images create REGION [--from=REGION:IMAGE] [--account=ID]\n  superci images update REGION [--account=ID]\n  superci images delete REGION --confirm [--account=ID]",
-        "The image AWS machines start from (GitHub's own runner image, published for AWS by RunsOn in most regions).\n\nlist      Each region the AWS account can use: whether the image is published there, or your own copy is.\ncreate    Copies the image into a region it is not published in, so that jobs can start there. Where to copy\n          from is read from its maker's public list; --from names a region and an image instead. AWS takes about\n          ten minutes. The copy is kept in your account's storage there (about $1.50 a month).\nupdate    Copies the newest build in, where your copy is of an older one (its maker builds the image anew every\n          week or two; `list` says when one is out). Jobs start from the older copy until the new one is\n          there; the older one is then removed.\ndelete    Removes your copy from a region, with its storage."),
+    ("images", "  superci images list [--account=ID]\n  superci images create REGION [--kind=KIND] [--from=REGION:IMAGE] [--account=ID]\n  superci images update REGION [--kind=KIND] [--account=ID]\n  superci images delete REGION [--kind=KIND] --confirm [--account=ID]",
+        "The image AWS machines start from (GitHub's own runner image, published for AWS by RunsOn in most regions).\n\nlist      Each region the AWS account can use: whether the image is published there, or your own copy is.\ncreate    Copies the image into a region it is not published in, so that jobs can start there. Where to copy\n          from is read from its maker's public list; --from names a region and an image instead. AWS takes about\n          ten minutes. The copy is kept in your account's storage there (about $1.50 a month).\nupdate    Copies the newest build in, where your copy is of an older one (its maker builds the image anew every\n          week or two; `list` says when one is out). Jobs start from the older copy until the new one is\n          there; the older one is then removed.\ndelete    Removes your copies from a region, with their storage.\n\nThe image is one of several kinds: an Ubuntu for x64 or arm64, one with a GPU's drivers, Windows. These work on\nthe kind jobs run on unless they ask for another (`runs-on: superci`), or on the one --kind names\n(ubuntu26-full-arm64). Adding a region that lacks the image (Runners, `superci runners update --regions`) copies\nit in, and an update of the control plane copies the build it uses of each kind you have copies of. A job that asks\nfor a kind a region lacks runs elsewhere, or waits when it names the region, saying the command that copies it in.\nThe control plane itself makes and removes no copies."),
     ("workspaces", "  superci workspaces list\n  superci workspaces create NAME\n  superci workspaces update ID --id=NEW\n  superci workspaces update ID --plane=PLANE\n  superci workspaces delete ID --confirm",
         "A workspace has its own sign-ins to its clouds, and through them its own control plane, runners and repositories.\nNothing of one is seen from another. There is one (`default`) until you make more. With several, a command says\nwhich, by its id: --workspace=ID, or SUPERCI_WORKSPACE=ID for a whole terminal. A command that names none stops\nand lists them.\n\ncreate    Makes an empty one called NAME (AcmeCI, Build Farm), which its CI is called too. Its id is made from the\n          name (acmeci, build-farm). Then `superci login --workspace=ID`.\nupdate    Gives one another id. What it is called is `superci name update`.\ndelete    Signs it out and forgets it on this machine. Nothing in its clouds is deleted: its control plane and\n          runners keep working (`superci leave --workspace=ID --confirm` stops them first)."),
     ("leave", "  superci leave --confirm           Stops using SuperCI: what it made in your clouds is deleted.",
@@ -81,7 +83,12 @@ Status: 0 done · 1 failed · 2 not a command, or not a whole one · 3 a person 
 /// `superci help`, `superci help RESOURCE`, `superci RESOURCE --help`, and a resource alone.
 pub fn help(topic: &str) -> String {
     match HELP.iter().find(|(word, ..)| *word == topic) {
-        Some((_, usage, more)) => format!("{usage}\n\n{more}\n\n{FLAGS}"),
+        Some((word, usage, more)) => {
+            // (A list a filter takes: its keys, from its records' own fields.)
+            let keys = match *word { "jobs" => Some(superci_core::records::JOB_FIELDS), "runs" => Some(superci_core::records::RUN_FIELDS), _ => None };
+            let keys = keys.map(|k| format!("\n\nWhat --filter takes ({word} list):\n{}", superci_core::filter::help(k))).unwrap_or_default();
+            format!("{usage}\n\n{more}{keys}\n\n{FLAGS}")
+        }
         None => {
             let group = |words: &[&str]| HELP.iter().filter(|(w, ..)| words.contains(w)).map(|(_, usage, _)| *usage).collect::<Vec<_>>().join("\n");
             format!("SuperCI — GitHub Actions and GitLab CI jobs on your own clouds
@@ -115,7 +122,7 @@ Workspaces:
 {FLAGS}
 SuperCI keeps its own sign-ins in ~/.superci (SUPERCI_HOME to put it elsewhere), by workspace, and reads no other
 tool's. On a machine with no browser, a sign-in can be given by name: SUPERCI_CLOUDFLARE_TOKEN, SUPERCI_MODAL_TOKEN_ID and
-SUPERCI_MODAL_TOKEN_SECRET.", group(&["dashboard", "login", "logout", "status"]), group(&["jobs", "runs", "secrets", "artifacts", "usage"]), group(&["planes"]), group(&["runners", "accounts", "images", "labels", "name", "machine", "limits", "caches"]),
+SUPERCI_MODAL_TOKEN_SECRET.", group(&["dashboard", "login", "logout", "status"]), group(&["jobs", "runs", "secrets", "artifacts", "usage"]), group(&["planes"]), group(&["runners", "accounts", "images", "runner_images", "labels", "name", "machine", "limits", "caches"]),
                 group(&["connections", "deliveries", "projects", "public_repos"]), group(&["keys"]), group(&["workspaces"]), group(&["leave"]))
         }
     }
@@ -148,7 +155,7 @@ pub struct Args { pub words: Vec<String>, flags: HashMap<String, Vec<String>> }
 
 /// Flags that stand alone; every other flag takes the word after it.
 const SWITCHES: [&str; 14] = ["json", "confirm", "dry-run", "no-browser", "all", "only-here", "stop-jobs", "help", "version", "add", "runs", "quiet", "detach", "tests"];
-const VALUES: [&str; 58] = ["label", "input", "event-payload", "docker-cache", "branch", "environment", "value-env", "images", "header", "extra-disk", "user-data", "period", "run", "out", "repo", "scope", "size-gb", "secret", "var", "workflow", "job", "event", "disk-speed", "workspace", "id", "from", "daily-usd", "aws-budget", "email", "enabled", "spot", "disk-iops", "gpu", "family", "scratch", "provider", "max-hours", "days", "bytes", "region", "account", "plane", "host", "url", "gitlab", "max-jobs", "monthly-usd", "regions", "networks", "location", "image", "cpu", "ram", "disk", "arch", "os", "max-cpu", "token-env"];
+const VALUES: [&str; 65] = ["filter", "limit", "after", "kind", "reference", "modal-secret", "label", "input", "event-payload", "docker-cache", "branch", "environment", "value-env", "images", "header", "extra-disk", "user-data", "period", "run", "out", "repo", "scope", "size-gb", "secret", "var", "workflow", "job", "event", "disk-speed", "workspace", "id", "from", "daily-usd", "aws-budget", "email", "enabled", "spot", "disk-iops", "gpu", "family", "scratch", "provider", "max-hours", "days", "bytes", "region", "account", "name", "plane", "host", "url", "gitlab", "max-jobs", "monthly-usd", "regions", "networks", "location", "image", "cpu", "ram", "disk", "arch", "os", "max-cpu", "token-env"];
 
 impl Args {
     pub fn parse(raw: &[String]) -> Result<Args> {
@@ -187,6 +194,11 @@ impl Done {
 }
 
 /// The command a person runs first, when that is what an error asks for.
+/// A control plane on a newer version than this SuperCI: an update from here would put the older one back.
+pub fn newer_plane(version: &str) -> String {
+    format!("The control plane runs SuperCI {version}, newer than this one ({DASHBOARD_VERSION}): updating it from here would put the older version back. Update SuperCI first (npx @superci/cli@latest), then update the control plane if it asks.")
+}
+
 pub fn needs(error: &str) -> Option<&'static str> {
     if error == NOT_SIGNED_IN { return Some("superci login") }
     let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
@@ -403,6 +415,12 @@ pub fn process_lines(t: &Value, indent: &str) -> Vec<String> {
 
 /// The tests that failed as they were marked to (`test.fail()`), each named where the list of what ran does not show
 /// them, and what that means: their runner prints no error for them, and passes one that failed for another reason.
+/// How long ago a moment was, from now (ms), in words: "just now", "5 min ago", "3 h ago", "2 days ago".
+fn ago(now: u64, ms: u64) -> String {
+    let m = now.saturating_sub(ms) / 60_000;
+    match m { 0 => "just now".to_string(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} days ago", m / 1440) }
+}
+
 pub fn expected_lines(t: &Value, indent: &str) -> Vec<String> {
     let tests = t["failed_as_expected_tests"].as_array().cloned().unwrap_or_default();
     if tests.is_empty() { return vec![] }
@@ -445,6 +463,16 @@ fn look(d: &mut Dashboard) -> Result<(PlaneView, String)> {
 
 fn view(d: &mut Dashboard) -> Result<PlaneView> { Ok(look(d)?.0) }
 
+/// Whether an account named goes to the CI's own AWS runners (it has none yet), from whether its control plane
+/// answered and says it has AWS runners. One that did not answer, or was not read, stops the command: never taken as
+/// having none.
+fn own_aws_first(said: Result<(bool, bool)>) -> Result<bool> {
+    match said {
+        Ok((true, aws)) => Ok(!aws),
+        _ => Err(Fail::Failed("The control plane did not answer whether it has AWS runners yet, which decides where these go. Nothing was made; try again once it answers (`superci status`).".into())),
+    }
+}
+
 /// What deletes something needs --confirm (said with what it would do); --dry-run needs none.
 fn confirmed(args: &Args, what: &str) -> Result<()> { if args.has("confirm") || args.has("dry-run") { Ok(()) } else { Err(Fail::Unconfirmed(format!("This would {what}. Add --confirm to do it, or --dry-run to check it first."))) } }
 
@@ -481,11 +509,15 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
     match (w(0), w(1)) {
         ("status", "") => {
             let mut d = signed_in();
+            // (A Cloudflare sign-in whose time is up, renewed or found ended now: not said as signed in on trust.)
+            d.check_cloudflare();
             let (signed_in, view) = match given_key() {
                 Some(_) => ("with a read key (SUPERCI_KEY)".to_string(), Some(look(&mut d)?.0)),
                 None => { let v = d.current()?; if let Some(v) = &v { named_is(v.plane.plane_id(), v.plane.url(), &v.plane.place())? } (d.signed_in_as().unwrap_or_else(|| "nowhere now (AWS's sign-in has ended; this is read with this machine's key)".into()), v) }
             };
             let mut v = match view { Some(v) => json!({ "signed_in": signed_in, "control_plane": plane_json(&v), "status": v.status }), None => json!({ "signed_in": signed_in, "control_plane": null }) };
+            // (A sign-in its cloud ended, with what signs in again.)
+            v["ended"] = json!(d.ended_notes());
             // Which workspace this is, said to a person only when there are several.
             if let Some(name) = IN.with(|w| w.borrow().clone()) {
                 v["workspace"] = name.into();
@@ -493,7 +525,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             }
             Ok(Done { said: status_lines(&v), data: v })
         }
-        ("jobs", "list") => jobs(args.get("run")),
+        ("jobs", "list") => jobs(&page_asked(args, superci_core::records::JOB_FIELDS, false)?),
         ("jobs", "retrieve") => {
             let id = w(2);
             // Or by its run and its name (`--run=ID --job=NAME`; the name may be left out when the run has one job), for
@@ -513,7 +545,13 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                         None => return usage(format!("Run {run} has several jobs: say which with --job=NAME ({}).", names())),
                     }
                 }
-                None => v.jobs().into_iter().find(|j| j["job_id"].as_u64().is_some_and(|n| n.to_string() == id)).ok_or("That job is not among the latest this control plane keeps (ids are in `superci jobs list`).")?,
+                // (Not among the latest, which came with what the control plane says of itself: asked for by its id.
+                // A job is kept ninety days.)
+                None => match v.jobs().into_iter().find(|j| j["job_id"].as_u64().is_some_and(|n| n.to_string() == id)) {
+                    Some(j) => j,
+                    None => crate::cloudflare::plane_get(v.plane.url(), &key, &format!("/job?id={id}")).ok().map(|got| got["job"].clone()).filter(|j| j.is_object())
+                        .ok_or("That job is not among those this control plane keeps (ids are in `superci jobs list`, older ones with --filter='created:YYYY-MM-DD'; an older control plane gives only the latest: `superci planes update`).")?,
+                },
             };
             let words = job_words(&j);
             // Its whole log into a file, whatever its size.
@@ -624,23 +662,39 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             if operation == "list" { Ok(crate::local_run::artifacts(v.plane.url(), &key, run)?) } else { Ok(crate::local_run::artifact(v.plane.url(), &key, run, &w(2), args.get("out"))?) }
         }
         ("runs", "list") => {
+            let page = page_asked(args, superci_core::records::RUN_FIELDS, true)?;
             let mut d = signed_in();
-            let runs: Vec<Value> = runs(&view(&mut d)?).iter().map(run_words).collect();
-            let said = runs.iter().take(40).map(run_line).collect::<Vec<_>>();
-            Ok(Done { said: if said.is_empty() { vec!["No runs yet.".into()] } else { said }, data: json!({ "runs": runs }) })
+            let (v, key) = look(&mut d)?;
+            let (got, more, next, older) = crate::dashboard::list_page(&v, &key, "/runs", &page)?;
+            // (A run's attempts come together: each one the filter holds is listed.)
+            let filter = superci_core::filter::parse(&page.0, superci_core::records::RUN_FIELDS, now_ms()).unwrap_or_default();
+            let jobs: Vec<Value> = got.iter().map(|j| with_hosts(&v, j)).collect();
+            let mut runs: Vec<Value> = runs_of(&jobs).into_iter().filter(|r| filter.matches(r)).map(|r| run_words(&r)).collect();
+            if older { runs.truncate(page.1) }
+            let mut said = runs.iter().map(run_line).collect::<Vec<_>>();
+            if said.is_empty() { said.push(if page.0.is_empty() { "No runs yet.".into() } else { "No runs hold to that filter.".into() }) }
+            said.extend(page_end("runs", &page, more, &next, older));
+            Ok(Done { said, data: json!({ "runs": runs, "has_more": more, "next": next }) })
         }
         ("runs", "retrieve") => {
             let id = w(2);
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return usage("Say which: `superci runs retrieve ID` (ids are in `superci runs list`).") }
             let mut d = signed_in();
             let (v, key) = look(&mut d)?;
-            let of: Vec<Value> = runs(&v).iter().filter(|r| r["id"].as_u64().is_some_and(|n| n.to_string() == id)).map(run_words).collect();
-            if of.is_empty() { return Err("That run is not among the latest this control plane keeps (ids are in `superci runs list`).".into()) }
-            let jobs = v.jobs();
+            // (Among the latest, which came with what the control plane says of itself; else asked for by its id: a
+            // run's jobs are kept ninety days.)
+            let latest: Vec<Value> = v.jobs().into_iter().filter(|j| j["run_id"].as_u64().is_some_and(|n| n.to_string() == id)).collect();
+            let jobs: Vec<Value> = if !latest.is_empty() { latest } else {
+                crate::cloudflare::plane_get(v.plane.url(), &key, &format!("/run?id={id}")).ok().and_then(|got| got["jobs"].as_array().cloned()).unwrap_or_default()
+            };
+            let jobs: Vec<Value> = jobs.iter().map(|j| with_hosts(&v, j)).collect();
+            let of: Vec<Value> = runs_of(&jobs).iter().map(run_words).collect();
+            if of.is_empty() { return Err("No such run is kept (ids are in `superci runs list`; an older control plane gives only its latest: `superci planes update`).".into()) }
             let (mut said, mut data) = (vec![], vec![]);
-            // (Each run found has its jobs: a run is made of them.)
+            // (Each run found has its jobs: a run is made of them. Every job here is of the run asked for: one
+            // repository's, and one attempt's, from another's that shares its id.)
             of.iter().rev().for_each(|r| {
-                let raw: Vec<&Value> = jobs.iter().filter(|j| j["run_id"] == r["id"] && j["attempt"].as_u64().filter(|a| *a > 0) == r["attempt"].as_u64()).collect();
+                let raw: Vec<&Value> = jobs.iter().filter(|j| j["repo"] == r["repo"] && j["attempt"].as_u64().filter(|a| *a != 0) == r["attempt"].as_u64()).collect();
                 let mut its: Vec<Value> = raw.iter().map(|j| job_words(j)).collect();
                 said.push(run_line(r));
                 said.push(r["link"].as_str().unwrap_or_default().to_string());
@@ -702,7 +756,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let got = crate::cloudflare::plane_get(&url, &key, &match repo { Some(r) => format!("/caches?repo={}", url::form_urlencoded::byte_serialize(r.as_bytes()).collect::<String>()), None => "/caches".into() })
                 .map_err(|e| if e.contains(" 404") { "This control plane keeps no cache yet: update it (`superci planes update`).".to_string() } else { e })?;
             let now = got["now_ms"].as_u64().unwrap_or(0);
-            let ago = |ms: u64| { let m = now.saturating_sub(ms) / 60_000; match m { 0 => "just now".to_string(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} days ago", m / 1440) } };
+            let ago = |ms: u64| ago(now, ms);
             let size = |b: u64| if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{} MB", b.div_ceil(1_000_000)) };
             let mut said = vec![];
             if repo.is_none() {
@@ -733,7 +787,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let got = d.kept_secrets_said()?;
             let kept = got["secrets"].as_array().cloned().unwrap_or_default();
             let now = got["now_ms"].as_u64().unwrap_or(0);
-            let ago = |ms: u64| { let m = now.saturating_sub(ms) / 60_000; match m { 0 => "just now".to_string(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} days ago", m / 1440) } };
+            let ago = |ms: u64| ago(now, ms);
             let mut said = vec![];
             if kept.is_empty() { said.push("No secrets kept. A run from a computer gets the ones it names: `printf %s \"$NPM_TOKEN\" | superci secrets create NPM_TOKEN`.".to_string()) }
             for s in &kept {
@@ -850,7 +904,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let mut d = signed_in();
             let plane_id = view(&mut d)?.plane.plane_id().to_string();
             let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
-            if !superci_core::page::REGIONS.contains(&w(2)) { return usage("Say which region: `superci debug networks REGION`.") }
+            if !superci_core::spec::aws_region(w(2)) { return usage("Say which region: `superci debug networks REGION`.") }
             crate::aws::delete_networks(&creds, &plane_id, &[w(2)])?;
             Ok(Done::said(format!("deleted in {}", w(2))))
         }
@@ -892,7 +946,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let image_name = args.get("image").unwrap_or(&config.image_name).to_string();
             let script = match args.get("user-data") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => "#!/bin/bash\npoweroff\n".to_string() };
             let keep = args.has("user-data");
-            let (image, image_gb) = block_on(aws::latest_image_sized(&http, region, &creds, &config.image_owner, &image_name, now()))?;
+            let (image, image_gb, _) = block_on(aws::image_for(&http, region, &creds, &config.image_owner, &image_name, aws::pinned_build(aws::image_flavor(&image_name)), now()))?;
             let network = block_on(aws::find_network(&http, region, &creds, &plane_id, now()))?;
             let types = block_on(aws::offered_types(&http, region, &creds, &types, now())).unwrap_or(types);
             let tags = vec![("Name".to_string(), "superci-probe".to_string()), ("superci-plane".to_string(), plane_id.clone()), ("superci-job".to_string(), "1".to_string()), ("superci-repo".to_string(), "acme/app".to_string())];
@@ -998,23 +1052,32 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         }
         // An account's limit for a month, its providers together (AWS: spot and on-demand machines).
         ("accounts", "update") => {
-            if w(2) != "aws" { return usage("Say which cloud's: `superci accounts update aws --monthly-usd=200`. Another provider's limit is its own: `superci runners update CLOUD --monthly-usd=N`.") }
+            let account = w(2);
+            if account.is_empty() { return usage("Say which: `superci accounts update aws --monthly-usd=200` (or cloudflare, modal, or a further account's word).") }
             if !["monthly-usd", "daily-usd", "aws-budget"].iter().any(|f| args.has(f)) { return usage("Say what to change: `superci accounts update aws --monthly-usd=200` (see `superci help accounts`).") }
             let budget = args.get("aws-budget");
+            if account != "aws" && (budget.is_some() || args.has("email")) { return usage("--aws-budget and --email are for aws: a budget in the account itself is AWS's.") }
             if budget.is_some_and(|b| !["none", "emails", "stops", "lift"].contains(&b)) { return usage("--aws-budget is none, emails, stops or lift (see `superci help accounts`).") }
             let mut d = signed_in();
             to_set(&mut d)?;
             in_use(&d)?;
-            let now = view(&mut d)?.routing();
-            let (month, day) = (given_dollars(args, "monthly-usd", now.account_usd.get("aws").copied())?, given_dollars(args, "daily-usd", now.account_daily_usd.get("aws").copied())?);
-            let mut fields = vec![field("action", "account_usd"), field("account", "aws"), field("usd", month.clone()), field("daily", day.clone())];
+            let seen = view(&mut d)?;
+            if account != "aws" && !CLOUDS.contains(&account) && !seen.records().accounts.iter().any(|a| a.name == account) { return usage(format!("{account} is not an account of this CI.")) }
+            let now = seen.routing();
+            let (month, day) = (given_dollars(args, "monthly-usd", now.account_usd.get(account).copied())?, given_dollars(args, "daily-usd", now.account_daily_usd.get(account).copied())?);
+            let mut fields = vec![field("action", "account_usd"), field("account", account), field("usd", month.clone()), field("daily", day.clone())];
             if let Some(b) = budget { fields.push(field("budget", b)) }
             if let Some(email) = args.get("email") { fields.push(field("email", email)) }
             let in_aws = match budget { Some("none") => "; no budget in AWS itself", Some("emails") => "; AWS emails at 80% and 100% of it", Some("stops") => "; AWS emails, and stops new machines at 100% of it", Some("lift") => "; AWS's rule taken off the control plane's role", _ => "" };
-            apply!(d, args, format!("let the AWS account spend on machines {} a month and {} a day (spot and on-demand together){in_aws}", or_no_limit(&month), or_no_limit(&day)), "/routing", &fields);
+            let whose = if account == "aws" { "The AWS account".to_string() } else if CLOUDS.contains(&account) { format!("The {} account", superci_core::plane::cloud_name(account)) } else { account.to_string() };
+            let together = if account == "aws" { "spot and on-demand together" } else { "its runners together" };
+            apply!(d, args, format!("let {} spend on machines {} a month and {} a day ({together}){in_aws}", whose.replacen("The", "the", 1), or_no_limit(&month), or_no_limit(&day)), "/routing", &fields);
             let v = view(&mut d)?;
             let routing = v.routing();
-            let (spent, cap, today, day_cap) = (v.spend_account("aws"), routing.account_usd.get("aws").copied(), v.spend_today_account("aws"), routing.account_daily_usd.get("aws").copied());
+            let (spent, cap, today, day_cap) = (v.spend_account(account), routing.account_usd.get(account).copied(), v.spend_today_account(account), routing.account_daily_usd.get(account).copied());
+            if account != "aws" {
+                return Ok(Done { said: vec![month_line(&whose, spent, cap), day_line(today, day_cap)], data: json!({ "ok": true, "cloud": account, "monthly_usd": cap, "spent_usd": spent, "daily_usd": day_cap, "spent_today_usd": today }) })
+            }
             let said_budget = match &routing.aws_budget { None => "No budget in AWS itself.", Some(b) if b.stop => "In AWS itself: emails at 80% and 100% of the month's limit, and no new machines at 100%.", Some(_) => "In AWS itself: emails at 80% and 100% of the month's limit." };
             Ok(Done { said: vec![month_line("The AWS account", spent, cap), day_line(today, day_cap), said_budget.to_string()],
                 data: json!({ "ok": true, "cloud": "aws", "monthly_usd": cap, "spent_usd": spent, "daily_usd": day_cap, "spent_today_usd": today, "aws_budget": routing.aws_budget.as_ref().map(|b| if b.stop { "stops" } else { "emails" }) }) })
@@ -1039,73 +1102,98 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         ("images", "list") => {
             let mut d = signed_in();
             let (account, _, look, creds) = d.look_at_aws(args.get("account").unwrap_or_default())?;
+            let default = crate::aws::default_kind();
             let mut rows = vec![];
             for (region, there) in &look.images {
-                // (A copy that a newer one replaced goes, now that the newer one is there.)
-                let tidied = crate::aws::tidy_copies(&creds, region).unwrap_or(0);
+                // (A copy that a newer one of its kind replaced goes, now that the newer one is there.)
+                let tidied = crate::aws::tidy_copies(&creds, region).unwrap_or_default();
                 let mut copies = crate::aws::copied_images(&creds, region).unwrap_or_default();
                 copies.sort_by(|a, b| crate::aws::build_of(&b.name).cmp(crate::aws::build_of(&a.name)));
-                // Its maker builds the image anew every week or two; a copy stays the build it was made of.
-                let behind = if copies.is_empty() { None } else { crate::aws::newest_build().and_then(|newest| crate::aws::behind(&copies, &newest).map(|have| (have.to_string(), newest))) };
-                let state = match (copies.first(), there) {
-                    (Some(c), _) if c.state == "available" => format!("your copy {} ({}){}{}", c.id, c.name,
-                        match &behind { Some((have, newest)) => format!(": the build of {}; one of {} is out, `superci images update {region}` copies it in", crate::aws::build_day(have), crate::aws::build_day(newest)), None => String::new() },
-                        if tidied > 0 { format!(" (the copy before it is removed)") } else { String::new() }),
-                    (Some(c), _) => format!("your copy {} is being made ({})", c.id, c.state),
-                    (None, Some(true)) => "published".to_string(),
-                    (None, Some(false)) => format!("none: `superci images create {region}` copies it in"),
-                    (None, None) => "not known".to_string(),
-                };
-                rows.push(json!({ "region": region, "published": copies.is_empty() && *there == Some(true), "copies": copies, "newer_build": behind.as_ref().map(|(_, newest)| newest), "said": state }));
+                // The image jobs run on unless they name another, then each other kind the account holds a copy of.
+                let mut kinds = vec![default.as_str()];
+                for c in &copies { if !kinds.contains(&c.kind()) { kinds.push(c.kind()) } }
+                rows.extend(kinds.into_iter().map(|kind| {
+                    let (of, other) = (copies.iter().filter(|c| c.kind() == kind).collect::<Vec<_>>(), if kind == default { String::new() } else { format!(" --kind={kind}") });
+                    // Its maker builds the image anew every week or two; a copy stays the build it was made of.
+                    let behind = if of.is_empty() { None } else { crate::aws::build_to_copy(kind).and_then(|newest| crate::aws::behind(&copies, kind, &newest).map(|have| (have.to_string(), newest))) };
+                    let state = match (of.first(), there.filter(|_| kind == default)) {
+                        (Some(c), _) if c.state == "available" => format!("your copy {} ({}){}{}", c.id, c.name,
+                            match &behind { Some((have, newest)) => format!(": the build of {}; this SuperCI uses the build of {}, `superci images update {region}{other}` copies it in", crate::aws::build_day(have), crate::aws::build_day(newest)), None => String::new() },
+                            if tidied.iter().any(|k| k == kind) { format!(" (the copy before it is removed)") } else { String::new() }),
+                        (Some(c), _) => format!("your copy {} is being made ({})", c.id, c.state),
+                        (None, Some(true)) => "published".to_string(),
+                        (None, Some(false)) => format!("none: `superci images create {region}` copies it in"),
+                        (None, None) => "not known".to_string(),
+                    };
+                    json!({ "region": region, "kind": kind, "published": of.is_empty() && kind == default && *there == Some(true), "copies": of, "newer_build": behind.as_ref().map(|(_, newest)| newest),
+                        "said": if kind == default { state } else { format!("{kind}: {state}") } })
+                }));
             }
             let said = if rows.is_empty() { vec!["This account can use none of the regions SuperCI works in.".to_string()] } else { rows.iter().map(|r| format!("{:<15} {}", r["region"].as_str().unwrap_or_default(), r["said"].as_str().unwrap_or_default())).collect() };
             Ok(Done { said, data: json!({ "account": account, "images": rows }) })
         }
-        ("images", "create") => {
+        ("images", operation @ ("create" | "update" | "delete")) => {
             let region = w(2);
-            if !superci_core::page::REGIONS.contains(&region) { return usage("Say where: `superci images create REGION` (a region the image jobs run on is not in: `superci images list`).") }
-            let from = match args.get("from").map(|f| f.split_once(':')) { None => None, Some(Some((r, i))) if superci_core::aws::aws_id(i, "ami-") => Some((r, i)), Some(_) => return usage("--from is a region and an image: --from=eu-west-1:ami-0123456789abcdef0.") };
-            let mut d = signed_in();
-            let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
-            // One copy is enough: a second would only be paid for.
-            if let Some(copy) = crate::aws::copied_images(&creds, region)?.first() { return Err(format!("{region} has your copy of the image already: {} ({}). `superci images delete {region} --confirm` removes it.", copy.id, copy.state).into()) }
-            // Where it would come from is read first (the maker's public list): a dry run says it too.
-            let source = crate::aws::copy_source_for(region, from)?;
-            let (from_region, from_image) = (source.1.clone(), source.2.clone());
-            if let Some(done) = dry(args, &format!("copy the image jobs run on into {region}, from {from_region} ({from_image})"), "images", &[]) { return Ok(done) }
-            let id = crate::aws::copy_image_into(&creds, region, &source)?;
-            Ok(Done { said: vec![format!("Copying the image jobs run on into {region}, from {from_region} ({from_image}): {id}."), "AWS takes about ten minutes; `superci images list` shows when it is there.".to_string(),
-                format!("It is kept in your account's storage there (about $1.50 a month). `superci images delete {region} --confirm` removes it.")], data: json!({ "ok": true, "region": region, "image": id, "from": { "region": from_region, "image": from_image } }) })
-        }
-        // A newer build of the image, copied in where the account holds a copy of an older one.
-        ("images", "update") => {
-            let region = w(2);
-            if !superci_core::page::REGIONS.contains(&region) { return usage("Say where: `superci images update REGION` (a region your copy of the image is in: `superci images list`).") }
-            let mut d = signed_in();
-            let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
-            let copies = crate::aws::copied_images(&creds, region)?;
-            if copies.is_empty() { return Err(format!("{region} has no copy of yours. `superci images create {region}` copies the image in, where it is not published.").into()) }
-            if let Some(coming) = copies.iter().find(|c| c.state == "pending") { return Err(format!("A copy is on its way into {region} already: {} ({}).", coming.id, coming.name).into()) }
-            let newest = crate::aws::newest_build().ok_or("The list of runner images could not be read from GitHub.")?;
-            let Some(have) = crate::aws::behind(&copies, &newest).map(str::to_string) else { return Ok(Done { said: vec![format!("Your copy in {region} is of the newest build ({}).", crate::aws::build_day(&newest))], data: json!({ "ok": true, "region": region, "newest": true }) }) };
-            let source = crate::aws::copy_source_for(region, None)?;
-            let (from_region, from_image) = (source.1.clone(), source.2.clone());
-            if let Some(done) = dry(args, &format!("copy the build of {} into {region}, from {from_region} ({from_image}), in place of your copy of {}", crate::aws::build_day(&newest), crate::aws::build_day(&have)), "images", &[]) { return Ok(done) }
-            let id = crate::aws::copy_image_into(&creds, region, &source)?;
-            Ok(Done { said: vec![format!("Copying the build of {} into {region}, from {from_region} ({from_image}): {id}.", crate::aws::build_day(&newest)),
-                "AWS takes about ten minutes. Jobs start from your older copy until it is there; then from the new one.".to_string(),
-                "The older copy is removed once the new one is there: at the next `superci images list`, or by the dashboard.".to_string()], data: json!({ "ok": true, "region": region, "image": id, "from": { "region": from_region, "image": from_image } }) })
-        }
-        ("images", "delete") => {
-            let region = w(2);
-            if !superci_core::page::REGIONS.contains(&region) { return usage("Say where: `superci images delete REGION --confirm`.") }
-            let would = format!("remove your copy of the image jobs run on from {region}: no job can start there after");
-            confirmed(args, &would)?;
-            let mut d = signed_in();
-            let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
-            if let Some(done) = dry(args, &would, "images", &[]) { return Ok(done) }
-            let removed = crate::aws::delete_copied_images(&creds, region)?;
-            Ok(Done::said(if removed == 0 { format!("There was no copy of yours in {region}.") } else { format!("Removed your copy of the image from {region}, with its storage.") }))
+            if !superci_core::spec::aws_region(region) {
+                return usage(match operation {
+                    "create" => "Say where: `superci images create REGION` (a region the image jobs run on is not in: `superci images list`).",
+                    "update" => "Say where: `superci images update REGION` (a region your copy of the image is in: `superci images list`).",
+                    _ => "Say where: `superci images delete REGION --confirm`.",
+                })
+            }
+            // The kind of image: the one jobs run on unless they name another (`runs-on: superci`), or one named.
+            let default = crate::aws::default_kind();
+            let named = match args.get("kind") { Some(k) if !crate::aws::image_kinds().contains(&k) => return usage(format!("--kind is one of {}.", crate::aws::image_kinds().join(", "))), k => k };
+            let kind = named.unwrap_or(&default);
+            let (image, other) = (if kind == default { "the image jobs run on".to_string() } else { format!("the {kind} image") }, if kind == default { String::new() } else { format!(" --kind={kind}") });
+            match operation {
+                "create" => {
+                    let from = match args.get("from").map(|f| f.split_once(':')) { None => None, Some(Some((r, i))) if superci_core::aws::aws_id(i, "ami-") => Some((r, i)), Some(_) => return usage("--from is a region and an image: --from=eu-west-1:ami-0123456789abcdef0.") };
+                    let mut d = signed_in();
+                    let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
+                    // One copy of a kind is enough: a second would only be paid for.
+                    if let Some(copy) = crate::aws::copied_images(&creds, region)?.iter().find(|c| c.kind() == kind && c.live()) { return Err(format!("{region} has your copy of {} already: {} ({}). `superci images delete {region}{other} --confirm` removes it.", if kind == default { "the image" } else { &image }, copy.id, copy.state).into()) }
+                    // Where it would come from is read first (the maker's public list): a dry run says it too.
+                    let source = crate::aws::copy_source_for(region, kind, from)?;
+                    let (from_region, from_image) = (source.1.clone(), source.2.clone());
+                    if let Some(done) = dry(args, &format!("copy {image} into {region}, from {from_region} ({from_image})"), "images", &[]) { return Ok(done) }
+                    let id = crate::aws::copy_image_into(&creds, region, kind, &source)?;
+                    Ok(Done { said: vec![format!("Copying {image} into {region}, from {from_region} ({from_image}): {id}."), "AWS takes about ten minutes; `superci images list` shows when it is there.".to_string(),
+                        format!("It is kept in your account's storage there (about $1.50 a month). `superci images delete {region}{other} --confirm` removes it.")], data: json!({ "ok": true, "region": region, "kind": kind, "image": id, "from": { "region": from_region, "image": from_image } }) })
+                }
+                // A newer build of the image, copied in where the account holds a copy of an older one.
+                "update" => {
+                    let mut d = signed_in();
+                    let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
+                    let copies: Vec<superci_core::images::Copy> = crate::aws::copied_images(&creds, region)?.into_iter().filter(|c| c.kind() == kind).collect();
+                    if copies.is_empty() { return Err(format!("{region} has no copy of yours{}. `superci images create {region}{other}` copies the image in, where it is not published.", if kind == default { String::new() } else { format!(" of {image}") }).into()) }
+                    if let Some(coming) = copies.iter().find(|c| c.state == "pending") { return Err(format!("A copy is on its way into {region} already: {} ({}).", coming.id, coming.name).into()) }
+                    let newest = crate::aws::build_to_copy(kind).ok_or("The list of runner images could not be read from GitHub.")?;
+                    let Some(have) = crate::aws::behind(&copies, kind, &newest).map(str::to_string) else { return Ok(Done { said: vec![format!("Your copy in {region} is of the build this SuperCI uses ({}).", crate::aws::build_day(&newest))], data: json!({ "ok": true, "region": region, "kind": kind, "newest": true }) }) };
+                    let source = crate::aws::copy_source_for(region, kind, None)?;
+                    let (from_region, from_image) = (source.1.clone(), source.2.clone());
+                    if let Some(done) = dry(args, &format!("copy the build of {} into {region}, from {from_region} ({from_image}), in place of your copy of {}", crate::aws::build_day(&newest), crate::aws::build_day(&have)), "images", &[]) { return Ok(done) }
+                    let id = crate::aws::copy_image_into(&creds, region, kind, &source)?;
+                    Ok(Done { said: vec![format!("Copying the build of {} into {region}, from {from_region} ({from_image}): {id}.", crate::aws::build_day(&newest)),
+                        "AWS takes about ten minutes. Jobs start from your older copy until it is there; then from the new one.".to_string(),
+                        "The older copy is removed once the new one is there: at the next `superci images list`, or by the dashboard.".to_string()], data: json!({ "ok": true, "region": region, "kind": kind, "image": id, "from": { "region": from_region, "image": from_image } }) })
+                }
+                // Every copy the account holds there, or (`--kind`) those of one kind.
+                _ => {
+                    let would = match named { None => format!("remove your copy of the image jobs run on from {region}: no job can start there after"), Some(_) => format!("remove your copy of {image} from {region}: no job that asks for it can start there after") };
+                    confirmed(args, &would)?;
+                    let mut d = signed_in();
+                    let (_, creds) = d.aws_account(args.get("account").unwrap_or_default())?;
+                    if let Some(done) = dry(args, &would, "images", &[]) { return Ok(done) }
+                    let (removed, left) = crate::aws::delete_copied_images(&creds, region, named)?;
+                    // (One AWS still makes stays: removed now, its storage would be left behind, and paid for.)
+                    let mut said = vec![];
+                    if removed > 0 { said.push(format!("Removed your copy of the image from {region}, with its storage.")) }
+                    if left > 0 { said.push(format!("A copy AWS is still making there stays until it is made: `superci images delete {region}{other} --confirm` again in about ten minutes removes it.")) }
+                    if said.is_empty() { said.push(format!("There was no copy of yours in {region}.")) }
+                    Ok(Done { data: json!({ "ok": true, "said": said.join(" "), "removed": removed, "being_made": left }), said })
+                }
+            }
         }
         ("runners", "list") => runners_of(&mut signed_in()),
         ("connections", "list") => connections(),
@@ -1142,6 +1230,11 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             if !CLOUDS.contains(&cloud) { return usage("Say where: `superci planes create aws --region=us-east-1`, `superci planes create cloudflare` or `superci planes create modal`.") }
             let region = match (cloud, args.get("region")) { ("aws", None) => return usage("Say where: --region=us-east-1 (any AWS region the dashboard's Control plane page lists)."), (_, r) => r.unwrap_or_default().to_string() };
             let mut d = ready()?;
+            // (Several accounts or workspaces signed in to: which one is said, never guessed.)
+            let accounts: Vec<String> = d.aws_accounts_signed_in().into_iter().map(|(a, _)| a).collect();
+            if cloud == "aws" && args.get("account").is_none() && accounts.len() > 1 { return usage(format!("Say which AWS account: --account=ID. Yours: {}.", accounts.join(", "))) }
+            let workspaces = d.modal_workspaces();
+            if cloud == "modal" && args.get("account").is_none() && workspaces.len() > 1 { return usage(format!("Say which Modal workspace: --account=WORKSPACE. Yours: {}.", workspaces.join(", "))) }
             let (fields, place) = match cloud {
                 "aws" => (std::iter::once(field("region", region.clone())).chain(args.get("account").map(|a| field("account", a))).collect(), format!("AWS, in {region}")),
                 "cloudflare" => {
@@ -1154,7 +1247,12 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                     };
                     (vec![field("account", account.clone())], format!("Cloudflare, in account {account}"))
                 }
-                _ => (vec![], "Modal".to_string()),
+                // (In the workspace named, one signed in to; else the one in hand.)
+                _ => match (args.get("account"), d.modal_workspace(args.get("account"))) {
+                    (Some(a), None) => return Err(d.modal_needed(a).into()),
+                    (a, Some(w)) => (a.map(|a| field("account", a)).into_iter().collect(), format!("Modal, in workspace {w}")),
+                    (None, None) => (vec![], "Modal".to_string()),
+                },
             };
             apply!(d, args, format!("deploy a control plane to {place}"), &format!("/plane/{cloud}"), &fields);
             Ok(Done::said(d.wait(Background::Deploy, steps)?))
@@ -1166,6 +1264,8 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             // (One on this version already is deployed again: what this version has beside it is made where missing.)
             let now = d.current().ok().flatten().and_then(|v| v.version);
             let would = match now.as_deref() {
+                // (One a newer SuperCI put there is not put back to this one: refused before anything, a dry run too.)
+                Some(v) if crate::view::older(Some(DASHBOARD_VERSION), v) => return Err(newer_plane(v).into()),
                 Some(v) if v == DASHBOARD_VERSION => format!("deploy the control plane {which} again: it is on {v} already; what this version has beside it is made where missing"),
                 Some(v) => format!("update the control plane {which} from {v} to {DASHBOARD_VERSION}"),
                 None => format!("update the control plane {which} to {DASHBOARD_VERSION}"),
@@ -1223,22 +1323,55 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let plane = in_use(&d)?;
             // As the Add runners page does: a control plane starts machines in its own cloud itself; elsewhere it is
             // connected (AWS: a role it may assume; Cloudflare, Modal: a small launcher there).
+            // (Several accounts or workspaces signed in to, and none named for a runner outside the control plane's own
+            // cloud: which one is said, never guessed. The CI's own AWS runners, while it has none, go into the account
+            // named; after them, an account named is a further one.)
+            let accounts: Vec<String> = d.aws_accounts_signed_in().into_iter().map(|(a, _)| a).collect();
+            let workspaces = d.modal_workspaces();
+            // (Read only where it decides: a control plane that does not say stops the command, nothing guessed.)
+            // (One that does not answer said nothing: it is not taken as having no AWS runners.)
+            let aws_first = if cloud == "aws" && args.has("account") && !matches!(plane, Plane::Aws { .. }) {
+                own_aws_first(view(&mut d).map(|v| (v.online, v.aws)))?
+            } else { false };
+            match (cloud, &plane, args.get("account")) {
+                ("aws", Plane::Aws { .. }, _) | ("modal", Plane::Modal { .. }, _) | (_, _, Some(_)) => {}
+                ("aws", _, None) if accounts.len() > 1 => return usage(format!("Say which AWS account: --account=ID. Yours: {}.", accounts.join(", "))),
+                ("modal", _, None) if workspaces.len() > 1 => return usage(format!("Say which Modal workspace: --account=WORKSPACE. Yours: {}.", workspaces.join(", "))),
+                _ => {}
+            }
             let (path, fields) = match (cloud, &plane) {
+                ("aws", _) if aws_first => match args.get("region") {
+                    Some(r) => ("/aws/connect", vec![field("account", args.get("account").unwrap_or_default()), field("region", r)]),
+                    None => return usage("Say where its machines start: `superci runners create aws --account=ID --region=us-east-1`."),
+                },
+                // (A further account signed in to: by its id, with a region and perhaps its word.)
+                ("aws", _) if args.has("account") => match args.get("region") {
+                    Some(r) => ("/runners/aws", [Some(field("account", args.get("account").unwrap_or_default())), Some(field("region", r)), args.get("name").map(|n| field("name", n))].into_iter().flatten().collect()),
+                    None => return usage("Say where its machines start: `superci runners create aws --account=ID --region=us-east-1`."),
+                },
                 ("aws", Plane::Aws { .. }) => ("/runners/aws-own", vec![]),
                 ("aws", _) => match args.get("region") { Some(r) => ("/aws/connect", vec![field("region", r)]), None => return usage("Say where its machines start: `superci runners create aws --region=us-east-1`.") },
-                ("modal", Plane::Modal { .. }) => ("/runners/modal-own", vec![]),
-                ("modal", _) => ("/runners/modal", vec![]),
+                ("modal", Plane::Modal { workspace, .. }) if args.get("account").is_none_or(|a| a == workspace) => ("/runners/modal-own", vec![]),
+                ("modal", _) => ("/runners/modal", [args.get("account").map(|a| field("account", a)), args.get("name").map(|n| field("name", n))].into_iter().flatten().collect()),
                 // A GCP launcher is run by you (a small agent on Cloud Run, or on a machine of yours): SuperCI is told where it is.
                 ("gcp", _) => match args.get("url") { Some(u) if u.starts_with("https://") => ("/runners/gcp", vec![field("url", u)]), _ => return usage("Say its address: `superci runners create gcp --url=https://…`.") },
-                _ => ("/runners/cloudflare", args.get("account").map(|a| vec![field("account", a)]).unwrap_or_default()),
+                _ => ("/runners/cloudflare", [args.get("account").map(|a| field("account", a)), args.get("name").map(|n| field("name", n))].into_iter().flatten().collect()),
             };
             // (Done, it says nothing of its own.)
             apply!(d, args, format!("let {cloud} run jobs for the control plane in use ({})", plane.place()), path, &fields);
-            Ok(Done::said(format!("{cloud} runs jobs now.")))
+            // (A further one goes by a word of its own.)
+            // (A control plane that stops answering here leaves its view without a status: said by the provider.)
+            let word = args.get("account").and_then(|a| view(&mut d).ok().and_then(|v| {
+                let records = v.records();
+                records.accounts.iter().find(|c| c.cloud_id.as_deref() == Some(a)).map(|c| c.name.clone())
+                    .or_else(|| v.launchers().into_iter().find(|l| l.url.starts_with(&format!("https://{a}--"))).map(|l| l.cloud))
+            })).unwrap_or_else(|| cloud.to_string());
+            Ok(Done::said(format!("{word} runs jobs now.")))
         }
         ("runners", "delete") => {
             let cloud = w(2);
-            if !RUNNER_CLOUDS.contains(&cloud) { return usage("Say which: `superci runners delete aws --confirm` (or cloudflare, modal, gcp).") }
+            let further = |word: &str| view(&mut signed_in()).is_ok_and(|v| v.records().runners.iter().any(|r| r.name == word && !r.gone));
+            if !RUNNER_CLOUDS.contains(&cloud) && !further(cloud) { return usage("Say which: `superci runners delete aws --confirm` (or cloudflare, modal, gcp, or a further runner's word).") }
             // (A GCP launcher is one you deployed: SuperCI made nothing there to delete.)
             let would = if cloud == "gcp" { "remove gcp as a runner provider: jobs stop going to it, and the launcher itself keeps running where it was deployed".to_string() }
                 else { format!("remove {cloud} as a runner provider{}", if args.has("only-here") { ", leaving what SuperCI made for it there" } else { " and delete what SuperCI made for it there" }) };
@@ -1269,11 +1402,13 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         }
         ("runners", "update") => {
             let cloud = w(2);
+            // Modal's jobs as Functions (preemptible, a third of a sandbox's price) or as sandboxes.
             let mut d = signed_in();
-            let order = view(&mut d)?.order();
+            let v = view(&mut d)?;
+            let order = v.order();
             let Some(pool) = order.iter().find(|p| p.cloud == cloud) else { return usage(format!("Say which: `superci runners update CLOUD …`, one of {}.", order.iter().map(|p| p.cloud.clone()).collect::<Vec<_>>().join(", "))) };
             if args.has("enabled") { return usage(format!("The order says what is used: `superci runners order …` without {cloud} takes it out, with it puts it back.")) }
-            if args.has("regions") && superci_core::plane::account_of(cloud) != "aws" { return usage("--regions is for aws and aws-on-demand.") }
+            if args.has("regions") && superci_core::plane::account_of(cloud) != "aws" && v.records().provider_of(cloud) != "aws" { return usage("--regions is for aws and aws-on-demand.") }
             // The form's fields as they stand, with what was given in their place (the page sends them all).
             let limit = |flag: &str, now: Option<String>| match args.get(flag) { Some("none") => String::new(), Some(v) => v.to_string(), None => now.unwrap_or_default() };
             let regions: Vec<String> = args.get("regions").map(|r| r.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect()).unwrap_or_default();
@@ -1369,6 +1504,45 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         ("public_repos", "list") => {
             let allowed = view(&mut signed_in())?.routing().public_repos;
             Ok(Done { said: if allowed.is_empty() { vec!["No public repository is allowed to run here. Allow one: `superci public_repos create OWNER/REPO`.".into()] } else { allowed.clone() }, data: json!({ "public_repos": allowed }) })
+        }
+        ("runner_images", "list") => {
+            let images = view(&mut signed_in())?.routing().images;
+            let said = if images.is_empty() { vec!["No image of your own. Add one: `superci runner_images create NAME --reference=REGISTRY/IMAGE:TAG`.".into()] }
+                else { images.iter().map(|(name, i)| format!("{name}  {}{}", i.reference, i.modal_secret.as_ref().map(|s| format!("  (Modal Secret {s})")).unwrap_or_default())).collect() };
+            Ok(Done { said, data: json!({ "runner_images": images }) })
+        }
+        ("runner_images", "create") => {
+            let Some(reference) = args.get("reference").filter(|_| !w(2).is_empty()) else { return usage("Say which and where: `superci runner_images create NAME --reference=REGISTRY/IMAGE:TAG`.") };
+            let mut d = ready_to_set()?;
+            in_use(&d)?;
+            apply!(d, args, format!("let jobs on Modal start from {reference} when their label says image={}", w(2)), "/routing",
+                &[field("action", "image_add"), field("name", w(2)), field("reference", reference), field("modal_secret", args.get("modal-secret").unwrap_or_default())]);
+            Ok(Done::said(format!("Jobs on Modal start from {reference} when their label says image={} (runs-on: superci/image={}).", w(2), w(2))))
+        }
+        // One write of the routing (see the dashboard's `image_update`): never a delete and a create, between which a
+        // job naming it would fail as an unknown image.
+        ("runner_images", "update") => {
+            let (to, secret_to) = (args.get("reference"), args.get("modal-secret"));
+            if w(2).is_empty() || (to.is_none() && secret_to.is_none()) { return usage("Say which and what: `superci runner_images update NAME --reference=REGISTRY/IMAGE:TAG` (or --modal-secret=SECRET, empty for none).") }
+            if to.is_some_and(|r| !superci_core::plane::valid_image_reference(r)) { return usage("Check the image's address: as `docker pull` takes it, ghcr.io/acme/ci:2026-10, or by its digest (ghcr.io/acme/ci@sha256:…).") }
+            if secret_to.is_some_and(|s| !s.is_empty() && !superci_core::plane::valid_modal_secret(s)) { return usage("Check the Modal Secret's name: letters, digits, dashes, underscores and dots, as Modal names a Secret.") }
+            let mut d = ready_to_set()?;
+            let Some(had) = view(&mut d)?.routing().images.remove(w(2)) else { return Err(Fail::Failed(crate::dashboard::no_image(w(2)))) };
+            let reference = to.unwrap_or(&had.reference).to_string();
+            let secret = secret_to.map(str::to_string).or(had.modal_secret).filter(|s| !s.is_empty());
+            let with = secret.as_ref().map(|s| format!(" (Modal Secret {s})")).unwrap_or_default();
+            let mut fields = vec![field("action", "image_update"), field("name", w(2))];
+            if let Some(r) = to { fields.push(field("reference", r)) }
+            if let Some(s) = secret_to { fields.push(field("modal_secret", s)) }
+            apply!(d, args, format!("let jobs on Modal whose label says image={} start from {reference}{with}, in place of {}", w(2), had.reference), "/routing", &fields[..]);
+            Ok(Done::said(format!("Jobs on Modal start from {reference}{with} when their label says image={} (runs-on: superci/image={}).", w(2), w(2))))
+        }
+        ("runner_images", "delete") => {
+            if w(2).is_empty() { return usage("Say which: `superci runner_images delete NAME`.") }
+            let mut d = ready_to_set()?;
+            in_use(&d)?;
+            apply!(d, args, format!("forget the image {}: jobs that name it fail", w(2)), "/routing", &[field("action", "image_remove"), field("name", w(2))]);
+            Ok(Done::said(format!("{} is no longer an image here.", w(2))))
         }
         ("public_repos", operation @ ("create" | "delete")) => {
             let action = if operation == "create" { "add" } else { "remove" };
@@ -1474,12 +1648,19 @@ fn other_limits(v: &crate::view::PlaneView) -> (Vec<String>, Value) {
             Some(_) => "In AWS itself: a budget that emails at 80% and 100% of the account's monthly limit.".to_string(),
         });
     }
+    // Every other account with a limit.
+    let accounts: Vec<Value> = routing.account_usd.keys().chain(routing.account_daily_usd.keys()).filter(|a| *a != "aws").collect::<std::collections::BTreeSet<_>>().into_iter().map(|a| {
+        let (month, day) = (routing.account_usd.get(a).copied(), routing.account_daily_usd.get(a).copied());
+        said.push(format!("{} (`superci accounts update {a} --monthly-usd=N --daily-usd=N`)", month_line(&format!("The account {a}"), v.spend_account(a), month).trim_end_matches('.')));
+        if day.is_some() { said.push(format!("  {}", day_line(v.spend_today_account(a), day))) }
+        json!({ "account": a, "monthly_usd": month, "daily_usd": day, "spent_usd": v.spend_account(a), "spent_today_usd": v.spend_today_account(a) })
+    }).collect();
     let pools: Vec<Value> = routing.order.iter().filter_map(|p| p.monthly_usd.map(|cap| {
         said.push(format!("{} spent ${:.2} this month, of {} allowed (`superci runners update {} --monthly-usd=N`).", superci_core::plane::cloud_name(&p.cloud), v.spend(&p.cloud), superci_core::plane::dollars(cap), p.cloud));
         json!({ "cloud": p.cloud, "monthly_usd": cap, "spent_usd": v.spend(&p.cloud) })
     })).collect();
     let data = json!({ "aws_account": aws.then(|| json!({ "monthly_usd": month, "daily_usd": day, "spent_usd": v.spend_account("aws"), "spent_today_usd": v.spend_today_account("aws"),
-        "aws_budget": routing.aws_budget.as_ref().map(|b| if b.stop { "stops" } else { "emails" }) })), "providers": pools });
+        "aws_budget": routing.aws_budget.as_ref().map(|b| if b.stop { "stops" } else { "emails" }) })), "accounts": accounts, "providers": pools });
     (said, data)
 }
 
@@ -1514,11 +1695,11 @@ pub fn in_browser(args: &Args) -> Option<Result<()>> {
                 c => match CLOUDS.iter().find(|k| **k == c) { Some(k) => Some(*k), None => return Some(usage("Say which: `superci login aws`, `cloudflare` or `modal`.")) },
             };
             let mut d = signed_in();
-            // `--add`: one more AWS account beside those signed in to (a sign-in adds an account; it replaces none).
-            let add = args.has("add") && cloud == Some("aws");
+            // `--add`: one more AWS account or Modal workspace beside those signed in to (it replaces none).
+            let add = args.has("add") && matches!(cloud, Some("aws" | "modal"));
             let there = match cloud { Some(c) => d.signed_in_as().is_some_and(|s| s.to_lowercase().contains(c)), None => d.signed_in_as().is_some() };
             if there && !add {
-                println!("SuperCI is signed in on this computer: {}. `superci logout` removes it.{}", d.signed_in_as().unwrap_or_default(), if cloud == Some("aws") { " `superci login aws --add` signs in to another AWS account beside it." } else { "" });
+                println!("SuperCI is signed in on this computer: {}. `superci logout` removes it.{}", d.signed_in_as().unwrap_or_default(), match cloud { Some("aws") => " `superci login aws --add` signs in to another AWS account beside it.", Some("modal") => " `superci login modal --add` signs in to another Modal workspace beside it.", _ => "" });
                 return Some(Ok(()))
             }
             d.adding = add;
@@ -1563,6 +1744,7 @@ pub fn aws_look_lines(account: &str, who: &str, look: &crate::aws::Look) -> Vec<
     let mut said: Vec<(String, Vec<&str>)> = vec![];
     for (region, answer) in refused { let why = whose(answer); match said.iter_mut().find(|(w, _)| *w == why) { Some((_, regions)) => regions.push(region), None => said.push((why, vec![region])) } }
     for (why, regions) in said { out.push(format!("              {why}: {}", regions.join(", "))) }
+    if !look.not_enabled.is_empty() { out.push(format!("              not turned on in this account: {} (AWS's console: Account → AWS Regions)", look.not_enabled.join(", "))) }
     let at = look.asked_in.as_deref().map(|r| format!(" (asked in {r})")).unwrap_or_default();
     if let Some(spot) = &look.spot { out.push(format!("Spot          {}{at}", whose(spot))) }
     if let Some(on_demand) = &look.on_demand { out.push(format!("On-demand     {}{at}", whose(on_demand))) }
@@ -1596,6 +1778,7 @@ fn refused_by(r: &superci_core::aws::Refusal) -> String {
 
 fn status_lines(v: &Value) -> Vec<String> {
     let mut out = vec![format!("Signed in     {}", v["signed_in"].as_str().unwrap_or_default())];
+    for note in v["ended"].as_array().into_iter().flatten() { out.push(format!("              {}", note.as_str().unwrap_or_default())) }
     if v["workspaces"].as_u64().unwrap_or(0) > 1 { out.insert(0, format!("Workspace     {}", v["workspace"].as_str().unwrap_or_default())) }
     let p = &v["control_plane"];
     if p.is_null() { out.push(format!("Control plane none found in the clouds signed in to. {}", NO_PLANE.trim_start_matches("There is no control plane yet. "))); return out }
@@ -1612,7 +1795,22 @@ fn status_lines(v: &Value) -> Vec<String> {
     for c in st["cloud_says"].as_array().into_iter().flatten() {
         out.push(format!("{:<14}{} (a newer SuperCI answers it: update it, then `superci planes update`)", format!("{} says", superci_core::plane::cloud_name(c["cloud"].as_str().unwrap_or_default())), c["said"].as_str().unwrap_or_default()));
     }
+    // A kind of image whose pinned build its maker deleted: jobs boot a build no SuperCI was tested with.
+    for i in st["images_left"].as_array().into_iter().flatten() {
+        out.push(format!("Image         RunsOn no longer has the {} image this SuperCI was tested with; jobs use its oldest one left, of {}. Update SuperCI, then `superci planes update`.",
+            crate::view::image_kind_name(i["kind"].as_str().unwrap_or_default()), crate::aws::build_day(i["used"].as_str().unwrap_or_default())));
+    }
+    // Modal's Functions (`superci runners order modal-functions modal`): what their preemptions came to this month.
+    if let Some(line) = preempted_words(st) { out.push(format!("Preempted     {line}")) }
     out
+}
+
+/// Modal Functions preempted this month and jobs run again for it, when Modal runs any as Functions or one was.
+fn preempted_words(st: &Value) -> Option<String> {
+    let records = crate::view::records_in(st);
+    let functions = st["routing"]["order"].as_array().is_some_and(|o| o.iter().any(|p| p["off"] != true && p["cloud"].as_str().is_some_and(|c| records.modal_function(c))));
+    let (month, rerun) = (st["preempted"]["month"].as_u64()?, st["preempted"]["rerun"].as_u64().unwrap_or(0));
+    (functions || month > 0).then(|| format!("{month} Modal Function{} this month · {rerun} job{} run again", if month == 1 { "" } else { "s" }, if rerun == 1 { "" } else { "s" }))
 }
 
 /// `superci workspaces …`: the workspaces kept on this machine. Each is read from its own folder; no cloud is asked.
@@ -1689,36 +1887,58 @@ fn workspaces(args: &Args) -> Result<Done> {
     }
 }
 
-/// The latest jobs (`run`: that run's only).
-fn jobs(run: Option<&str>) -> Result<Done> {
-    if run.is_some_and(|r| r.is_empty() || !r.bytes().all(|b| b.is_ascii_digit())) { return usage("--run takes a run's id (they are in `superci runs list`).") }
+/// What a list's page asks: its filter (checked against `fields` here, as the control plane checks it), how many,
+/// and the id to go on after.
+fn page_asked(args: &Args, fields: &[superci_core::filter::Field], runs: bool) -> Result<(String, usize, Option<String>)> {
+    let filter = args.get("filter").unwrap_or_default().to_string();
+    if let Err(e) = superci_core::filter::parse(&filter, fields, now_ms()) { return usage(format!("--filter: {e}.")) }
+    let limit = match args.get("limit") {
+        None => superci_core::plane::PAGE.0,
+        Some(n) => match n.parse::<usize>().ok().filter(|n| (1..=superci_core::plane::PAGE.1).contains(n)) { Some(n) => n, None => return usage(format!("--limit is 1 to {}.", superci_core::plane::PAGE.1)) },
+    };
+    let after = args.get("after").map(str::to_string);
+    if after.as_deref().is_some_and(|a| !superci_core::plane::after_valid(a, runs)) { return usage("--after takes an id, as the list gives them.") }
+    Ok((filter, limit, after))
+}
+
+/// How a page of a list ends: the command for the next, or (an older control plane) what it gives.
+fn page_end(list: &str, (filter, limit, _): &(String, usize, Option<String>), more: bool, next: &Value, older: bool) -> Vec<String> {
+    if older { return vec![format!("(Its latest {list} only: an older control plane. `superci planes update` lists them all, page by page.)")] }
+    if !more { return vec![] }
+    let filter = if filter.is_empty() { String::new() } else { format!(" --filter='{filter}'") };
+    let limit = if *limit == superci_core::plane::PAGE.0 { String::new() } else { format!(" --limit={limit}") };
+    // (A run's id, or for runs where a page's reading stopped: as it is given, either way.)
+    vec![format!("More: superci {list} list{filter}{limit} --after={}", next.as_str().map_or_else(|| next.to_string(), str::to_string))]
+}
+
+/// A page of jobs, the newest first, as `--filter`, `--limit` and `--after` ask.
+fn jobs(page: &(String, usize, Option<String>)) -> Result<Done> {
     let mut d = signed_in();
-    let jobs: Vec<Value> = view(&mut d)?.jobs().iter().filter(|j| run.is_none_or(|r| j["run_id"].as_u64().is_some_and(|n| n.to_string() == r))).map(job_words).collect();
-    let said = jobs.iter().take(40).map(job_line).collect::<Vec<_>>();
-    let none = match run { Some(r) => format!("No jobs of run {r} among the latest this control plane keeps (ids are in `superci runs list`)."), None => "No jobs yet.".into() };
-    Ok(Done { said: if said.is_empty() { vec![none] } else { said }, data: json!({ "jobs": jobs }) })
+    let (v, key) = look(&mut d)?;
+    let (got, more, next, older) = crate::dashboard::list_page(&v, &key, "/jobs", page)?;
+    let jobs: Vec<Value> = got.iter().map(job_words).collect();
+    let mut said = jobs.iter().map(job_line).collect::<Vec<_>>();
+    if said.is_empty() { said.push(if page.0.is_empty() { "No jobs yet.".into() } else { "No jobs hold to that filter.".into() }) }
+    said.extend(page_end("jobs", page, more, &next, older));
+    Ok(Done { said, data: json!({ "jobs": jobs, "has_more": more, "next": next }) })
 }
 
 /// A job in a line: its id, how it stands, what it is, and (its runner, how long, its cost, why it failed or waits).
-/// The control plane's latest jobs by run, each linked to where its code host is.
-fn runs(v: &crate::view::PlaneView) -> Vec<Value> {
-    let jobs: Vec<Value> = v.jobs().iter().map(|j| with_hosts(v, j)).collect();
-    runs_of(&jobs)
-}
 
 fn run_line(r: &Value) -> String {
-    let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
     let count = r["jobs"].as_u64().unwrap_or_default();
-    let tail: Vec<String> = [format!("{count} {}", if count == 1 { "job" } else { "jobs" }), s("took"), r["usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), s("last_said")].into_iter().filter(|t| !t.is_empty()).collect();
-    format!("{:<12} {:<9} {} · {}  ({})", r["id"].as_u64().unwrap_or_default(), s("state"), s("run"), s("in"), tail.join(" · "))
+    let (title, sub) = crate::dashboard::run_names(r);
+    let tail: Vec<String> = [format!("{count} {}", if count == 1 { "job" } else { "jobs" }), r["duration_ms"].as_u64().map(crate::dashboard::span).unwrap_or_default(),
+        r["cost_usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), r["last_said"].as_str().unwrap_or_default().to_string()].into_iter().filter(|t| !t.is_empty()).collect();
+    format!("{:<12} {:<9} {} · {}  ({})", r["id"].as_u64().unwrap_or_default(), r["status"].as_str().unwrap_or_default(), title, sub, tail.join(" · "))
 }
 
 fn job_line(j: &Value) -> String {
     let s = |k: &str| j[k].as_str().unwrap_or_default().to_string();
-    let tail: Vec<String> = [s("runner"), s("took"), j["usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), s("why"), s("choice")].into_iter().filter(|t| !t.is_empty()).collect();
-    // (A job a machine ran to its end is said by how the job itself ended, when that is known: passed, failed.)
-    let stands = Some(s("ended")).filter(|e| !e.is_empty()).unwrap_or_else(|| s("state"));
-    format!("{:<12} {:<9} {} · {}{}", j["id"].as_u64().unwrap_or_default(), stands, s("job"), s("in"), if tail.is_empty() { String::new() } else { format!("  ({})", tail.join(" · ")) })
+    let (title, sub) = crate::dashboard::job_title(j);
+    let tail: Vec<String> = [s("machine_words"), j["duration_ms"].as_u64().map(crate::dashboard::span).unwrap_or_default(), j["cost_usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), s("why"), s("choice")]
+        .into_iter().filter(|t| !t.is_empty()).collect();
+    format!("{:<12} {:<9} {} · {}{}", j["id"].as_u64().unwrap_or_default(), s("status"), title, sub, if tail.is_empty() { String::new() } else { format!("  ({})", tail.join(" · ")) })
 }
 
 fn machine_words(m: &Value) -> String {
@@ -1732,16 +1952,17 @@ fn runners_of(d: &mut Dashboard) -> Result<Done> {
     let view = view(d)?;
     let st = view.status.clone().unwrap_or_default();
     let pools = view.order();
-    let order: Vec<Value> = pools.iter().map(|p| json!({ "cloud": p.cloud, "taken_out": p.off, "max_jobs": p.max_jobs, "monthly_usd": p.monthly_usd,
-        "regions": if superci_core::plane::account_of(&p.cloud) == "aws" { json!(view.pool_regions(p)) } else { Value::Null },
+    let order: Vec<Value> = pools.iter().map(|p| json!({ "cloud": p.cloud, "taken_out": p.off, "max_jobs": p.max_jobs, "jobs_at_once": p.max_jobs.unwrap_or_else(|| superci_core::plane::jobs_at_once(view.records().provider_of(&p.cloud))), "monthly_usd": p.monthly_usd,
+        "regions": if view.records().provider_of(&p.cloud) == "aws" { json!(view.pool_regions(p)) } else { Value::Null },
         "running": st["active"][&p.cloud].as_u64().unwrap_or(0), "spent_usd": st["spend"][&p.cloud].as_f64().unwrap_or(0.0) })).collect();
     let line = |p: &Value| [p["regions"].as_array().map(|r| format!("in {}", r.iter().filter_map(|r| r.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default(),
-        p["max_jobs"].as_u64().map(|n| format!("up to {n} jobs at once")).unwrap_or_default(), p["monthly_usd"].as_f64().map(|n| format!("up to ${n} a month")).unwrap_or_default()]
+        p["jobs_at_once"].as_u64().map(|n| format!("up to {n} jobs at once")).unwrap_or_default(), p["monthly_usd"].as_f64().map(|n| format!("up to ${n} a month")).unwrap_or_default()]
         .into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("  ");
     let mut said: Vec<String> = order.iter().filter(|p| p["taken_out"] != true).enumerate().map(|(i, p)| format!("{}. {:<14} {}", i + 1, p["cloud"].as_str().unwrap_or_default(), line(p)).trim_end().to_string()).collect();
     let out: Vec<&str> = order.iter().filter(|p| p["taken_out"] == true).filter_map(|p| p["cloud"].as_str()).collect();
     if !out.is_empty() { said.push(format!("Taken out of the order: {} (`superci runners order` with it named puts it back).", out.join(", "))) }
     if said.is_empty() { said.push("No runner provider yet: `superci runners create aws` (or cloudflare, modal, or gcp).".into()) }
+    if let Some(line) = preempted_words(&st) { said.push(format!("Preempted: {line}.")) }
     let machine = serde_json::to_value(view.machine()).unwrap_or_default();
     // (By the label workflows name here: the first of the control plane's.)
     said.push(format!("`runs-on: {}` gets: {}.", view.label(), machine_words(&machine)));
@@ -1786,7 +2007,28 @@ fn planes() -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
+    /// How long ago, at each change of words; tests that failed as expected listed only past 30 (with 30 or fewer, each
+    /// is among those that ran, listed there).
+    #[test]
+    fn how_long_ago_and_tests_that_failed_as_expected_are_said_at_their_edges() {
+        let now = 10_000_000_000u64;
+        assert_eq!([ago(now, now - 59_999), ago(now, now - 60_000), ago(now, now - 3_599_999), ago(now, now - 3_600_000), ago(now, now - 2_879 * 60_000), ago(now, now - 2_880 * 60_000)],
+            ["just now", "1 min ago", "59 min ago", "1 h ago", "47 h ago", "2 days ago"]);
+        let with = |ran: usize| expected_lines(&serde_json::json!({ "failed_as_expected_tests": [{ "name": "flaky" }], "ran": vec![serde_json::json!({}); ran] }), "");
+        assert!(!with(30).iter().any(|l| l.contains("Failed as expected")) && with(31).iter().any(|l| l.contains("Failed as expected")));
+    }
+
     use super::*;
+
+    #[test]
+    fn an_account_named_goes_to_the_cis_own_aws_runners_only_when_its_control_plane_answered_it_has_none() {
+        assert!(own_aws_first(Ok((true, false))).unwrap());
+        assert!(!own_aws_first(Ok((true, true))).unwrap());
+        for said in [Ok((false, false)), Ok((false, true)), Err(Fail::Failed("unread".into()))] {
+            let Err(Fail::Failed(why)) = own_aws_first(said) else { panic!("not stopped") };
+            assert!(why.contains("did not answer whether it has AWS runners yet") && why.contains("Nothing was made"), "{why}");
+        }
+    }
 
     #[test]
     fn a_logs_source_and_the_age_of_its_last_line_are_said() {
@@ -1862,12 +2104,19 @@ mod tests {
         }
         assert!(all.starts_with("SuperCI —") && all.contains("superci <resource> <operation> [id] [--param=value]") && all.contains("superci help RESOURCE") && all.contains("SUPERCI_HOME") && all.contains("--workspace=ID") && help("workspaces").contains("SUPERCI_WORKSPACE=ID"));
         assert!(help("runners").contains("aws-on-demand") && help("connections").contains("SUPERCI_GITLAB_TOKEN") && help("connections").contains("GitHub offers that nowhere else"));
+        // A page's end: the command for the next, from a run's id or from where a page of runs stopped reading.
+        let asked = (String::new(), superci_core::plane::PAGE.0, None);
+        assert_eq!((page_end("runs", &asked, true, &serde_json::json!(158), false), page_end("runs", &asked, true, &serde_json::json!("1790000000000:42"), false)),
+            (vec!["More: superci runs list --after=158".to_string()], vec!["More: superci runs list --after=1790000000000:42".to_string()]));
+        // The lists a filter takes say its keys, each its own; others say none.
+        assert!(help("jobs").contains("What --filter takes (jobs list):") && help("jobs").contains("its machine's type") && help("runs").contains("What --filter takes (runs list):")
+            && !help("runs").contains("its machine's type") && !help("machines").contains("--filter takes"));
         // Every command `run` and `in_browser` know is in some resource's lines.
         for command in ["superci dashboard", "superci login", "superci logout", "superci status", "superci jobs list", "superci jobs retrieve ID", "superci runs list", "superci runs retrieve ID", "superci keys list", "superci keys create NAME", "superci keys delete NAME",
             "superci runners list", "superci runners create", "superci runners update CLOUD", "superci runners order", "superci runners delete CLOUD", "superci labels list", "superci labels create NAME", "superci labels delete NAME", "superci machine retrieve", "superci machine update", "superci limits retrieve", "superci limits update",
             "superci planes list", "superci planes create", "superci planes update", "superci planes move ID", "superci planes allow", "superci planes delete ID", "superci leave --confirm", "superci connections list", "superci connections create github OWNER", 
             "superci deliveries list", "superci deliveries retrieve ID", "superci connections create gitlab", "superci connections delete github OWNER", "superci connections delete gitlab", "superci projects list", "superci projects update", "superci public_repos list", "superci public_repos create", "superci public_repos delete",
-            "superci accounts list", "superci accounts retrieve aws", "superci deliveries list", "superci projects update PROJECT_ID",
+            "superci runner_images list", "superci runner_images create NAME", "superci runner_images update NAME", "superci runner_images delete NAME", "superci accounts list", "superci accounts retrieve aws", "superci deliveries list", "superci projects update PROJECT_ID",
             "superci workspaces list", "superci workspaces create NAME", "superci workspaces update ID --id=NEW", "superci workspaces delete ID --confirm"] {
             assert!(all.contains(command), "{command}");
         }
@@ -1896,7 +2145,7 @@ mod tests {
         for line in ["status", "jobs list", "jobs retrieve 7", "runs list", "runs retrieve 7", "deliveries list", "deliveries retrieve 7", "keys list", "keys create agent", "keys delete agent", "runners list", "labels list", "labels create acmeci", "name retrieve", "name update AcmeCI", "connections list", "planes list", "public_repos list", "machine retrieve", "machine update --cpu=8",
             "planes update", "planes create modal", "planes create aws --region=us-east-1", "runners create aws", "runners create gcp --url=https://launcher.example", "runners order aws", "runners update aws --max-jobs=3", "limits retrieve", "limits update --max-cpu=8", "limits update --max-hours 12",
             "public_repos create acme/site", "public_repos delete acme/site", "projects list", "projects update 7 --enabled=true", "projects update --all --enabled=true", "planes allow", "planes move abcdef123456",
-            "planes update --dry-run", "runners create cloudflare --dry-run"] {
+            "planes update --dry-run", "runners create cloudflare --dry-run", "runner_images list", "runner_images create rust-ci --reference=ghcr.io/acme/ci:1", "runner_images update rust-ci --reference=ghcr.io/acme/ci:2", "runner_images update rust-ci --modal-secret=", "runner_images delete rust-ci"] {
             assert_eq!(run(line), signed_out, "{line}");
         }
         for line in ["planes delete abcdef123456", "leave", "runners delete aws", "runners delete gcp", "labels delete superci", "connections delete github acme", "connections delete gitlab"] {
@@ -1905,7 +2154,8 @@ mod tests {
             assert_eq!(run(&format!("{line} --dry-run")), signed_out, "{line}: a dry run checks the sign-in too");
         }
         for (line, says) in [("runners create frob", "Say which: `superci runners create aws`"), ("runners delete frob", "Say which: `superci runners delete aws --confirm`"), ("planes create", "Say where: `superci planes create aws"), ("planes create aws", "Say where: --region"), ("planes move", "Say where to:"), ("planes delete", "Say which:"),
-            ("runners order", "Say the order:"), ("public_repos create", "Say which:"), ("connections create gitlab", "Give the GitLab token by name: SUPERCI_GITLAB_TOKEN"), ("connections create gitlab --token-env MY_TOKEN", "Give the GitLab token by name: MY_TOKEN"),
+            ("runners order", "Say the order:"), ("public_repos create", "Say which:"), ("runner_images create rust-ci", "Say which and where:"), ("runner_images create --reference=ghcr.io/acme/ci:1", "Say which and where:"), ("runner_images delete", "Say which:"), ("runner_images update rust-ci", "Say which and what:"), ("runner_images update --reference=ghcr.io/acme/ci:2", "Say which and what:"),
+            ("runner_images update rust-ci --reference=https://ghcr.io/acme/ci", "Check the image's address:"), ("runner_images update rust-ci --modal-secret=a!secret", "Check the Modal Secret's name:"), ("connections create gitlab", "Give the GitLab token by name: SUPERCI_GITLAB_TOKEN"), ("connections create gitlab --token-env MY_TOKEN", "Give the GitLab token by name: MY_TOKEN"),
             ("jobs retrieve", "Say which: `superci jobs retrieve ID`"), ("runs retrieve", "Say which: `superci runs retrieve ID`"), ("jobs retrieve seven", "Say which: `superci jobs retrieve ID`"), ("keys create", "Give it a name:"), ("keys delete", "Say which:"), ("name update", "Say what to call it:"), ("keys create agent --days soon", "--days is a number"),
             ("projects update 7", "Say which way:"), ("projects update --all --enabled=false", "Projects are switched off one at a time"),
             ("planes", "`superci planes` takes an operation."), ("limits", "`superci limits` takes an operation."), ("runners frob", "`frob` is not an operation of `superci runners`."), ("limits set", "`set` is not an operation of `superci limits`."),
