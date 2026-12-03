@@ -861,9 +861,9 @@ fn a_move_brings_further_aws_accounts_and_deleting_the_old_control_plane_cleans_
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A control plane as 0.19.21 left it, its settings in its cloud with repository rules and a default provider, no record
-/// of its own: updated, what it had stands (the order, limits, launchers), the rules and default gone; the first change
-/// makes its record without losing any of it; an older SuperCI's later write is taken, and leaves further runners be.
+/// A control plane as 0.19.21 left it, with its settings in its cloud and no record of its own. The fork keeps
+/// its repository rules and default provider with its order, limits and launchers. The first change records them,
+/// and a later write from an older SuperCI still leaves further runners in place.
 #[test]
 fn settings_as_0_19_21_left_them_stand_after_an_update_and_an_older_write_leaves_further_runners() {
     let served = serve(|_| {});
@@ -876,12 +876,16 @@ fn settings_as_0_19_21_left_them_stand_after_an_update_and_an_older_write_leaves
     let routing = &status["status"]["routing"];
     assert_eq!(code, 0, "{status}");
     assert_eq!((&routing["order"][0]["max_jobs"], &routing["monthly_usd"], &routing["account_usd"]["aws"], &routing["public_repos"][0], &routing["max_cpu"]), (&serde_json::json!(3), &serde_json::json!(100.0), &serde_json::json!(50.0), &serde_json::json!("acme/site"), &serde_json::json!(16)), "{routing}");
-    assert!(routing.get("rules").is_none() && routing.get("default").is_none(), "{routing}");
+    let rules = serde_json::json!([{ "repo": "acme/*", "cloud": "modal" }]);
+    assert_eq!(routing["rules"], rules, "{routing}");
+    assert_eq!(routing["default"], "modal", "{routing}");
     // The first change: its record, with everything it had.
     let o = common::command(&home).args(["runners", "update", "modal", "--max-jobs=5"]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let kept = stored(&served);
     assert_eq!((&kept["routing"]["order"][0]["max_jobs"], &kept["routing"]["order"][0]["monthly_usd"], &kept["routing"]["monthly_usd"], &kept["routing"]["max_cpu"], &kept["launchers"][0]["cloud"]), (&serde_json::json!(5), &serde_json::json!(40.0), &serde_json::json!(100.0), &serde_json::json!(16), &serde_json::json!("modal")), "{kept}");
+    assert_eq!(kept["routing"]["rules"], rules, "{kept}");
+    assert_eq!(kept["routing"]["default"], "modal", "{kept}");
     // A further runner, then an older SuperCI's whole write of what it knows: taken, the records left.
     let mut record = kept.clone();
     (record["accounts"], record["runners"]) = (serde_json::json!([{ "name": "modal-two", "provider": "modal", "cloud_id": "two" }]), serde_json::json!([{ "name": "modal-two", "account": "modal-two" }]));

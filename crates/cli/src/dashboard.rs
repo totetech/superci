@@ -9210,7 +9210,7 @@ mod tests {
         assert_eq!(job_words(&gcp)["why"], "On-demand: run again after GCP took back its spot machine");
         assert!(job_table(&[gcp.clone()]).contains(r#"<small class="jt-why open">On-demand: run again after GCP took back its spot machine</small>"#));
         gcp["after_reclaim"] = false.into();
-        assert_eq!(job_words(&gcp)["why"], "", "no AWS spot answer on a GCP job");
+        assert!(job_words(&gcp).get("why").is_none(), "no AWS spot answer on a GCP job");
         (again["on_demand"], again["spot_again"]) = (false.into(), true.into());
         assert_eq!(job_words(&again)["why"], "On a spot machine again: an on-demand one does not fit your AWS account's on-demand limit");
         // So does one run again on a spot machine because the order had nothing else for it; one run again in another
