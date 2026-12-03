@@ -7323,7 +7323,8 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         an_edit_is_the_changes_of_its_fields_and_they_apply_over_others,
         repository_runner_group_registration_and_private_image_policy_stay_together,
         repository_runner_group_setting_does_not_alias_legacy_labels,
-        repository_windows_image_pins_do_not_change_linux_or_public_fallback
+        repository_windows_image_pins_do_not_change_linux_or_public_fallback,
+        repository_required_aws_pins_cannot_fall_back_to_an_external_launcher
     ];
     // (Each test of this file is in it but those that already step through every point of a flow themselves.)
     let stepping = ["a_job_cancelled_at_any_step_of_its_start_or_of_a_sweep_leaves_no_machine_and_stays_cancelled", "a_job_that_begins_at_any_step_of_a_sweep_keeps_its_machine",
@@ -7899,5 +7900,41 @@ fn repository_windows_image_pins_do_not_change_linux_or_public_fallback() {
         match expected {Some(id)=>assert!(launches.iter().any(|(_,_,b)|b.contains(&format!("ImageId={id}"))),"job={:?}, calls={calls:?}",job(&store,772)),None=>assert!(launches.is_empty(),"{calls:?}")}
         assert!(!calls.iter().any(|(_,u,b)|u.contains("ec2.") && b.contains("Action=DescribeImages")),"no public fallback for required pins");
         for (_,_,b) in calls.iter().filter(|(_,u,_)|u.ends_with("/generate-jitconfig")) {assert_eq!(serde_json::from_str::<serde_json::Value>(b).unwrap()["runner_group_id"],8);}
+    }
+}
+
+#[test]
+fn repository_required_aws_pins_cannot_fall_back_to_an_external_launcher() {
+    for required in [false, true] {
+        let (store, wakes, cache) = (Mem::default(), Wakes::default(), Cache::default());
+        let launched = std::cell::Cell::new(false);
+        let clouds = With(FakeClouds::default(), |r: &Request, _: &str| {
+            (r.url == "https://gcp.acme.example/launch").then(|| {
+                launched.set(true);
+                Response::new(200, "application/json", r#"{"id":"superci-1","kind":"e2-standard-2"}"#)
+            })
+        });
+        let mut config = Config::new(PLANE_ID.into());
+        config.app = Some(app());
+        config.launchers = vec![Launcher { cloud: "gcp".into(), url: "https://gcp.acme.example".into() }];
+        config.github_runner_groups = Some(superci_core::github_groups::parse(&serde_json::json!([{
+            "repository": "acme/app", "repository_id": 77, "label": "superciapp",
+            "group_id": 8, "require_pinned_image": required
+        }]).to_string()));
+        let payload = serde_json::json!({
+            "action": "queued", "workflow_job": {"id": 773, "run_id": 3, "labels": ["superciapp"]},
+            "repository": {"id": 77, "full_name": "acme/app", "private": true}, "installation": {"id": 42}
+        }).to_string();
+        let sig = format!("sha256={}", hex(&hmac_sha256(b"whsec", payload.as_bytes())));
+        let req = Request::new("POST", &format!("{PLANE_URL}/webhook"))
+            .with_header("x-github-event", "workflow_job").with_header("x-hub-signature-256", &sig).with_body(payload);
+        let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: None };
+        block_on(plane.handle(req));
+        assert_eq!(launched.get(), !required, "required={required}, job={:?}, calls={:?}", job(&store, 773), clouds.0.calls.borrow());
+        if required {
+            assert!(job(&store, 773)["error"].as_str().is_some_and(|e| e.contains("requires an AWS place")));
+        } else {
+            assert_eq!(job(&store, 773)["state"], "launched");
+        }
     }
 }

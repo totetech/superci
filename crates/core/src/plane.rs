@@ -137,6 +137,11 @@ impl Config {
         crate::github_groups::select(&self.github_runner_groups, &job.repo, job.repo_id, label, &legacy)
     }
 
+    fn requires_pinned_aws_image(&self, job: &Job) -> bool {
+        job.provider.is_empty() && self.github_runner_groups.as_ref().and_then(|rules| rules.as_ref().ok()).is_some_and(|rules|
+            rules.iter().any(|rule| rule.repository.eq_ignore_ascii_case(&job.repo) && rule.require_pinned_image))
+    }
+
     /// The labels as set in the dashboard (a JSON list, the one workflows are shown first): taken when it holds at
     /// least one that can be a label.
     pub fn set_labels(&mut self, json: &str) {
@@ -2458,11 +2463,8 @@ impl<'a> ControlPlane<'a> {
                     if let Some(image) = pins.select(&job.repo, region, spec.os(), spec.arch(), ubuntu)? { return Ok(image) }
                 }
             }
-            if self.config.github_runner_groups.as_ref().and_then(|rules| rules.as_ref().ok()).is_some_and(|rules|
-                rules.iter().any(|rule| rule.repository.eq_ignore_ascii_case(&job.repo) && rule.require_pinned_image)) {
-                return Err("repository runner policy requires a matching pinned image".into())
-            }
         }
+        if self.config.requires_pinned_aws_image(job) { return Err("repository runner policy requires a matching pinned image".into()) }
         if spec.os() == "linux" && ubuntu == "ubuntu22" { return Err("Ubuntu 22.04 requires a matching explicitly pinned AWS image".into()) }
         let base = self.config.image_name.replace("ubuntu24", ubuntu);
         let pattern = if spec.os() == "windows" { base.replace(&format!("-{ubuntu}-full-"), "-windows25-full-") }
@@ -3187,7 +3189,7 @@ impl<'a> ControlPlane<'a> {
             let spec = match spec { Ok(s) => s, Err(e) => { intrinsic = true; return Err(e) } };
             if let Some(why) = self.config.routing.too_large(&spec) { intrinsic = true; return Err(why) }
             let now = self.clock.now_ms();
-            let places = match self.place(&job.repo, &spec, gitlab, !job.spot_again && (job.no_spot || self.spot_paused(now).await), &job.failed_at).await? {
+            let mut places = match self.place(&job.repo, &spec, gitlab, !job.spot_again && (job.no_spot || self.spot_paused(now).await), &job.failed_at).await? {
                 Placement::Run(p) => p,
                 Placement::Wait(why) => {
                     job.state = "waiting".into();
@@ -3197,6 +3199,10 @@ impl<'a> ControlPlane<'a> {
                 }
                 Placement::Fail(why) => { intrinsic = spec.cloud.is_some() || self.config.routing.rule_for(&job.repo).is_none(); return Err(why) }
             };
+            if self.config.requires_pinned_aws_image(job) {
+                places.retain(|(_, runner, _)| matches!(runner, Runner::Aws(_)));
+                if places.is_empty() { return Err("repository runner policy requires an AWS place with a matching pinned image".into()) }
+            }
             let cloud_of = |r: &Runner| match r { Runner::Aws(_) => "aws".to_string(), Runner::Launcher(a) => a.cloud.clone(), Runner::Own => self.config.own_cloud.clone() };
             job.state = "launching".into();
             job.error = None;
@@ -3725,8 +3731,10 @@ impl<'a> ControlPlane<'a> {
         // Where it may run, cheapest and soonest first (no runner is registered at GitHub when there is no place for it).
         enum Place { Own, Launcher(Launcher), Aws(AwsConnection) }
         let mut places = vec![];
-        if self.own_containers() { places.push(Place::Own) }
-        places.extend(["cloudflare", "modal", "gcp"].iter().filter_map(|c| self.config.launchers.iter().find(|a| a.cloud == *c)).map(|a| Place::Launcher(a.clone())));
+        if !self.config.requires_pinned_aws_image(job) {
+            if self.own_containers() { places.push(Place::Own) }
+            places.extend(["cloudflare", "modal", "gcp"].iter().filter_map(|c| self.config.launchers.iter().find(|a| a.cloud == *c)).map(|a| Place::Launcher(a.clone())));
+        }
         if let Ok(Some(a)) = self.aws_connection().await.map(|a| a.filter(|a| a.connected)) { places.push(Place::Aws(a)) }
         if places.is_empty() { return }
         let Some(app) = self.app_of(job) else { return };
