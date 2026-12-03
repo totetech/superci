@@ -519,14 +519,24 @@ fn a_label_naming_a_region_starts_its_machine_there_alone() {
     config.app = Some(app());
     (config.aws_own, config.aws_own_creds) = own_aws();
     config.aws_regions = vec!["us-west-2".into(), "us-east-2".into()];
+    // Even a matching cache preference for another enabled region must not override the AWS region explicitly requested.
+    config.aws_label_region_preferences = Some(superci_core::label_regions::parse(
+        r#"[{"repo":"acme/app","repo_id":77,"label":"superci/region=us-east-2","preferred_region":"us-west-2"}]"#,
+    ));
+    assert!(config.aws_label_region_preferences.as_ref().unwrap().is_ok());
     config.containers = true;
     config.routing.order = ["cloudflare", "aws", "aws-on-demand"].iter().map(|c| Pool::of(c)).collect();
     let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
-    block_on(plane.handle(labelled("queued", 1, "acme/app", None, "superci/region=us-east-2")));
+    let payload = serde_json::json!({ "action": "queued", "workflow_job": { "id": 1, "run_id": 3, "labels": ["superci/region=us-east-2"] },
+        "repository": { "id": 77, "full_name": "acme/app", "private": true }, "installation": { "id": 42 } }).to_string();
+    let signature = format!("sha256={}", hex(&hmac_sha256(b"whsec", payload.as_bytes())));
+    block_on(plane.handle(Request::new("POST", &format!("{PLANE_URL}/webhook")).with_header("x-github-event", "workflow_job")
+        .with_header("x-hub-signature-256", &signature).with_body(payload)));
     let tried: Vec<String> = clouds.calls.borrow().iter().filter(|c| c.2.contains("Action=RunInstances")).map(|c| c.1.clone()).collect();
     assert!(!tried.is_empty() && tried.iter().all(|u| u == "https://ec2.us-east-2.amazonaws.com/"), "{tried:?}");
     let j = job(&store, 1);
     assert_eq!((j["region"].as_str(), j["state"].as_str(), j["cloud"].as_str()), (Some("us-east-2"), Some("launched"), Some("aws")));
+    assert_eq!(j["preferred_region"], "us-west-2", "the matching preference was recorded without changing the hard region");
     // Not where AWS is set up to start machines: nowhere, said.
     block_on(plane.handle(labelled("queued", 2, "acme/app", None, "superci/region=eu-west-1")));
     let j = job(&store, 2);
@@ -8715,7 +8725,7 @@ fn a_run_from_a_computers_job_whose_gcp_spot_machine_is_gone_fails_at_the_sweep_
     let first = job(&store, job_id);
     let noticed = block_on(plane.handle(Request::new("POST", &format!("{PLANE_URL}/interrupted?runner={}&t={}", first["runner"].as_str().unwrap(), first["notice"].as_str().unwrap()))));
     assert_eq!((noticed.status, job(&store, job_id)["interrupted"].as_bool()), (200, Some(true)));
-    assert!(noticed.body_text().contains("::error title=SuperCI::GCP is taking this spot machine back (thirty seconds’ notice). SuperCI starts the job again by itself, off spot machines."), "{}", noticed.body_text());
+    assert!(noticed.body_text().contains("::error title=SuperCI::GCP is taking this spot machine back (thirty seconds’ notice). SuperCI starts the job again by itself at once, off spot machines."), "{}", noticed.body_text());
     // Within two minutes of its machine's start, the sweep does not ask after it.
     clock.0.set(clock.0.get() + 60_000);
     block_on(plane.alarm()).unwrap();
