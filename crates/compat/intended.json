@@ -65,11 +65,17 @@
     "why": "0.26.0 tells Modal's launcher how many cores to give a job (as many as the CPUs it asks for). A launcher from before 0.26.0 does not read it and keeps giving half (modal · launcher · control plane updated first).",
     "users": "approval: modal-cores"
   },
+  "plane · every label* · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · boot script": {
+    "was": "sha256:7599480c5490",
+    "now": "sha256:f456b8611217",
+    "why": "The Windows runner waits at most 20 seconds for optional disk expansion before registering. An unresponsive storage provider could otherwise block the job.",
+    "users": "none: Tote already limits the resize wait. A timeout leaves the original filesystem available and records a warning."
+  },
   "plane · every label* · * · *error": {
     "was": "image is ubuntu26 or ubuntu24, or the name of an image of your own (`superci runner_images`), not “ubuntu22” (runs-on: superci/image=ubuntu22)",
     "now": "Ubuntu 22.04 requires a matching explicitly pinned AWS image",
-    "why": "Tote supports Ubuntu 22.04 on AWS only with a matching pinned image. An unconfigured request fails before starting a runner.",
-    "users": "none: the same unsupported job is refused before launch. The message explains how to configure the image."
+    "why": "Tote supports Ubuntu 22.04 on AWS only with a matching pinned image. When no repository has a pin, GitHub receives the failure through the existing diagnostic runner.",
+    "users": "none: the same unsupported job is refused. The message explains how to configure the image."
   },
   "plane · every label* · *error": {
     "was": "image is ubuntu26 or ubuntu24, or the name of an image of your own (`superci runner_images`), not “docker.io” (runs-on: superci/image=docker.io/library/ubuntu:24.04)",

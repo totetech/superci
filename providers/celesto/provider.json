@@ -11,8 +11,8 @@
   "sources": {
     "prices": {
       "url": "https://celesto.ai/ci",
-      "read_on": "2026-12-18",
-      "quote": "CI computers have a two-hour safety limit."
+      "read_on": "2026-12-21",
+      "quote": "timeout-minutes, which defaults to 360 … A queued job must start within two hours"
     },
     "pricing": {
       "url": "https://celesto.ai/pricing",
@@ -225,6 +225,13 @@
     {
       "longest_job_minutes": 120,
       "from": "2026-12-05",
+      "source": "prices",
+      "until": "2026-12-21"
+    },
+    {
+      "longest_job_minutes": 360,
+      "notes": "GitHub defaults to six hours for execution. Celesto allows two hours to accept a queued job and imposes no separate run timeout.",
+      "from": "2026-12-21",
       "source": "prices"
     },
     {
