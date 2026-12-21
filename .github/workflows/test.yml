@@ -253,6 +253,10 @@ jobs:
         part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # The archive also includes the compatibility tests. Each partition needs the same release tag.
+      - uses: ./.github/actions/compat-tag
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
