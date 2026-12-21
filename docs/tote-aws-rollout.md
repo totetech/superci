@@ -10,6 +10,10 @@ The Tote build uses the `single-job-partition` feature in `superci-plane-aws`. T
 4. Update only the control plane function code with the revision ID from the preflight. Verify the resulting code digest, authenticated status, CPU reservations, queue age, new job starts and completions. Check that no settings, limits or routing changed.
 5. If the new controller stops accepting jobs, restore the verified previous package using the new revision ID. Recheck the queue before retrying any work. Preserve live jobs and reservations.
 
+## Checking Spot runners that did not start
+
+Once a launch has had 90 seconds to start, a sweep can retry a queued job if AWS confirms that the exact tagged machine terminated. If GitHub still lists the Spot runner, its ID and name must match and it must be offline and idle. The controller checks the job under its launch lease, retires the stale registration, and checks that the job is still queued and unassigned. It leaves busy runners and uncertain results for a later check. A job can receive at most two replacement launches.
+
 ## Migrating the job table separately
 
 The standard upstream AWS build starts writing to 16 partitions. Before enabling this layout, install the dual-read billing collector and grant its role query access to the legacy partition and the 16 exact shard keys. Verify its snapshot and AWS totals. Test migration and rollback on a copy, including concurrent work. Once any sharded job has been written, use a rollback version that can read both layouts. A single-partition build cannot safely operate on that table.

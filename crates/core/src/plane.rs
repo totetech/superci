@@ -3426,13 +3426,18 @@ impl<'a> ControlPlane<'a> {
         self.write_job(key, &*j, unchanged_only).await
     }
 
-    /// Recover before the ordinary idle timeout only when both services confirm
-    /// that the old runner is gone and its exact tagged Spot VM is terminated.
+    /// A Spot VM can terminate during boot while its registration remains offline.
+    /// Verify both services and retire that registration before replacing it.
     /// True means this snapshot was handled; the caller must not act on it again.
     async fn recover_gone_pilot_runner(&self, plane_url: &str, key: &str, job: &mut Job, github: &Option<(&App, String)>) -> Result<bool> {
         if self.config.aws_launch_interval_ms.is_none() || job.cloud != "aws" || !job.provider.is_empty() || job.for_job.is_some() || job.retries >= 2 { return Ok(false) }
         let (Some(id), Some(region), Some(runner_id), Some((app, token))) = (job.machine_id.as_deref(), job.region.as_deref(), job.runner_id, github) else { return Ok(false) };
-        if github::runner_state(self.http, &app.api(), token, &Self::owner_of(app), &job.repo, runner_id).await != Ok(None) { return Ok(false) }
+        let registered = match github::runner_record(self.http, &app.api(), token, &Self::owner_of(app), &job.repo, runner_id).await {
+            Ok(None) => false,
+            Ok(Some(v)) if !job.on_demand && v["status"] == "offline" && v["busy"] == false
+                && v["id"].as_u64() == Some(runner_id) && job.runner.as_deref().is_some_and(|name| !name.is_empty() && v["name"] == name) => true,
+            _ => return Ok(false),
+        };
         let Ok(Some(connection)) = self.aws_connection().await else { return Ok(false) };
         let Ok(creds) = self.aws_creds(plane_url, &connection).await else { return Ok(false) };
         if aws::instance_terminated(self.http, region, &creds, id, &self.config.plane_id, job.job_id, self.clock.now_ms()).await != Ok(true) { return Ok(false) }
@@ -3441,9 +3446,16 @@ impl<'a> ControlPlane<'a> {
             let Some(mut fresh) = get_json::<Job>(self.store, key).await? else { return Ok(None) };
             if fresh.rev != job.rev || fresh.state != "launched" || fresh.seen_in_progress || fresh.began || fresh.over
                 || fresh.machine_id != job.machine_id || fresh.runner_id != job.runner_id || fresh.runner != job.runner { return Ok(None) }
-            if github::job_status(self.http, &app.api(), token, &fresh.repo, fresh.job_id).await.ok().as_deref() != Some("queued") { return Ok(None) }
+            if !matches!(github::job_state(self.http, &app.api(), token, &fresh.repo, fresh.job_id).await,
+                Ok((status, None)) if status == "queued") { return Ok(None) }
+            if registered {
+                // A refusal (including a busy runner) or an unknown result must not start another machine.
+                if !matches!(self.let_go(&mut fresh).await, Ok(true)) { return Ok(None) }
+                if !matches!(github::job_state(self.http, &app.api(), token, &fresh.repo, fresh.job_id).await,
+                    Ok((status, None)) if status == "queued") { return Ok(None) }
+            }
             fresh.retries += 1;
-            if self.unplace_guarded(key, &mut fresh, "its runner registration disappeared and its Spot machine is terminated; trying again", true).await? {
+            if self.unplace_guarded(key, &mut fresh, "its runner is gone and AWS confirmed its machine terminated; trying again", true).await? {
                 return Ok(Some(fresh))
             }
             Ok(None)

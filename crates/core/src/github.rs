@@ -454,9 +454,14 @@ pub async fn runner_busy(http: &dyn Http, api: &str, token: &str, owner: &Owner,
 /// A runner as GitHub has it: whether it is online (its machine up and asking for work), and whether it is running a
 /// job. None: GitHub no longer knows it.
 pub async fn runner_state(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, runner_id: u64) -> Result<Option<(bool, bool)>> {
+    Ok(runner_record(http, api, token, owner, repo, runner_id).await?.map(|v| (v["status"] == "online", v["busy"].as_bool().unwrap_or(false))))
+}
+
+/// Keep missing fields distinct from an explicit offline, idle runner when deciding whether to replace it.
+pub(crate) async fn runner_record(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, runner_id: u64) -> Result<Option<serde_json::Value>> {
     let path = if owner.org { format!("/orgs/{}/actions/runners/{runner_id}", owner.login) } else { format!("/repos/{repo}/actions/runners/{runner_id}") };
     match gh(http, api, "GET", &path, token, None).await {
-        Ok(v) => Ok(Some((v["status"] == "online", v["busy"].as_bool().unwrap_or(false)))),
+        Ok(v) => Ok(Some(v)),
         Err(e) if e.contains(": 404 ") => Ok(None),
         Err(e) => Err(e),
     }

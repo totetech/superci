@@ -14381,10 +14381,14 @@ mod guarded_aws {
     }
 
     #[test]
-    fn early_pilot_recovery_requires_a_missing_runner_a_terminated_vm_and_the_same_waiting_generation() {
+    fn early_pilot_recovery_requires_a_retired_runner_a_terminated_vm_and_the_same_waiting_generation() {
         struct Time(std::cell::Cell<u64>);
         impl Clock for Time { fn now_ms(&self) -> u64 { self.0.get() } }
-        for mode in ["gone", "online", "busy", "running_vm", "stopped_vm", "wrong_vm", "aws_unknown", "progress", "completed", "generation", "lease", "limit"] {
+        for mode in ["gone", "offline", "delete_404", "delete_busy", "delete_unknown", "assigned", "ended_after_delete",
+            "online", "busy", "offline_busy", "no_busy", "no_status", "wrong_name", "wrong_id", "read_error", "on_demand",
+            "running_vm", "stopped_vm", "wrong_vm", "aws_unknown", "progress", "completed", "generation", "lease", "limit"] {
+            let registration = RefCell::new(String::new());
+            let deleted = std::cell::Cell::new(false);
             let (store, wakes, cache) = (Mem::default(), Wakes::default(), Cache::default());
             let clock = Time(std::cell::Cell::new(FixedClock.now_ms()));
             let proof = std::rc::Rc::new(std::cell::Cell::new(false)); let prove = proof.clone();
@@ -14403,9 +14407,33 @@ mod guarded_aws {
                     return Some(Response::new(200, "text/xml", format!("<instancesSet><item><instanceId>{id}</instanceId><instanceState><name>{state}</name></instanceState></item></instancesSet>")));
                 }
                 if r.method == "GET" && r.url.contains("/actions/runners/") {
-                    return Some(if ["online", "busy"].contains(&mode) { Response::new(200, "application/json", serde_json::json!({ "status": "online", "busy": mode == "busy" }).to_string()) } else { Response::new(404, "application/json", "{}") });
+                    if mode == "gone" { return Some(Response::new(404, "application/json", "{}")) }
+                    if mode == "read_error" { return Some(Response::new(403, "application/json", "{}")) }
+                    let mut runner = serde_json::json!({"id":5,"name":*registration.borrow(),"status":"offline","busy":false});
+                    match mode {
+                        "online" | "busy" => { runner["status"] = "online".into(); runner["busy"] = (mode == "busy").into(); }
+                        "offline_busy" => runner["busy"] = true.into(),
+                        "no_busy" => runner["busy"] = serde_json::Value::Null,
+                        "no_status" => runner["status"] = serde_json::Value::Null,
+                        "wrong_name" => runner["name"] = "other".into(),
+                        "wrong_id" => runner["id"] = 99.into(),
+                        _ => {}
+                    }
+                    return Some(Response::new(200, "application/json", runner.to_string()));
                 }
-                if r.method == "GET" && r.url.ends_with("/actions/jobs/71") { return Some(Response::new(200, "application/json", r#"{"status":"queued","runner_name":null}"#)) }
+                if r.method == "POST" && r.url.ends_with("/generate-jitconfig") {
+                    *registration.borrow_mut() = serde_json::from_str::<serde_json::Value>(body).unwrap()["name"].as_str().unwrap().to_string();
+                }
+                if r.method == "DELETE" && r.url.ends_with("/actions/runners/5") {
+                    deleted.set(true);
+                    let code = match mode { "delete_busy" => 422, "delete_unknown" => 403, "gone" | "delete_404" => 404, _ => 204 };
+                    return Some(Response::new(code, "application/json", "{}"))
+                }
+                if r.method == "GET" && r.url.ends_with("/actions/jobs/71") {
+                    let status = if mode == "ended_after_delete" && deleted.get() { "completed" } else { "queued" };
+                    let name = (mode == "assigned").then_some("another-runner");
+                    return Some(Response::new(200, "application/json", serde_json::json!({"status":status,"runner_name":name}).to_string()))
+                }
                 None
             });
             let mut config = Config::new(PLANE_ID.into()); config.app = Some(app());
@@ -14415,6 +14443,7 @@ mod guarded_aws {
             block_on(plane.handle(labelled("queued", 71, "acme/app", None, "superci")));
             assert_eq!(job(&store, 71)["state"], "launched", "initial allocation for {mode}");
             clock.0.set(clock.now_ms() + 120_000);
+            if mode == "on_demand" { let mut j = job(&store, 71); j["on_demand"] = true.into(); store.0.borrow_mut().insert("job:71".into(), j.to_string()); }
             if mode == "limit" { let mut j = job(&store, 71); j["retries"] = 2.into(); store.0.borrow_mut().insert("job:71".into(), j.to_string()); }
             if mode == "lease" { let _ = block_on(superci_core::launch_admission::claim_job(&store, &clock, "job:71")); }
             let mut changed = false;
@@ -14430,9 +14459,13 @@ mod guarded_aws {
                 }
             });
             block_on(plane.alarm()).unwrap();
-            assert_eq!(launches.get(), if mode == "gone" { 2 } else { 1 }, "{mode}");
+            let replace = matches!(mode, "gone" | "offline" | "delete_404");
+            let retired = clouds.0.calls.borrow().iter().filter(|r| r.0 == "DELETE" && r.1.ends_with("/actions/runners/5")).count();
+            let can_retire = replace || matches!(mode, "delete_busy" | "delete_unknown" | "ended_after_delete");
+            assert_eq!(retired, usize::from(can_retire), "retire only the proven stale registration, once: {mode}");
+            assert_eq!(launches.get(), if replace { 2 } else { 1 }, "{mode}");
             let final_job = job(&store, 71);
-            if mode == "gone" { assert_eq!(final_job["retries"], 1); assert_eq!(final_job["machine_id"], "i-00000000000000002"); }
+            if replace { assert_eq!(final_job["retries"], 1); assert_eq!(final_job["machine_id"], "i-00000000000000002"); }
             if mode == "progress" { assert_eq!(final_job["state"], "running"); }
             if mode == "completed" { assert_eq!(final_job["state"], "cancelled"); }
             if mode == "generation" { assert_eq!(final_job["machine_id"], "i-00000000000000099"); }

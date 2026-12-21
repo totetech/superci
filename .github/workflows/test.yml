@@ -26,6 +26,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Match scripts/compat.sh for the deeply nested debug builds of the mock cloud tests.
+  RUST_MIN_STACK: "16777216"
   X64_TESTS: >-
     ((package(=superci-host) | package(=superci-init)) & binary(=vm)) |
     (package(=superci) & binary(=browser)) |
