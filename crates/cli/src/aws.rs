@@ -136,6 +136,10 @@ fn uuid_v4() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// What to send whoever looks after the AWS account when a sign-in may not be used by developer tools: what is asked
+/// for, why, and the other way, their setting it up themselves.
+pub const AWS_ADMIN_NOTE: &str = "We are setting up our CI to run in our own AWS account with SuperCI (superci.dev). It signs in to AWS the way the AWS CLI's `aws login` does, which needs the AWS managed policy SignInLocalDevelopmentAccess on my user or role. Could you attach it in IAM? Or run `npx @superci/cli dashboard` yourself and put the control plane in our account.";
+
 /// The token endpoint, with a DPoP proof from the key this sign-in is bound to.
 fn token_call(region: &str, key: &SigningKeyStore, body: serde_json::Value) -> Result<serde_json::Value> {
     let url = format!("{}/v1/token", signin_base(region));
@@ -146,7 +150,7 @@ fn token_call(region: &str, key: &SigningKeyStore, body: serde_json::Value) -> R
     if r.status >= 300 {
         let kind = v["error"].as_str().unwrap_or_default();
         if kind == "INSUFFICIENT_PERMISSIONS" {
-            return Err("AWS says this sign-in may not be used by developer tools: your user or role needs the SignInLocalDevelopmentAccess policy (an administrator can add it in IAM).".into());
+            return Err(format!("AWS says this sign-in may not be used by developer tools: your user or role needs the SignInLocalDevelopmentAccess policy (an administrator can add it in IAM). A note to send them: \"{}\"", AWS_ADMIN_NOTE).into());
         }
         return Err(format!("AWS sign-in: {} {}", r.status, if v.is_null() { r.body_text() } else { v.to_string() }));
     }
@@ -831,7 +835,7 @@ mod live_network {
             let user_data = "#!/bin/bash\necho \"superci-internet: $(curl -s -o /dev/null -w '%{http_code}' https://api.github.com)\" > /dev/console\nshutdown -h +5\n";
             let types = ["c7a.large".to_string(), "m7a.large".into(), "c7i.large".into()];
             let tags = [("superci-plane".to_string(), plane.clone()), ("Name".to_string(), "SuperCI live network test".to_string())];
-            let started = futures::executor::block_on(aws::run_instance(&http, &c, &aws::Launch { region, network: Some(&n), image: &image, types: &types, user_data, disk_gb: 8, disk_mibs: 125, disk_iops: 3000, clock: None, skip: &[], tags: &tags, spot: true, os: "linux", avoid: &[], timer: None, jitter_ms: 0, fleet: false, store_disk: None }, super::now_ms(), &mut superci_core::aws::Told::default())).unwrap();
+            let started = futures::executor::block_on(aws::run_instance(&http, &c, &aws::Launch { region, network: Some(&n), image: &image, types: &types, user_data, disk_gb: 8, disk_mibs: 125, disk_iops: 3000, clock: None, skip: &[], tags: &tags, spot: true, os: "linux", avoid: &[], timer: None, jitter_ms: 0, fleet: false, admission: None, deadline_ms: None, quoted_spot: None, store_disk: None }, super::now_ms(), &mut superci_core::aws::Told::default())).unwrap();
             eprintln!("started {} ({}) in {}", started.id, started.kind, started.zone);
             assert!(n.subnets.iter().any(|(z, _)| *z == started.zone));
             let described = futures::executor::block_on(aws::ec2(&http, region, &c, "DescribeInstances", serde_json::json!({ "InstanceId": [started.id] }), super::now_ms())).unwrap();
@@ -975,7 +979,13 @@ pub mod clouds {
 
     /// An address nobody answers at.
     pub fn closed() -> String {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // (A port held for the whole run by a connection of this process's own, which nothing listens at: connecting
+        // there is refused, and no other test is given it. One let go could be another test's server a moment later,
+        // answering for a cloud that was to answer nothing.)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
+        std::mem::forget((held, listener.accept().unwrap().0));
         format!("http://127.0.0.1:{port}")
     }
 
@@ -1096,14 +1106,14 @@ mod answers {
         assert!(published_image(&listed(200, "[]"), "ubuntu24-full-x64").unwrap_err().starts_with("The maker's list of runner images has no ubuntu24-full-x64 image now"));
         assert_eq!(published_image(&listed(200, &releases("us-east-1")), "ubuntu24-full-x64").unwrap(), ("20261006080949".to_string(), vec![("us-east-1".to_string(), "ami-0123456789abcdef0".to_string())]));
         // The release the pinned build came of, not a newer one (a copy of it is named as its maker names that build);
-        // once it is no longer listed, the oldest newer one. Each kind by its own build: Ubuntu 24.04 for arm64 is
-        // pinned to the next day's.
+        // once it is no longer listed, the oldest newer one. Each kind by its own build: a release between the pinned one
+        // and Ubuntu 24.04 for arm64's own build is arm64's.
         let release = |stamp: &str, ami: &str| serde_json::json!({ "tag_name": format!("linux-{stamp}"), "body": format!("### `ubuntu24-full-x64`\n| Region | AMI |\n| --- | --- |\n| eu-west-1 | `{ami}` |\n") });
-        let (pinned, newer, newest) = (aws::IMAGE_RELEASE.to_string(), "20261127000000".to_string(), "29991231235959".to_string());
+        let (pinned, newer, newest) = (aws::IMAGE_RELEASE.to_string(), "20261218000000".to_string(), "29991231235959".to_string());
         let of = |list: Vec<serde_json::Value>| published_image(&listed(200, &serde_json::Value::from(list).to_string()), "ubuntu24-full-x64").unwrap().0;
         assert_eq!(of(vec![release(&newest, "ami-0000000000000000c"), release(&pinned, "ami-0000000000000000a"), release("20250101000000", "ami-0000000000000000d")]), aws::pinned_build("ubuntu24-full-x64").unwrap());
         let arm = |stamp: &str, ami: &str| serde_json::json!({ "tag_name": format!("linux-{stamp}"), "body": format!("### `ubuntu24-full-arm64`\n| Region | AMI |\n| --- | --- |\n| eu-west-1 | `{ami}` |\n") });
-        let arms = serde_json::Value::from(vec![arm("20261126074500", "ami-0000000000000000f"), arm(&pinned, "ami-0000000000000000e")]).to_string();
+        let arms = serde_json::Value::from(vec![arm("20261217142900", "ami-0000000000000000f"), arm(&pinned, "ami-0000000000000000e")]).to_string();
         assert_eq!(published_image(&listed(200, &arms), "ubuntu24-full-arm64").unwrap(), (aws::pinned_build("ubuntu24-full-arm64").unwrap().to_string(), vec![("eu-west-1".to_string(), "ami-0000000000000000f".to_string())]));
         assert_eq!(copy_name("ubuntu26-full-arm64", aws::pinned_build("ubuntu26-full-arm64").unwrap()), format!("runs-on-v2.2-ubuntu26-full-arm64-{}", aws::pinned_build("ubuntu26-full-arm64").unwrap()));
         assert_eq!(of(vec![release(&newest, "ami-0000000000000000c"), release(&newer, "ami-0000000000000000b"), release("20250101000000", "ami-0000000000000000d")]), newer);
@@ -1138,7 +1148,7 @@ mod answers {
             });
             (url, asked)
         };
-        let published = "<item><imageId>ami-0123456789abcdef0</imageId><imageState>available</imageState><creationDate>2026-11-25T10:55:00.000Z</creationDate><name>runs-on-v2.2-ubuntu26-full-x64-20261125104817</name></item>";
+        let published: &'static str = format!("<item><imageId>ami-0123456789abcdef0</imageId><imageState>available</imageState><creationDate>2026-11-25T10:55:00.000Z</creationDate><name>runs-on-v2.2-ubuntu26-full-x64-{x64}</name></item>").leak();
         // Published there, no copies: nothing to copy.
         let (url, asked) = at(String::new(), published, None);
         with(&url, || assert_eq!(copy_images_in(&creds(), "eu-west-1").unwrap(), Vec::<String>::new()));

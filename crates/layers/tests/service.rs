@@ -391,8 +391,11 @@ async fn what_containerd_asks_amiss_or_leaves_midway_is_answered_as_containerd_d
         let mut l = c.list(sapi::ListSnapshotsRequest { filters: vec![f.into()], ..Default::default() }).await.unwrap().into_inner();
         while l.message().await.unwrap().is_some() {}
     }
-    // More than a page of each (a page is a hundred): every one listed; a list left after its first page.
-    for i in 0..700 { prepare(&mut c, &format!("many-{i}"), "").await.unwrap(); }
+    // More than a page of each (a page is a hundred): every one listed; a list left after its first page. Each
+    // snapshot carries 24 KB of labels, so the whole list (17 MB) is more than the connection and the stream hold:
+    // a list left after its first page always finds its reader gone while it still walks.
+    let big = std::collections::HashMap::from([("big".to_string(), "x".repeat(24 << 10))]);
+    for i in 0..700 { c.prepare(sapi::PrepareSnapshotRequest { key: format!("many-{i}"), labels: big.clone(), ..Default::default() }).await.unwrap(); }
     let mut l = c.list(sapi::ListSnapshotsRequest::default()).await.unwrap().into_inner();
     let mut n = 0;
     while let Some(m) = l.message().await.unwrap() { n += m.info.len() }
@@ -401,7 +404,8 @@ async fn what_containerd_asks_amiss_or_leaves_midway_is_answered_as_containerd_d
     let _ = l.message().await;
     drop(l);
     let mut content = s.content().await;
-    for i in 0..700 { write(&mut content, vec![msg(Commit, &format!("w{i}"), 0, "", 0, format!("blob {i}").as_bytes())]).await.unwrap(); }
+    // (Each with the same large label as the snapshots: more than the transport holds, so the walk is still going.)
+    for i in 0..700 { write(&mut content, vec![capi::WriteContentRequest { labels: big.clone(), ..msg(Commit, &format!("w{i}"), 0, "", 0, format!("blob {i}").as_bytes()) }]).await.unwrap(); }
     let mut l = content.list(capi::ListContentRequest::default()).await.unwrap().into_inner();
     let mut n = 0;
     while let Some(m) = l.message().await.unwrap() { n += m.info.len() }

@@ -51,16 +51,33 @@ fn own_credentials() -> Credentials {
 const AGAIN: [&str; 6] = ["ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded", "InternalServerError", "ServiceUnavailable", "HTTP 5"];
 
 /// State in one DynamoDB table: each kind of record in a partition of its own (`p`: the key up to its first colon,
-/// `job` for `job:1717`), the key itself as the sort key (`k`), the record as text (`v`), and its end in seconds (`x`,
-/// the table's time to live) when it has one. Before 0.19.0 every record was in the one partition `s`: until those
-/// are moved (`migrate`, a little at each sweep; then `layout` says so), what is not found in its own is looked for
-/// there too.
-struct Dynamo<'a> { http: &'a dyn Http, table: String, region: String, old: std::cell::Cell<Option<bool>> }
+/// `live` for `live:1717`; a job in one of `JOB_SHARDS`, see `part`), the key itself as the sort key (`k`), the record
+/// as text (`v`), and its end in seconds (`x`, the table's time to live) when it has one. Before 0.19.0 every record
+/// was in the one partition `s`, and before 0.21.1 every job in the one partition `job`: until those are moved
+/// (`migrate`, a little at each sweep; then `layout` says so), what is not found in its own is looked for there too.
+struct Dynamo<'a> { http: &'a dyn Http, table: String, region: String,
+    /// Keep the old job partition during the reversible, pre-migration rollout.
+    single_job_partition: bool,
+    /// Whether records may still be in `s`, and jobs in `job` (asked once per request).
+    old: std::cell::Cell<Option<(bool, bool)>> }
 
-/// The partition a key is kept in: its kind.
-fn part(key: &str) -> &str { key.split(':').next().unwrap_or(key) }
+/// How many partitions jobs are kept in. DynamoDB reads one partition at most 3,000 times a second, and each webhook
+/// and sweep reads every live job: in one partition, many jobs at once were throttled. Changed, jobs are not found.
+const JOB_SHARDS: u64 = 16;
 
-/// Where the layout is said to be this one (once nothing is left in the old partition).
+/// Whether a key (or a prefix) is a job's, kept in a shard.
+fn sharded(key: &str) -> bool { key.starts_with("job:") }
+
+/// The partition a key is kept in: its kind, and for a job its shard (`job.0` to `job.15`, by FNV-1a of the key, a
+/// hash that never changes, unlike Rust's own).
+fn part(key: &str) -> String {
+    if !sharded(key) { return key.split(':').next().unwrap_or(key).to_string() }
+    format!("job.{}", key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) % JOB_SHARDS)
+}
+
+/// Where the layout is said to be this one: `kinds` (by 0.19.0 to 0.21.0) once nothing is left in `s`, `kinds shards`
+/// once nothing is left in `job` either (an earlier SuperCI takes anything but `kinds` for records in `s`, which costs
+/// it only reads).
 const LAYOUT: &str = "layout";
 
 impl Dynamo<'_> {
@@ -84,25 +101,51 @@ impl Dynamo<'_> {
         aws::json_call(self.http, "POST", &format!("https://dynamodb.{}.amazonaws.com/", self.region), &self.region, "dynamodb", Some(&format!("DynamoDB_20120810.{op}")),
             "application/x-amz-json-1.0", Some(&body), &own_credentials(), now_ms()).await
     }
-    fn key(&self, k: &str) -> Value { json!({ "p": { "S": part(k) }, "k": { "S": k } }) }
-    fn old_key(&self, k: &str) -> Value { json!({ "p": { "S": "s" }, "k": { "S": k } }) }
+    fn partition(&self, key: &str) -> String {
+        if self.single_job_partition && sharded(key) { "job".to_string() } else { part(key) }
+    }
+    fn key(&self, k: &str) -> Value { json!({ "p": { "S": self.partition(k) }, "k": { "S": k } }) }
+    fn old_key(&self, p: &str, k: &str) -> Value { json!({ "p": { "S": p }, "k": { "S": k } }) }
     fn item(&self, k: &str, value: String, until_ms: Option<u64>) -> Value {
-        let mut item = json!({ "p": { "S": part(k) }, "k": { "S": k }, "v": { "S": value } });
+        let mut item = json!({ "p": { "S": self.partition(k) }, "k": { "S": k }, "v": { "S": value } });
         if let Some(until) = until_ms { item["x"] = json!({ "N": (until / 1000).to_string() }) }
         item
     }
-    /// Whether records may still be in the old partition (asked once per request).
-    async fn old(&self) -> io::Result<bool> {
-        if let Some(old) = self.old.get() { return Ok(old) }
-        let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(LAYOUT), "ConsistentRead": true })).await?;
-        let old = v["Item"]["v"]["S"].as_str() != Some("kinds");
-        self.old.set(Some(old));
-        Ok(old)
+    /// The old partitions a key's (or a prefix's) records may still be in, the newer first.
+    async fn old(&self, key: &str) -> io::Result<Vec<&'static str>> {
+        let (s, job) = match self.old.get() { Some(old) => old, None => {
+            let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(LAYOUT), "ConsistentRead": true })).await?;
+            let said = v["Item"]["v"]["S"].as_str();
+            if self.single_job_partition && said == Some("kinds shards") {
+                return Err("This table has already migrated. Use the sharded controller.".into())
+            }
+            let old = (!matches!(said, Some("kinds" | "kinds shards")), !self.single_job_partition && said != Some("kinds shards"));
+            self.old.set(Some(old));
+            old
+        } };
+        Ok([(job && sharded(key), "job"), (s, "s")].into_iter().filter(|(may, _)| *may).map(|(_, p)| p).collect())
     }
-    async fn get_old(&self, key: &str) -> io::Result<Option<String>> {
-        if !self.old().await? { return Ok(None) }
-        let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.old_key(key), "ConsistentRead": true })).await?;
-        Ok(v["Item"]["v"]["S"].as_str().map(str::to_string))
+    /// A record still in an old partition: which, and its value.
+    async fn get_old(&self, key: &str) -> io::Result<Option<(&'static str, String)>> {
+        let parts = self.old(key).await?;
+        self.get_old_in(&parts, key).await
+    }
+    /// The same, in these old partitions.
+    async fn get_old_in(&self, parts: &[&'static str], key: &str) -> io::Result<Option<(&'static str, String)>> {
+        for &p in parts {
+            let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.old_key(p, key), "ConsistentRead": true })).await?;
+            if let Some(found) = v["Item"]["v"]["S"].as_str() { return Ok(Some((p, found.to_string()))) }
+        }
+        Ok(None)
+    }
+    /// The same, then the key's own partition read again while records may still be moved: a record moved between
+    /// the two reads is there, and is newer than one still in an older partition.
+    async fn get_old_or_moved(&self, key: &str) -> io::Result<Option<String>> {
+        let parts = self.old(key).await?;
+        if parts.is_empty() { return Ok(None) }
+        let old = self.get_old_in(&parts, key).await?.map(|(_, v)| v);
+        let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
+        Ok(v["Item"]["v"]["S"].as_str().map(str::to_string).or(old))
     }
     async fn query(&self, partition: &str, prefix: &str, last: Option<usize>) -> io::Result<Vec<(String, String)>> {
         let (mut out, mut start) = (vec![], Value::Null);
@@ -130,7 +173,7 @@ impl Dynamo<'_> {
 impl Store for Dynamo<'_> {
     async fn get(&self, key: &str) -> io::Result<Option<String>> {
         let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
-        match v["Item"]["v"]["S"].as_str() { Some(s) => Ok(Some(s.to_string())), None => self.get_old(key).await }
+        match v["Item"]["v"]["S"].as_str() { Some(s) => Ok(Some(s.to_string())), None => self.get_old_or_moved(key).await }
     }
     async fn put(&self, key: &str, value: String) -> io::Result<()> {
         self.call("PutItem", json!({ "TableName": self.table, "Item": self.item(key, value, None) })).await.map(|_| ())
@@ -143,44 +186,47 @@ impl Store for Dynamo<'_> {
     async fn swap(&self, key: &str, was: Option<&str>, value: String) -> io::Result<bool> { self.swap_until(key, was, value, None).await }
     async fn delete(&self, key: &str) -> io::Result<()> {
         self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.key(key) })).await?;
-        if self.old().await? { self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(key) })).await?; }
+        for p in self.old(key).await? { self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, key) })).await?; }
         Ok(())
     }
+    /// A job's records are read from every shard, in the key's order as one partition gives them. The old partitions
+    /// are read first, the older first, so a record moved meanwhile is found where it went, and the newer copy wins.
     async fn list(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
-        let mut out = self.query(part(prefix), prefix, None).await?;
-        if self.old().await? {
-            let have: std::collections::HashSet<String> = out.iter().map(|(k, _)| k.clone()).collect();
-            out.extend(self.query("s", prefix, None).await?.into_iter().filter(|(k, _)| !have.contains(k)));
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        Ok(out)
+        let mut out = std::collections::BTreeMap::new();
+        for p in self.old(prefix).await?.into_iter().rev() { out.extend(self.query(p, prefix, None).await?) }
+        // (A job's in each shard; another kind's in its own partition.)
+        let shards = !self.single_job_partition && sharded(prefix);
+        for s in 0..if shards { JOB_SHARDS } else { 0 } { out.extend(self.query(&format!("job.{s}"), prefix, None).await?) }
+        if !shards { out.extend(self.query(&self.partition(prefix), prefix, None).await?) }
+        Ok(out.into_iter().collect())
     }
     async fn put_until(&self, key: &str, value: String, until_ms: u64) -> io::Result<()> {
         self.call("PutItem", json!({ "TableName": self.table, "Item": self.item(key, value, Some(until_ms)) })).await.map(|_| ())
     }
-    /// The same for a write over what was read: only while the value is still that one. (A record still in the old
+    /// The same for a write over what was read: only while the value is still that one. (A record still in an old
     /// partition is written in its own, only while that one is not there yet.)
     async fn swap_until(&self, key: &str, was: Option<&str>, value: String, until_ms: Option<u64>) -> io::Result<bool> {
         let mut put = json!({ "TableName": self.table, "Item": self.item(key, value, until_ms) });
-        let in_old = match was { Some(was) if self.old().await? => {
+        let in_old = match was { Some(was) if !self.old(key).await?.is_empty() => {
             let here = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
-            here["Item"].is_null() && self.get_old(key).await?.as_deref() == Some(was)
-        } _ => false };
+            if here["Item"].is_null() { self.get_old(key).await?.filter(|(_, v)| v == was).map(|(p, _)| p) } else { None }
+        } _ => None };
         match was {
-            Some(was) if !in_old => { put["ConditionExpression"] = "v = :was".into(); put["ExpressionAttributeValues"] = json!({ ":was": { "S": was } }) }
+            Some(was) if in_old.is_none() => { put["ConditionExpression"] = "v = :was".into(); put["ExpressionAttributeValues"] = json!({ ":was": { "S": was } }) }
             _ => put["ConditionExpression"] = "attribute_not_exists(k)".into(),
         }
         let made = self.put_when(put).await?;
-        if made && in_old { self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(key) })).await?; }
+        if let (true, Some(p)) = (made, in_old) { self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, key) })).await?; }
         Ok(made)
     }
+    /// (Jobs, in shards, are never asked for this way: they are read whole.)
     async fn list_last(&self, prefix: &str, n: usize) -> io::Result<Vec<(String, String)>> {
         if n == 0 { return Ok(vec![]) }
-        if self.old().await? {
+        if (!self.single_job_partition && sharded(prefix)) || !self.old(prefix).await?.is_empty() {
             let mut all = self.list(prefix).await?;
             return Ok(all.split_off(all.len().saturating_sub(n)))
         }
-        self.query(part(prefix), prefix, Some(n)).await
+        self.query(&self.partition(prefix), prefix, Some(n)).await
     }
     /// A hundred at a time (DynamoDB's most), asked again for what it leaves for later (what it still leaves after
     /// eight times, read one by one).
@@ -202,23 +248,31 @@ impl Store for Dynamo<'_> {
             left.extend(want.iter().filter_map(|k| k["k"]["S"].as_str().map(str::to_string)));
         }
         let mut out = Vec::with_capacity(keys.len());
-        for k in keys { out.push(match found.get(k) { Some(v) => Some(v.clone()), None if left.contains(k) => self.get(k).await?, None => self.get_old(k).await? }) }
+        for k in keys { out.push(match found.get(k) { Some(v) => Some(v.clone()), None if left.contains(k) => self.get(k).await?, None => self.get_old_or_moved(k).await? }) }
         Ok(out)
     }
-    /// Moves what is left in the old partition into each record's own (not over one written there since), then says
-    /// the layout is this one.
+    /// Moves what is left in the old partitions into each record's own (not over one written there since, its end
+    /// kept), then says the layout is this one. The newer partition first, as it is read first: a key in both keeps
+    /// its newer record.
     async fn migrate(&self, budget: usize) -> io::Result<bool> {
-        if !self.old().await? { return Ok(true) }
-        let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": "s" } }, "Limit": budget.max(1), "ConsistentRead": true })).await?;
-        let items = v["Items"].as_array().cloned().unwrap_or_default();
-        for item in &items {
-            let (Some(k), Some(val)) = (item["k"]["S"].as_str(), item["v"]["S"].as_str()) else { continue };
-            self.put_when(json!({ "TableName": self.table, "Item": self.item(k, val.to_string(), None), "ConditionExpression": "attribute_not_exists(k)" })).await?;
-            self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(k) })).await?;
+        let old = self.old("job:").await?;
+        for &p in &old {
+            let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": p } }, "Limit": budget.max(1), "ConsistentRead": true })).await?;
+            let items = v["Items"].as_array().cloned().unwrap_or_default();
+            for item in &items {
+                let (Some(k), Some(val)) = (item["k"]["S"].as_str(), item["v"]["S"].as_str()) else { continue };
+                let mut moved = self.item(k, val.to_string(), None);
+                if let Some(x) = item.get("x") { moved["x"] = x.clone() }
+                self.put_when(json!({ "TableName": self.table, "Item": moved, "ConditionExpression": "attribute_not_exists(k)" })).await?;
+                self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, k) })).await?;
+            }
+            if !items.is_empty() || !v["LastEvaluatedKey"].is_null() { return Ok(false) }
         }
-        if !items.is_empty() || !v["LastEvaluatedKey"].is_null() { return Ok(false) }
-        self.put(LAYOUT, "kinds".into()).await?;
-        self.old.set(Some(false));
+        // (Said once, when the last was moved: a layout said already is left as it is.)
+        if !old.is_empty() {
+            self.put(LAYOUT, if self.single_job_partition { "kinds".into() } else { "kinds shards".into() }).await?;
+            self.old.set(Some((false, false)));
+        }
         Ok(true)
     }
 }
@@ -250,31 +304,71 @@ fn cut_off(since: u64, now: u64, runs_for: u64) -> bool { now.saturating_sub(sin
 /// Where a sweep that is on its way is noted (when it is for, ms). One still there well after its time never came.
 const WAKING: &str = "aws:waking";
 
+/// Coalesce equal/later requests, but never leave a one-second launch retry behind a twenty-second wake.
+/// CAS keeps concurrent callers from replacing an earlier reservation with a later one.
+async fn reserve_wake(store: &dyn Store, at: u64, now: u64) -> io::Result<Option<String>> {
+    // The deadline alone can be reused after an earlier wake completes. A
+    // generation distinguishes delayed failure cleanup from a later owner.
+    let ticket = json!({ "at": at, "token": superci_core::crypto::random_token(12) }).to_string();
+    for _ in 0..4 {
+        let previous = store.get(WAKING).await?;
+        let coming = previous.as_deref().and_then(|text| text.parse::<u64>().ok().or_else(|| {
+            let value: Value = serde_json::from_str(text).ok()?;
+            value["token"].as_str().filter(|s| !s.is_empty())?;
+            value["at"].as_u64()
+        }));
+        if let Some(coming) = coming {
+            if coming != 0 && coming <= at && now < coming.saturating_add(SOON_MS) { return Ok(None) }
+        }
+        if store.swap(WAKING, previous.as_deref(), ticket.clone()).await? { return Ok(Some(ticket)) }
+    }
+    Ok(None)
+}
+
+/// Zero is an unused reservation. A stale invocation or failed dispatch must not clear someone else's wake.
+async fn finish_wake(store: &dyn Store, ticket: &str) -> io::Result<bool> {
+    if ticket == "0" { return Ok(false) }
+    store.swap(WAKING, Some(ticket), "0".into()).await
+}
+
 #[async_trait(?Send)]
 impl Timer for Scheduled<'_> {
     async fn wake_in(&self, ms: u64) -> io::Result<()> {
-        if superci_core::io::before(SOON_MS, ms) || self.function.is_empty() { return Ok(()) }
+        if ms > SOON_MS || self.function.is_empty() { return Ok(()) }
         let at = now_ms() + ms;
         // (Nothing here fails what asked: the schedule's sweep comes within the minute whatever happens.)
-        if !self.store.put_if_absent(WAKING, at.to_string()).await.unwrap_or(false) {
-            let coming = self.store.get(WAKING).await.ok().flatten().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            if now_ms() < coming + SOON_MS { return Ok(()) }
-            let _ = self.store.put(WAKING, at.to_string()).await;
-        }
-        let body = json!({ "superci": "wake", "at": at }).to_string();
+        let Some(ticket) = reserve_wake(self.store, at, now_ms()).await.unwrap_or(None) else { return Ok(()) };
+        eprintln!("superci: wake scheduled requested_ms={ms} at_ms={at}");
+        let token = serde_json::from_str::<Value>(&ticket).unwrap()["token"].clone();
+        let body = json!({ "superci": "wake", "at": at, "token": token }).to_string();
         let url = format!("https://lambda.{}.amazonaws.com/2015-03-31/functions/{}/invocations", self.region, self.function);
         let headers = vec![("content-type".to_string(), "application/json".to_string()), ("x-amz-invocation-type".to_string(), "Event".to_string())];
         let sent = match aws::sigv4("POST", &url, &headers, body.as_bytes(), &own_credentials(), self.region, "lambda", &aws::amz_date(now_ms())) {
             Ok(signed) => { let mut r = Request::new("POST", &url).with_body(body); r.headers = signed; self.http.send(r).await.is_ok_and(|r| superci_core::io::done(r.status)) }
             Err(_) => false,
         };
-        if !sent { let _ = self.store.delete(WAKING).await; }
+        if !sent { let _ = finish_wake(self.store, &ticket).await; }
         Ok(())
     }
     /// A Lambda answers one request at a time: it simply waits.
     async fn pause(&self, ms: u64) { std::thread::sleep(Duration::from_millis(ms)) }
     /// Done by `main` once the answer is given: the function goes on running until it asks for its next request.
     fn later(&self, what: &str) -> bool { self.later.borrow_mut().push(what.to_string()); true }
+    async fn dispatch(&self, what: &str, delay_ms: u64) -> io::Result<bool> {
+        if self.function.is_empty() { return Ok(false) }
+        if !what.starts_with("retry ") || what.len() > 256 || delay_ms > SOON_MS {
+            return Err("invalid pilot retry dispatch".into())
+        }
+        let body = json!({"superci": "later", "what": what, "at": now_ms().saturating_add(delay_ms)}).to_string();
+        let url = format!("https://lambda.{}.amazonaws.com/2015-03-31/functions/{}/invocations", self.region, self.function);
+        let headers = vec![("content-type".to_string(), "application/json".to_string()), ("x-amz-invocation-type".to_string(), "Event".to_string())];
+        let signed = aws::sigv4("POST", &url, &headers, body.as_bytes(), &own_credentials(), self.region, "lambda", &aws::amz_date(now_ms()))?;
+        let mut request = Request::new("POST", &url).with_body(body); request.headers = signed;
+        let response = self.http.send(request).await?;
+        if response.status != 202 { return Err(format!("pilot retry dispatch was not accepted ({})", response.status)) }
+        eprintln!("superci: priority retry dispatched work={what} delay_ms={delay_ms}");
+        Ok(true)
+    }
 }
 
 /// What marks a parameter's value in SSM: its version (one more with each write) and when it was written (a parameter
@@ -407,12 +501,13 @@ fn main() {
         let moving = event["rawPath"].as_str().is_some_and(|p| p.starts_with("/move/"));
         let refreshed = secrets.refresh(&http, &own_credentials(), &region, &plane_id, unknown || moving);
         let config = config(&secrets, &account_id);
-        let store = Dynamo { http: &http, table: table.clone(), region: region.clone(), old: std::cell::Cell::new(None) };
+        let store = Dynamo { single_job_partition: cfg!(feature = "single-job-partition"), http: &http, table: table.clone(), region: region.clone(), old: std::cell::Cell::new(None) };
         let later = std::cell::RefCell::new(vec![]);
         let timer = Scheduled { http: &http, store: &store, region: &region, function: &function, later: &later };
         let plane = ControlPlane { store: &store, http: &http, clock: &SystemClock, timer: &timer, config: &config, cache: &cache, containers: None };
         let outcome: io::Result<Value> = (|| {
             refreshed?;
+            if store.single_job_partition { block_on(store.old("job:"))?; }
             // One sweep at a time: the schedule's and the function's own could otherwise each start a machine for
             // the same waiting job. One that finds another going leaves it to that one (which asks for the next
             // itself); a note older than the function may run is of a sweep that was cut off.
@@ -427,13 +522,46 @@ fn main() {
                 let _ = block_on(store.delete(SWEEPING));
                 done
             };
+            if event["superci"] == "later" {
+                let what = event["what"].as_str().ok_or("missing pilot retry work")?;
+                if !what.starts_with("retry ") || what.len() > 256 { return Err("invalid pilot retry work".into()) }
+                let at = event["at"].as_u64().ok_or("missing pilot retry time")?;
+                let wait = at.saturating_sub(now_ms());
+                if wait > SOON_MS { return Err("pilot retry time is too far ahead".into()) }
+                std::thread::sleep(Duration::from_millis(wait));
+                let began = now_ms();
+                block_on(plane.later("", what))?;
+                eprintln!("superci: priority retry worker work={what} elapsed_ms={}", now_ms().saturating_sub(began));
+                return Ok(json!({"retried": true}))
+            }
             if event["superci"] == "sweep" { return sweep() }
             // Its own call for a sweep sooner than the schedule's: the time is waited out here, then the sweep.
             if event["superci"] == "wake" {
                 let at = event["at"].as_u64().unwrap_or(0);
                 std::thread::sleep(Duration::from_millis(at.saturating_sub(now_ms()).min(SOON_MS)));
-                let _ = block_on(store.delete(WAKING));
-                return sweep()
+                // Scalar notes from the previously deployed version remain
+                // consumable, but cannot erase any new generation's JSON note.
+                let ticket = match event["token"].as_str() {
+                    Some(token) => json!({ "at": at, "token": token }).to_string(),
+                    None => at.to_string(),
+                };
+                let consumed = block_on(finish_wake(&store, &ticket)).unwrap_or(false);
+                eprintln!("superci: wake delivered at_ms={at} now_ms={} consumed={consumed}", now_ms());
+                if !consumed { return Ok(json!({ "swept": false, "superseded": true })) }
+                if config.aws_waiting_retry_batch.is_some() {
+                    // Independent of SWEEPING: an older sweep can be settling historical costs or cleaning machines.
+                    // Every start still reloads its job under its lease and reserves physical CPU atomically.
+                    let began = now_ms();
+                    match block_on(plane.retry_waiting()) {
+                        Ok(attempted) => eprintln!("superci: priority waiting attempted={attempted} elapsed_ms={}", now_ms().saturating_sub(began)),
+                        Err(error) => { eprintln!("superci: priority waiting: {error}"); let _ = block_on(timer.wake_in(1000)); }
+                    }
+                }
+                let result = sweep()?;
+                // The active sweep may have snapshotted jobs before this retry
+                // arrived. Keep a short wake pending until a sweep accepts it.
+                if result["swept"] == false { let _ = block_on(timer.wake_in(1000)); }
+                return Ok(result)
             }
             Ok(response(block_on(plane.handle(request(&event)))))
         })();
@@ -523,6 +651,8 @@ mod tests {
                     let after = b["ExclusiveStartKey"]["k"]["S"].as_str().map(str::to_string);
                     let forward = b["ScanIndexForward"] != false;
                     let start = after.map(|a| hits.iter().position(|i| i["k"]["S"].as_str() == Some(a.as_str())).map(|x| x + 1).unwrap_or(0)).unwrap_or(0);
+                    // (An eventually consistent read may not see a recent write yet: here it never does.)
+                    if b["ConsistentRead"] != true { return ok(json!({ "Items": [] })) }
                     if self.empty_page_once.replace(false) { return ok(json!({ "Items": [], "LastEvaluatedKey": { "p": { "S": p }, "k": { "S": "" } } })) }
                     let page = b["Limit"].as_u64().unwrap_or(2).min(2) as usize;
                     let shown: Vec<Value> = hits.iter().skip(start).take(page).cloned().collect();
@@ -544,7 +674,7 @@ mod tests {
         }
     }
 
-    fn store(fake: &FakeDynamo) -> Dynamo<'_> { Dynamo { http: fake, table: "superci-plane-t".into(), region: "us-east-1".into(), old: std::cell::Cell::new(None) } }
+    fn store(fake: &FakeDynamo) -> Dynamo<'_> { Dynamo { single_job_partition: false, http: fake, table: "superci-plane-t".into(), region: "us-east-1".into(), old: std::cell::Cell::new(None) } }
 
     /// Lambda taking (or refusing) the function's calls to itself; DynamoDB as above.
     #[derive(Default)]
@@ -555,6 +685,26 @@ mod tests {
             self.called.borrow_mut().push(r);
             Ok(Response::new(if self.refuse.get() { 403 } else { 202 }, "application/json", "{}"))
         }
+    }
+
+    #[test]
+    fn earlier_wakes_preempt_and_stale_invocations_cannot_consume_replacements() {
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds" } }));
+        let s = store(&fake);
+        let old = block_on(reserve_wake(&s, 20_000, 0)).unwrap().unwrap();
+        assert!(block_on(reserve_wake(&s, 21_000, 1000)).unwrap().is_none());
+        let early = block_on(reserve_wake(&s, 2000, 1000)).unwrap().unwrap();
+        assert!(!block_on(finish_wake(&s, &old)).unwrap(), "old delivery and failed dispatch preserve the earlier reservation");
+        assert_eq!(block_on(s.get(WAKING)).unwrap(), Some(early.clone()));
+        assert!(block_on(finish_wake(&s, &early)).unwrap());
+        assert!(!block_on(finish_wake(&s, &early)).unwrap(), "duplicate delivery cannot consume an unused reservation");
+        // ABA: a later caller can legitimately request the same absolute time
+        // as the old dispatcher whose HTTP request is still outstanding.
+        let replacement = block_on(reserve_wake(&s, 20_000, 18_000)).unwrap().unwrap();
+        assert_ne!(old, replacement);
+        assert!(!block_on(finish_wake(&s, &old)).unwrap());
+        assert_eq!(block_on(s.get(WAKING)).unwrap(), Some(replacement));
     }
 
     #[test]
@@ -574,27 +724,53 @@ mod tests {
         assert!(called.header("authorization").is_some_and(|a| a.contains("/us-east-1/lambda/aws4_request")));
         let at = serde_json::from_slice::<Value>(&called.body).unwrap()["at"].as_u64().unwrap();
         assert!(at >= now_ms() + 19_000 && at <= now_ms() + 20_000);
-        // Another asked for meanwhile: the one on its way does for both.
+        // A launch retry asked for sooner advances the wake; later requests coalesce behind it.
         block_on(timer.wake_in(1_000)).unwrap();
-        assert_eq!(lambda.called.borrow().len(), 1);
+        assert_eq!(lambda.called.borrow().len(), 2);
+        block_on(timer.wake_in(20_000)).unwrap();
+        assert_eq!(lambda.called.borrow().len(), 2);
         // One noted long ago never came: a call again.
         block_on(s.put(WAKING, (now_ms() - 120_000).to_string())).unwrap();
         block_on(timer.wake_in(1_000)).unwrap();
-        assert_eq!(lambda.called.borrow().len(), 2);
+        assert_eq!(lambda.called.borrow().len(), 3);
         // Refused (a role from before, which may not call itself): its note taken away, the schedule does it.
         block_on(s.delete(WAKING)).unwrap();
         lambda.refuse.set(true);
         block_on(timer.wake_in(1_000)).unwrap();
-        assert_eq!(block_on(s.get(WAKING)).unwrap(), None);
+        assert_eq!(block_on(s.get(WAKING)).unwrap(), Some("0".into()));
         // A function with no name (not on Lambda) calls nothing; what is left for later is kept for after the answer.
         let none = Scheduled { http: &lambda, store: &s, region: "us-east-1", function: "", later: &later };
         block_on(none.wake_in(1_000)).unwrap();
-        assert_eq!(lambda.called.borrow().len(), 3);
+        assert_eq!(lambda.called.borrow().len(), 4);
         assert!(timer.later("start job:1"));
         assert_eq!(*later.borrow(), ["start job:1"]);
         let began = Instant::now();
         block_on(timer.pause(30));
         assert!(began.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn priority_retry_dispatch_is_independent_signed_bounded_and_requires_acceptance() {
+        let fake = FakeDynamo::default();
+        let s = store(&fake);
+        let (lambda, later) = (Lambda::default(), RefCell::new(vec![]));
+        let timer = Scheduled { http: &lambda, store: &s, region: "us-east-1", function: "superci-plane-t", later: &later };
+        let began = now_ms();
+        assert!(block_on(timer.dispatch("retry job:7", 1750)).unwrap());
+        assert!(later.borrow().is_empty(), "independent workers cannot be left on the serial after-response queue");
+        assert_eq!(*fake.calls.borrow(), 0, "dispatch itself must not reread the live-job table");
+        let call = lambda.called.borrow()[0].clone();
+        assert_eq!(call.header("x-amz-invocation-type"), Some("Event"));
+        assert!(call.header("authorization").unwrap().contains("/us-east-1/lambda/aws4_request"));
+        let body: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(body["superci"], "later"); assert_eq!(body["what"], "retry job:7");
+        assert!(body["at"].as_u64().unwrap() >= began + 1750);
+        let none = Scheduled { function: "", ..timer };
+        assert!(!block_on(none.dispatch("retry job:8", 0)).unwrap());
+        lambda.refuse.set(true);
+        assert!(block_on(timer.dispatch("retry job:8", 0)).is_err());
+        assert!(block_on(timer.dispatch("start job:8", 0)).is_err());
+        assert!(block_on(timer.dispatch("retry job:8", SOON_MS + 1)).is_err());
     }
 
     #[test]
@@ -606,7 +782,7 @@ mod tests {
         block_on(s.put("job:2", "two".into())).unwrap();
         block_on(s.put("job:3", "three".into())).unwrap();
         block_on(s.put("live:2", String::new())).unwrap();
-        assert!(fake.items.borrow().contains_key(&("job".to_string(), "job:1".to_string())) && fake.items.borrow().contains_key(&("live".to_string(), "live:2".to_string())));
+        assert!(fake.items.borrow().contains_key(&(part("job:1"), "job:1".to_string())) && fake.items.borrow().contains_key(&("live".to_string(), "live:2".to_string())));
         assert_eq!(block_on(s.get("job:2")).unwrap().as_deref(), Some("two"));
         assert_eq!(block_on(s.list("job:")).unwrap().len(), 3, "every page of it");
         assert_eq!(block_on(s.list_last("job:", 2)).unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["job:2", "job:3"]);
@@ -621,6 +797,29 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_newer_writes_and_refuses_a_stale_swap() {
+        let fake = FakeDynamo::default();
+        let s = store(&fake);
+        let old_key = ("s".to_string(), "job:1".to_string());
+        fake.items.borrow_mut().insert(old_key.clone(), json!({ "p": { "S": "s" }, "k": { "S": "job:1" }, "v": { "S": "queued" } }));
+        assert!(!block_on(s.swap("job:1", Some("running"), "done".into())).unwrap());
+        assert_eq!(block_on(s.get("job:1")).unwrap().as_deref(), Some("queued"));
+        block_on(s.put("job:1", "running".into())).unwrap();
+        assert!(!block_on(s.swap("job:1", Some("queued"), "stale".into())).unwrap());
+        assert!(block_on(s.swap("job:1", Some("running"), "done".into())).unwrap());
+        assert!(fake.items.borrow().contains_key(&old_key), "the new write leaves cleanup to migration");
+        assert!(!block_on(s.migrate(1)).unwrap(), "the last page still had work");
+        assert!(!fake.items.borrow().contains_key(&old_key));
+        assert!(block_on(s.migrate(1)).unwrap(), "an empty page confirms completion");
+        let current = store(&fake);
+        assert_eq!(block_on(current.get("job:1")).unwrap().as_deref(), Some("done"));
+        assert!(block_on(current.old("job:1")).unwrap().is_empty(), "no partition of an earlier layout is left");
+        fake.calls.replace(0);
+        assert!(block_on(current.swap("job:1", Some("done"), "saved".into())).unwrap());
+        assert_eq!(*fake.calls.borrow(), 1, "a migrated write needs no lookup");
+    }
+
+    #[test]
     fn records_of_the_layout_before_are_read_where_they_are_and_moved_over_a_little_at_a_time() {
         let fake = FakeDynamo::default();
         let old = |k: &str, v: &str| (("s".to_string(), k.to_string()), json!({ "p": { "S": "s" }, "k": { "S": k }, "v": { "S": v } }));
@@ -631,14 +830,111 @@ mod tests {
         assert_eq!(block_on(s.list("job:")).unwrap().len(), 3);
         assert!(!block_on(s.put_if_absent("job:1", "x".into())).unwrap(), "one in the old partition is there");
         assert!(block_on(s.swap("job:3", Some("three"), "tres".into())).unwrap(), "written in its own partition, the old one gone");
-        assert!(fake.items.borrow().contains_key(&("job".to_string(), "job:3".to_string())) && !fake.items.borrow().contains_key(&("s".to_string(), "job:3".to_string())));
+        assert!(fake.items.borrow().contains_key(&(part("job:3"), "job:3".to_string())) && !fake.items.borrow().contains_key(&("s".to_string(), "job:3".to_string())));
         // Moved a few at each sweep, never over what was written since; then the layout says so.
         assert!(!block_on(s.migrate(2)).unwrap());
         while !block_on(s.migrate(2)).unwrap() {}
         assert!(!fake.items.borrow().keys().any(|(p, _)| p == "s"), "nothing left in the old partition");
         assert_eq!(block_on(s.get("job:3")).unwrap().as_deref(), Some("tres"));
         assert_eq!(block_on(s.get("hello:1")).unwrap().as_deref(), Some("h"));
-        assert_eq!(fake.items.borrow()[&("layout".to_string(), "layout".to_string())]["v"]["S"], "kinds");
+        assert_eq!(fake.items.borrow()[&("layout".to_string(), "layout".to_string())]["v"]["S"], "kinds shards");
+    }
+
+    #[test]
+    fn single_partition_rollout_keeps_jobs_visible_to_the_previous_controller() {
+        let fake = FakeDynamo::default();
+        let s = Dynamo { single_job_partition: true, ..store(&fake) };
+        block_on(s.put("layout", "kinds".into())).unwrap();
+        block_on(s.put_until("job:1", "old".into(), 1_790_000_000_000)).unwrap();
+        assert!(block_on(s.swap("job:1", Some("old"), "new".into())).unwrap());
+        assert!(block_on(s.migrate(10)).unwrap());
+        assert_eq!(block_on(s.get_many(&["job:1".into()])).unwrap(), vec![Some("new".to_string())]);
+        assert_eq!(block_on(s.list("job:")).unwrap(), vec![("job:1".into(), "new".into())]);
+        assert_eq!(block_on(s.get("layout")).unwrap().as_deref(), Some("kinds"));
+        assert!(fake.items.borrow().contains_key(&("job".into(), "job:1".into())));
+        assert!(fake.items.borrow().keys().all(|(partition, _)| !partition.starts_with("job.")));
+        block_on(s.put("layout", "kinds shards".into())).unwrap();
+        let old = Dynamo { single_job_partition: true, ..store(&fake) };
+        assert!(block_on(old.old("job:")).is_err());
+    }
+
+    #[test]
+    fn jobs_are_spread_over_shards_and_read_as_one_partition() {
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds shards" } }));
+        let s = store(&fake);
+        for i in 0..40 { block_on(s.put(&format!("job:{i:03}"), i.to_string())).unwrap() }
+        block_on(s.put("job:gl7-1", "gitlab".into())).unwrap();
+        // Spread over most of the shards, never the partition `job`; a key always in the same one.
+        let used: std::collections::BTreeSet<String> = fake.items.borrow().keys().map(|(p, _)| p.clone()).filter(|p| p.starts_with("job")).collect();
+        assert!(used.len() >= 12 && !used.contains("job"), "{used:?}");
+        assert_eq!((part("job:001"), part("live:1"), part("layout")), (part("job:001"), "live".to_string(), "layout".to_string()));
+        // Listed in the key's order across every shard, as one partition gives them; a prefix within the kind too.
+        let all = block_on(s.list("job:")).unwrap();
+        assert_eq!(all.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), (0..40).map(|i| format!("job:{i:03}")).chain(["job:gl7-1".to_string()]).collect::<Vec<_>>());
+        assert_eq!(block_on(s.list("job:gl")).unwrap(), [("job:gl7-1".to_string(), "gitlab".to_string())]);
+        assert_eq!(block_on(s.list_last("job:0", 3)).unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["job:037", "job:038", "job:039"]);
+        assert_eq!(block_on(s.get_many(&["job:005".into(), "job:999".into(), "job:031".into()])).unwrap(), [Some("5".to_string()), None, Some("31".to_string())]);
+        assert!(block_on(s.migrate(10)).unwrap(), "nothing of an earlier layout");
+    }
+
+    /// Another kind's last records, in a table whose records were all moved: read from its own partition backwards,
+    /// page after page until there are enough, given in the key's order; the layout not said again.
+    #[test]
+    fn the_last_records_of_a_kind_are_read_backwards_from_its_partition() {
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds shards" } }));
+        let s = store(&fake);
+        for i in 1..=5 { block_on(s.put(&format!("rline:t:{i}"), i.to_string())).unwrap() }
+        fake.calls.replace(0);
+        assert_eq!(block_on(s.list_last("rline:t:", 3)).unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["rline:t:3", "rline:t:4", "rline:t:5"]);
+        assert_eq!(*fake.calls.borrow(), 3, "where the layout is, then two pages of one partition");
+        assert_eq!(block_on(s.list("rline:")).unwrap().len(), 5);
+        assert_eq!(block_on(s.get("rline:t:9")).unwrap(), None);
+        fake.calls.replace(0);
+        assert!(block_on(s.migrate(10)).unwrap());
+        assert_eq!(*fake.calls.borrow(), 0, "nothing to move, the layout said already");
+    }
+
+    #[test]
+    fn jobs_in_the_one_partition_before_are_read_there_and_moved_to_their_shards() {
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds" } }));
+        let before = |k: &str, v: &str| (("job".to_string(), k.to_string()), json!({ "p": { "S": "job" }, "k": { "S": k }, "v": { "S": v }, "x": { "N": "1790000000" } }));
+        fake.items.borrow_mut().extend([before("job:1", "one"), before("job:2", "two"), before("job:3", "three"), before("job:4", "four")]);
+        let s = store(&fake);
+        block_on(s.put("job:5", "five".into())).unwrap();
+        // Read where they are, with what is in the shards; one that is not anywhere, none.
+        assert_eq!(block_on(s.get("job:2")).unwrap().as_deref(), Some("two"));
+        assert_eq!(block_on(s.list("job:")).unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["job:1", "job:2", "job:3", "job:4", "job:5"]);
+        assert_eq!(block_on(s.list_last("job:", 2)).unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["job:4", "job:5"]);
+        assert_eq!(block_on(s.get_many(&["job:1".into(), "job:9".into(), "job:5".into()])).unwrap(), [Some("one".to_string()), None, Some("five".to_string())]);
+        assert!(!block_on(s.put_if_absent("job:1", "x".into())).unwrap(), "one in the partition before is there");
+        // A write over one goes to its shard, and the one before is gone; a delete takes it from both.
+        assert!(block_on(s.swap("job:3", Some("three"), "tres".into())).unwrap());
+        assert!(fake.items.borrow().contains_key(&(part("job:3"), "job:3".to_string())) && !fake.items.borrow().contains_key(&("job".to_string(), "job:3".to_string())));
+        block_on(s.delete("job:4")).unwrap();
+        assert_eq!(block_on(s.get("job:4")).unwrap(), None);
+        // Moved a few at each sweep (its end kept), never over what was written since; then the layout says so.
+        block_on(s.put("job:2", "dos".into())).unwrap();
+        assert!(!block_on(s.migrate(1)).unwrap());
+        while !block_on(s.migrate(1)).unwrap() {}
+        assert!(!fake.items.borrow().keys().any(|(p, _)| p == "job"), "nothing left in the partition before");
+        assert_eq!(fake.items.borrow()[&(part("job:1"), "job:1".to_string())]["x"]["N"], "1790000000");
+        assert_eq!(block_on(store(&fake).get("job:2")).unwrap().as_deref(), Some("dos"));
+        assert_eq!(fake.items.borrow()[&("layout".to_string(), "layout".to_string())]["v"]["S"], "kinds shards");
+    }
+
+    #[test]
+    fn a_job_in_both_old_partitions_keeps_its_newer_record_when_moved() {
+        let fake = FakeDynamo::default();
+        let at = |p: &str, k: &str, v: &str| ((p.to_string(), k.to_string()), json!({ "p": { "S": p }, "k": { "S": k }, "v": { "S": v } }));
+        fake.items.borrow_mut().extend([at("s", "job:1", "one"), at("job", "job:1", "two"), at("s", "job:2", "only in s")]);
+        assert_eq!(block_on(store(&fake).get("job:1")).unwrap().as_deref(), Some("two"));
+        while !block_on(store(&fake).migrate(1)).unwrap() {}
+        assert_eq!(block_on(store(&fake).get("job:1")).unwrap().as_deref(), Some("two"), "read as before it was moved");
+        assert_eq!(block_on(store(&fake).get("job:2")).unwrap().as_deref(), Some("only in s"));
+        assert!(!fake.items.borrow().keys().any(|(p, _)| p == "s" || p == "job"), "nothing left in either");
     }
 
     /// What every store's caller does with the old layout and the new, as one scenario: each step's own error kept,
@@ -654,6 +950,7 @@ mod tests {
         keep(block_on(s().get("job:2")).map(|_| ()));
         keep(block_on(s().get("job:9")).map(|_| ()));
         keep(block_on(s().list("job:")).map(|_| ()));
+        keep(block_on(s().list("hello:")).map(|_| ()));
         keep(block_on(s().list_last("job:", 2)).map(|_| ()));
         keep(block_on(s().get_many(&["job:3".into(), "job:9".into(), "job:5".into()])).map(|_| ()));
         keep(block_on(s().get_many(&(0..10).map(|i| format!("job:{i}")).collect::<Vec<_>>())).map(|_| ()));
@@ -669,6 +966,8 @@ mod tests {
         keep(block_on(s().put_until("rline:t:1", "lines".into(), 1_790_000_000_000)));
         for _ in 0..4 { keep(block_on(s().migrate(2)).map(|_| ())) }
         keep(block_on(s().list_last("job:", 2)).map(|_| ()));
+        keep(block_on(s().list_last("rline:", 2)).map(|_| ()));
+        keep(block_on(s().get("rline:t:9")).map(|_| ()));
         errors
     }
 
@@ -706,6 +1005,11 @@ mod tests {
         assert_eq!(block_on(s.get_many(&["job:0".into()])).unwrap(), [None]);
         assert!(!block_on(s.migrate(5)).unwrap() || fake.items.borrow().contains_key(&("layout".to_string(), "layout".to_string())));
         assert_eq!(block_on(s.list_last("job:", 0)).unwrap(), vec![]);
+        // (In a table whose records were all moved: a batch's item with no value is not a record either.)
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds shards" } }));
+        fake.items.borrow_mut().insert((part("job:0"), "job:0".into()), json!({ "p": { "S": part("job:0") }, "k": { "S": "job:0" } }));
+        assert_eq!(block_on(store(&fake).get_many(&["job:0".into()])).unwrap(), [None]);
         // A page that says nothing, more after it.
         let fake = FakeDynamo::default();
         fake.items.borrow_mut().insert(("s".into(), "job:1".into()), json!({ "p": { "S": "s" }, "k": { "S": "job:1" }, "v": { "S": "one" } }));
@@ -769,7 +1073,7 @@ mod tests {
         let timer = Scheduled { http: &lambda, store: &s, region: "us east-1", function: "superci-plane-t", later: &later };
         block_on(timer.wake_in(1_000)).unwrap();
         assert!(lambda.called.borrow().is_empty());
-        assert_eq!(block_on(s.get(WAKING)).unwrap(), None);
+        assert_eq!(block_on(s.get(WAKING)).unwrap().as_deref(), Some("0"), "the failed dispatch must release its own reservation");
     }
 
     /// SSM's parameters in memory, answered as SSM answers GetParametersByPath (ten at a time; a value only when asked

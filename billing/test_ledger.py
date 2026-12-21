@@ -36,6 +36,18 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(equivalent_price({'labels':['superci/arch=arm64/cpu=8']},8),D('.014'))
         self.assertIsNone(equivalent_price({'labels':['superci/gpu=any']},8))
 
+    def test_queued_runner_replacements_and_mixed_case_labels(self):
+        for suffix in ("", "-r123", "-b456", "-x"):
+            job = execution(9, 1)
+            job["runner_name"] += suffix
+            job["labels"] = ["SuperCI/queue=release/CPU=4/RAM=64", "self-hosted"]
+            result = check(jobs=[job])
+            self.assertEqual(result["runs"][0]["owners_mapped"], 1)
+            self.assertEqual(D(result["runs"][0]["github_equivalent_migrated_usd"]), D(".042"))
+        self.assertIsNone(owner_of(f"superci-{PLANE}-gl1", PLANE))
+        self.assertIsNone(equivalent_price({"labels": ["superci/queue=build/os=macos"]}, 4))
+        self.assertIsNone(equivalent_price({"labels": ["superci/queue=build/OS=Windows"]}, 4))
+
     def test_duplicate_retry_does_not_duplicate_github_reference(self):
         result=check(jobs=[execution(1,1,attempt=1),execution(2,1,attempt=2)])
         self.assertEqual(D(result['runs'][0]['github_equivalent_migrated_usd']),D('.012'))

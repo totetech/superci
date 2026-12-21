@@ -27,19 +27,25 @@ const HELP: &[(&str, &str, &str)] = &[
         "With --json: the control plane, and under \"status\" everything it says of itself (repositories, runner providers,\nlimits, the latest jobs)."),
     ("jobs", "  superci jobs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci jobs retrieve ID [--bytes=N] [--out=FILE] [--tests]\n  superci jobs retrieve --run=ID [--job=NAME] [--out=FILE] [--tests]",
         "list      Jobs, the newest first: each one's id, how it stands, where it ran, how long, its cost, and why it failed.\n          --filter: only those it holds, as GitHub's search writes it (keys below): `repo:acme/app status:failed\n          created:>=-7d`; a value with spaces in double quotes; `key:a,b` either; `-key:a` not; times, numbers and\n          money compared (`>`, `<=`, `a..b`). --limit: how many (20 unless said, 100 at most). --after=ID: the page\n          after that job (the last line says the command). Any job the control plane keeps (ninety days).\nretrieve  One job the control plane keeps, the latest or an older one: how its start went step by step (what AWS was asked and answered, when its machine booted, when\n          its runner listened), and the end of its log: GitHub's (read with your App's token) or GitLab's, as far back as --bytes\n          says (200000 unless given, four million at most). --out=FILE: its whole log into FILE, whatever its size. GitHub keeps a job's log once the job has ended.\n          --tests: its tests instead, from its whole log: the ones that failed, each with its file and error, and how many\n          passed, failed and were skipped (what Vitest, Jest, Playwright, pytest, cargo and Go say in their output)."),
-    ("runs", "  superci runs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci runs retrieve ID [--tests]\n  superci runs create --workflow=FILE [--job=NAME] [--event=push|pull_request|workflow_dispatch] [--repo=OWNER/NAME] [--quiet] [--detach]\n  superci runs wait ID [--quiet]\n  superci runs cancel ID",
+    ("runs", "  superci runs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci runs retrieve ID [--tests]\n  superci runs create --workflow=FILE [--job=NAME] [--event=push|pull_request|workflow_dispatch] [--repo=OWNER/NAME] [--runners=api] [--quiet] [--detach]\n  superci runs wait ID [--quiet]\n  superci runs cancel ID",
         "A run is a workflow's jobs together (on GitLab, a pipeline's).\n\nlist      Runs, the newest first: each one's id, how it stands, how many of its jobs ran here, how long it took (from\n          its first job queued to its last one over), what its machines cost together, and the job that was over last:\n          the one the run waited for. --filter, --limit and --after as `superci jobs list` takes them (keys below).\nretrieve  One run kept (ninety days) with its jobs (every attempt of it, when it was run again). --tests: each failed job's tests too,\n          from its whole log: the ones that failed, with their files and errors, and where its artifacts are.\ncreate    Runs a workflow's job from this computer, as GitHub would run it, on a machine as any job here: the working\n          tree as it is (what git tracks, and new files it does not ignore), with nothing pushed. --workflow=FILE runs its\n          jobs (each combination of a matrix a job of its own, each job once those it needs have ended); --job=NAME\n          runs that job and those it needs. --event=push|pull_request|workflow_dispatch (push unless given), with the\n          payload GitHub would send (`github.event`) made from the working tree: --label=NAME, as often as needed,\n          a pull request's labels (added: its action labeled); --input=NAME=VALUE, a manual start's inputs (the rest\n          their defaults); --event-payload=FILE, JSON put over the payload. And what GitHub would give it and cannot\n          here: --secret=NAME=VALUE and --var=NAME=VALUE, as often as needed. --repo=OWNER/NAME: the GitHub repository
-          it is of, when the checkout's origin is not GitHub's (else its cache is its own, apart from GitHub's jobs').\n          It waits for the run and prints its jobs' lines, then each step's result and time and what its machines cost;\n          it fails when the run does.\n          --quiet: each step's result, and the last lines of one that failed, not every line (for a coding agent).\n          --detach: says the run's id and ends; `superci runs wait ID` follows it.\nwait      Follows a run from a computer to its end, as create does.\ncancel    Stops a run, as GitHub's Cancel does: its jobs not started end (one whose `if` holds after a cancel, as\n          `always()`, runs), and a running one is told to stop (its steps have five minutes), then its machine ends. A GitHub run is cancelled by GitHub, asked with your App's token.\n\nOnly the jobs SuperCI ran are counted: a run's jobs on other runners are not known here."),
-    ("planes", "  superci planes list\n  superci planes create aws --region=us-east-1 [--account=ID] | cloudflare [--account=ID] | modal [--account=WORKSPACE]\n  superci planes update [ID]\n  superci planes move ID\n  superci planes allow [ID]\n  superci planes delete ID --confirm",
+          it is of, when the checkout's origin is not GitHub's (else its cache is its own, apart from GitHub's jobs').\n          It waits for the run and prints its jobs' lines, then each step's result and time and what its machines cost;\n          it fails when the run does.\n          --quiet: each step's result, and the last lines of one that failed, not every line (for a coding agent).\n          --detach: says the run's id and ends; `superci runs wait ID` follows it.\n          A job whose first row is a vendor's (Blacksmith, GitHub's own, …) runs there through the repository's carrier\n          (`superci repositories update`); --runners=api keeps every job on SuperCI's own runners.\nwait      Follows a run from a computer to its end, as create does.\ncancel    Stops a run, as GitHub's Cancel does: its jobs not started end (one whose `if` holds after a cancel, as\n          `always()`, runs), and a running one is told to stop (its steps have five minutes), then its machine ends. A GitHub run is cancelled by GitHub, asked with your App's token.\n\nOnly the jobs SuperCI ran are counted: a run's jobs on other runners are not known here."),
+    ("planes", "  superci planes list\n  superci planes create aws --region=us-east-1 [--account=ID] | cloudflare [--account=ID] | modal [--account=WORKSPACE]\n  superci planes update [ID] [--confirm]\n  superci planes move ID\n  superci planes allow [ID]\n  superci planes delete ID --confirm",
         "list      Every control plane found in the clouds signed in to. One is in use at a time.\ncreate    Puts a control plane in a cloud you are signed in to. Nothing else is needed first.\nupdate    Brings the control plane in use (or the one named) to this program's version.\nmove      Moves to another control plane you created: settings, history and runner providers go along, then\n          GitHub and GitLab are switched over. No job is lost.\nallow     Gives its AWS role what this version asks for (the dashboard's Control plane → Permissions → Allow).\ndelete    Deletes one that is not in use, with what was made for it in its cloud."),
-    ("runners", "  superci runners list\n  superci runners create aws [--region=us-east-1] [--account=ID --name=WORD] | cloudflare [--account=ID] [--name=WORD] | modal [--account=WORKSPACE] [--name=WORD] | gcp --url=https://…\n  superci runners update CLOUD [--max-jobs=N|none] [--monthly-usd=N|none]\n                               [--regions=a,b,c] [--networks=\"REGION subnet-… sg-… [private]\"|none]\n                               [--location=enam|weur|auto|…] [--image=https://…|none]\n  superci runners order CLOUD...\n  superci runners delete CLOUD --confirm [--only-here] [--stop-jobs]",
-        "list      Runner providers in order, with their limits.\ncreate    Lets a cloud you are signed in to run jobs. --region: where AWS machines start, for a control plane that\n          is not in AWS itself. gcp needs no sign-in: --url is the address of the launcher you deployed there.\nupdate    A provider's settings: jobs at once, dollars a month (`none` lifts one), and where it starts machines:\n          --regions for aws and aws-on-demand (each its own; aws's spot machines start where a job costs least, the\n          first counted 15% cheaper; aws-on-demand's in order), --location for cloudflare.\n          --networks (AWS's, a\n          network of your own per region; give it once per region) and --image (Cloudflare's) are the account's.\norder     aws (its spot machines), aws-on-demand, cloudflare, modal (its sandboxes), modal-functions (preemptible, a third of a sandbox's price; deployed when put in, taken out until then), gcp: the ones named, in that order; any not named is\n          taken out (its settings kept). A job goes to the first that can run it and is within its limits; when one\n          cannot start it, to the next.\ndelete    Takes it out and deletes what SuperCI made for it there (a GCP launcher keeps running). --only-here: forgets it without deleting its\n          part (for when you cannot sign in there). --stop-jobs: also when jobs are running on it."),
+    ("runners", "  superci runners list [--queue=NAME]\n  superci runners create aws [--region=us-east-1] [--account=ID --name=WORD] | cloudflare [--account=ID] [--name=WORD] | modal [--account=WORKSPACE] [--name=WORD] | gcp --url=https://…\n                         [--queue=NAME]\n  superci runners update CLOUD [--max-jobs=N|none] [--monthly-usd=N|free|none]\n                               [--regions=a,b,c] [--networks=\"REGION subnet-… sg-… [private]\"|none]\n                               [--location=enam|weur|auto|…] [--image=https://…|none]\n                              \n  superci runners order CLOUD... [--queue=NAME]   (another queue's: CLOUD... or none)\n  superci runners delete CLOUD --confirm [--only-here] [--stop-jobs]",
+        "Each takes --queue=NAME where a queue has a say (list, create, order): that queue's, instead of the default queue's.\n\nlist      Runner providers in order, with their limits.\ncreate    Lets a cloud you are signed in to run jobs, in the default queue (--queue=NAME: in that queue instead). --region: where AWS machines start, for a control plane that\n          is not in AWS itself. For gcp, --url is the HTTPS address of your existing launcher.\nupdate    A provider's settings: jobs at once, dollars a month (for a runner service, past its free amount; `free`:\n          only within its free minutes, credit or included usage, as a runner service's are unless set, not AWS's;\n          `none` lifts the limit), and where it starts machines:\n          --regions for aws and aws-on-demand (each its own; aws's spot machines start where a job costs least, the\n          first counted 15% cheaper; aws-on-demand's in order), --location for cloudflare.\n          --networks (AWS's, a\n          network of your own per region; give it once per region) and --image (Cloudflare's) are the account's.\norder     aws (its spot machines), aws-on-demand, cloudflare, gcp, modal (its sandboxes), modal-functions (preemptible, a third of a sandbox's price; deployed when put in, taken out until then): the ones named, in that order; any not named is\n          taken out (its settings kept). A job goes to the first that can run it and is within its limits; when one\n          cannot start it, to the next.\ndelete    Takes it out and deletes what SuperCI made for it there. --only-here: forgets it without deleting its\n          part (for when you cannot sign in there). --stop-jobs: also when jobs are running on it."),
+    ("workflows", "  superci workflows list\n  superci workflows update [--dry-run]",
+        "The workflows of the checkout here (.github/workflows), each job's runs-on read for routing through SuperCI:\nplaced job by job as it is queued, on your clouds or computers, in the order you set. A fork's pull request runs\non GitHub's own runners. For a runner service's machines too (Blacksmith, GitHub's own, …), add a route job to\nthe workflow that lists its jobs: `uses: supercorp-ai/superci/.github/workflows/route.yml@v0`.\n\nlist      Each job: routed, can be routed, or something else (a list of labels, an expression), with the command\n          that routes it.\nupdate    Rewrites each job that can be routed to\n          `runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'LABEL' }}` (only that\n          line; GitHub's labels become SuperCI's: `ubuntu-latest` is plain `superci`, GitHub's standard machine for\n          the repository). Commit and push the files yourself."),
+    ("repositories", "  superci repositories update [--repo=OWNER/NAME] [--dry-run]",
+        "update    Adds .github/workflows/superci.yml to this checkout and enables the carrier for the repository: runs\n          from a computer (`superci runs create`) reach a runner service (Blacksmith, GitHub's own, …) through it.\n          CI jobs reach one through a route job instead (`uses: supercorp-ai/superci/.github/workflows/route.yml@v0`).\n          Commit the file on the default branch and each branch that uses the carrier. Existing files are kept.\n          An unpushed local branch can use its parent on GitHub when Git knows that branch."),
     ("labels", "  superci labels list\n  superci labels create NAME\n  superci labels delete NAME --confirm",
         "The labels workflows name in `runs-on`: a list, `superci` alone unless you add others. A workflow may name any\nof them (`runs-on: acmeci`, `acmeci/cpu=8`).\n\ncreate    Adds NAME to the list: 2 to 24 lowercase letters and digits. It becomes the one shown in examples.\ndelete    Stops answering to NAME: jobs that still name it wait for a runner that never comes. The last one stays."),
     ("name", "  superci name retrieve\n  superci name update NAME",
         "What your CI is called where people read it: the dashboard's header, the GitHub App's name for an organization\nadded from then on, and what a job's page says when it could not be run. SuperCI unless you name it.\n\nupdate    Calls it NAME (\"AcmeCI\", \"Acme CI\"): 2 to 24 letters, digits, spaces and dashes. `SuperCI` puts it back.\n          The command stays `superci`; what workflows name is `superci labels`."),
-    ("machine", "  superci machine retrieve\n  superci machine update [--cpu=N] [--ram=GB] [--disk=GB] [--disk-speed=MIBS] [--disk-iops=N] [--arch=x64|arm64]\n                         [--os=linux|windows] [--image=ubuntu26|ubuntu24|NAME] [--gpu=any|NAME] [--family=m8a+r8a] [--scratch=ramdisk|localdisk]\n                         [--provider=aws|cloudflare|modal] [--region=REGION] [--spot=true|false] [--docker-cache=true|false]",
-        "The machine `runs-on: superci` alone gets. A job's label says another with the same keys, as key=value pairs\nafter its name: `superci/cpu=8/arch=arm64`. What a label leaves out is the default machine's.\n\nEach flag is a key (see superci.dev/docs/labels). `--KEY=default` leaves one to each provider's standard again.\n\n--disk-speed  On AWS a disk's speed follows the machine's size (31.25 MiB a second for each CPU, up to 1,000; the\n              extra is in a job's price). 125 is what AWS includes at no extra price; a number sets it (125 to\n              2000).\n--spot        false: never a spot machine. --scratch: a job's files in memory or on a machine's own disk.\n--family      Only these AWS machine families. --provider: only this provider.\n--region      Only this AWS region (us-east-1): AWS's runners that start machines there, no other provider.\n--docker-cache  false: Docker as it comes, no images from the cache or kept for it; true: from the cache from a\n              job's start, even one whose last run used no images (Ubuntu 26.04 machines)."),
+    ("queues", "  superci queues list\n  superci queues retrieve NAME\n  superci queues create NAME [--max-cpu=N] [--max-minutes=N] [--max-jobs=N] [--monthly-usd=N] [--daily-usd=N] [--repos=OWNER/REPO,…]\n                       [--branches=main,…] [--tags='v*',…] [--events=push,…] [--workflows=.github/workflows/X.yml,…]\n                       [--forks=refuse|allow] [--pins=OWNER/REPO,…] [--placement=order|auto]\n                       [--minute-usd=N] [--default]\n  superci queues update NAME [the same; none clears one] [--name=NEW] [--default]\n  superci queues delete NAME --confirm",
+        "Where jobs go: each queue has its runners in order, the machine a label leaves unsaid, its limits, and who may use\nit. A job names its queue in its label (`runs-on: superci/queue=release`); one that names none (or queue=default)\ngoes to the default queue, `standard` unless another is made the default. The default queue's runners are the order on\nRouting.\n\nIts runners, in order (the first that can run a job takes it), are `superci runners order … --queue=NAME`; its\nmachine, `superci machine update … --queue=NAME`.\n\n--max-cpu     The largest machine a label may ask for in it; --max-minutes the longest a job may run.\n--max-jobs    How many of its jobs run at once: the next waits.\n--monthly-usd, --daily-usd  The most its jobs may spend on machines (none starts past it; nor one whose machine could\n              cost more over its longest job than is left of a day's limit).\n--repos, --branches, --tags, --events, --workflows  Who may use it, read from GitHub's own record of the job's run (all\n              must hold; `*` stands for anything). A queue with any refuses pull_request_target, workflow_run and\n              issue_comment runs.\n--forks       refuse (unless set) or allow forks' pull requests.\n--pins        Repositories that run in this queue and no other, whatever their labels say (`acme/eu-app`, `acme/*`).\n--placement   order (unless set): the first of its runners with room takes a job. auto: of those its order allows, the one\n              where the job would come to least, its machine's cost and its minutes (to start, and its slower runs) at\n              --minute-usd each (unless set, $0.05). From its own past runs, those of this CI's jobs, and the benchmarks;\n              with nothing known, the order. Each job says why.\n--default     Make it the queue jobs that name none go to.\n\nA queue with rules checks each job before its first step: the runner asks the control plane whether the job GitHub\ngave it may run there, and one that may not fails saying why."),
+    ("machine", "  superci machine retrieve [--queue=NAME]\n  superci machine update [--queue=NAME] [--cpu=N] [--ram=GB] [--disk=GB] [--disk-speed=MIBS] [--disk-iops=N] [--arch=x64|arm64]\n                         [--os=linux|windows] [--image=ubuntu26|ubuntu24|NAME] [--gpu=any|NAME] [--family=m8a+r8a] [--scratch=ramdisk|localdisk]\n                         [--provider=aws|cloudflare|modal] [--region=REGION] [--spot=true|false] [--docker-cache=true|false] [--nested-virt=true]",
+        "The default queue's machine: what `runs-on: superci` alone gets (`superci help queues`); --queue=NAME, another queue's. A job's label says another with the same keys, as key=value pairs\nafter its name: `superci/cpu=8/arch=arm64`. What a label leaves out is the default machine's.\n\nEach flag is a key (see superci.dev/docs/labels). `--KEY=default` leaves one to each provider's standard again.\n\n--disk-speed  On AWS a disk's speed follows the machine's size (31.25 MiB a second for each CPU, up to 1,000; the\n              extra is in a job's price). 125 is what AWS includes at no extra price; a number sets it (125 to\n              2000).\n--spot        false: never a spot machine. --scratch: a job's files in memory or on a machine's own disk.\n--family      Only these AWS machine families. --provider: only this provider.\n--region      Only this AWS region (us-east-1): AWS's runners that start machines there, no other provider.\n--docker-cache  false: Docker as it comes, no images from the cache or kept for it; true: from the cache from a\n              job's start, even one whose last run used no images (Ubuntu 26.04 machines).\n--nested-virt  true: only machines whose jobs can start VMs of their own (/dev/kvm: Android's emulator,\n              Firecracker): Cloudflare, GitHub's x64 Linux runners, computers that say so. AWS and Modal give none."),
     ("limits", "  superci limits retrieve\n  superci limits update [--max-cpu=N] [--max-hours=N] [--monthly-usd=N|none] [--daily-usd=N|none]",
         "--monthly-usd The most the CI may spend on machines in a month, all providers together (no limit unless set).\n              At it no job starts until next month or a higher limit. A cloud account's own limit is\n              `superci accounts update aws --monthly-usd=N`; a provider's, `superci runners update`.\n--daily-usd   The same for a day (UTC): a day that runs away stops that day.\n--max-cpu     The largest machine a label may ask for (32 unless set). A label asking for more is refused.\n--max-hours   The longest a job may run: its machine is ended after this (6 unless set, as on GitHub's own runners;\n              120 at most). Whatever is set, a machine on Cloudflare lives 6 hours at most and one on Modal 24. A\n              workflow's timeout-minutes ends a job sooner."),
     ("public_repos", "  superci public_repos list\n  superci public_repos create OWNER/REPO\n  superci public_repos delete OWNER/REPO",
@@ -52,16 +58,18 @@ const HELP: &[(&str, &str, &str)] = &[
         "What GitHub says of the events it sent your control plane lately: for a job that never got a machine.\n\nlist      The newest hundred: when, what (a job queued, begun, ended), and how it was answered. A job that is in no\n          line was never sent by GitHub; the control plane finds such jobs by asking, within a few minutes.\nretrieve  One of them, with the job it was about, the address it was sent to and what was answered."),
     ("projects", "  superci projects list [--gitlab=ID]\n  superci projects update PROJECT_ID --enabled=true|false [--gitlab=ID]\n  superci projects update --all --enabled=true [--gitlab=ID]",
         "The projects a GitLab connection's token reaches (on GitHub, repositories are chosen where the App is installed).\n\nlist      Each with its id and whether its jobs come here.\nupdate    --enabled=true: the project's jobs with `tags: [superci]` run here from then on."),
-    ("accounts", "  superci accounts list\n  superci accounts retrieve aws [--account=ID]\n  superci accounts update ACCOUNT [--monthly-usd=N|none] [--daily-usd=N|none]\n                                  [--aws-budget=none|emails|stops|lift] [--email=ADDRESS]",
-        "list      The cloud accounts signed in to: each cloud, its account, and who is signed in.\nupdate    The most an account (aws, cloudflare, modal, or a further one by its word) may spend on machines in a month\n          and in a day (UTC), its runners together (`none` lifts one). At a limit, jobs go to the providers of other accounts in the\n          order. The whole CI's limits are `superci limits update`.\n          --aws-budget: a budget in the AWS account itself for the monthly limit, made with your sign-in (the\n          control plane gets no permission for it). AWS counts the account's real bill, all of it and hours late.\n          emails: AWS writes to --email at 80% and at 100%. stops: that, and at 100% AWS refuses new machines to\n          the control plane until the next month. lift: takes that refusal off now. none: removes all of it.\nretrieve  What an AWS account allows of what SuperCI does there: the regions, spot and on-demand machines, how many\n          vCPUs it may run at once, and whether the image jobs run on is published there. It is asked with reads and\n          dry runs only: nothing is made, started or changed. An account in an AWS organization can be held to some\n          regions or kept from spot by the organization's policies, which nothing inside the account lifts; this\n          says so, with the policy and whose it is. --account: which, when signed in to several."),
+    ("accounts", "  superci accounts list\n  superci accounts retrieve aws [--account=ID]\n  superci accounts update ACCOUNT [--monthly-usd=N|free|none] [--daily-usd=N|none] [--plan=ID|none]\n                                  [--aws-budget=none|emails|stops|lift] [--email=ADDRESS]",
+        "list      The cloud accounts signed in to: each cloud, its account, and who is signed in.\nupdate    The most an account (aws, cloudflare, modal, or a further one by its word) may spend on machines in a month\n          and in a day (UTC), its runners together (`none` lifts one). At a limit, jobs go to the providers of other accounts in the\n          order. The whole CI's limits are `superci limits update`.\n          --plan: the account's plan with its provider (its id, as in the provider's file), so its month's bill\n          is estimated with the plan's own fee; nothing is routed by it.\n          --aws-budget: a budget in the AWS account itself for the monthly limit, made with your sign-in (the\n          control plane gets no permission for it). AWS counts the account's real bill, all of it and hours late.\n          emails: AWS writes to --email at 80% and at 100%. stops: that, and at 100% AWS refuses new machines to\n          the control plane until the next month. lift: takes that refusal off now. none: removes all of it.\nretrieve  What an AWS account allows of what SuperCI does there: the regions, spot and on-demand machines, how many\n          vCPUs it may run at once, and whether the image jobs run on is published there. It is asked with reads and\n          dry runs only: nothing is made, started or changed. An account in an AWS organization can be held to some\n          regions or kept from spot by the organization's policies, which nothing inside the account lifts; this\n          says so, with the policy and whose it is. --account: which, when signed in to several."),
     ("usage", "  superci usage retrieve [--period=day|week|month]",
-        "What jobs used in the last 24 hours (day, unless given), 7 days or 30 days: how many ran, their machines' minutes and\nthe minutes GitHub or GitLab would bill (each job rounded up to a minute), what they cost, and what the code host's\nown runners of the same sizes would have charged."),
+        "What jobs used in the last 24 hours (day, unless given), 7 days or 30 days: how many ran, their machines' minutes and\nthe minutes GitHub would bill (each job rounded up to a minute), what they cost, and what the code host's own runners\nof the same sizes would have charged (GitLab's counted by the second, as it counts them)."),
     ("artifacts", "  superci artifacts list --run=ID\n  superci artifacts retrieve NAME --run=ID [--out=DIR]",
         "What a run from a computer's jobs kept with upload-artifact, kept for a day. (A run of GitHub's keeps its artifacts at\nGitHub: `gh run download`.)\n\nlist      Each artifact's name and size.\nretrieve  Fetches one and unpacks it into DIR (./NAME unless given), as download-artifact would."),
     ("caches", "  superci caches retrieve\n  superci caches list [--repo=OWNER/NAME]\n  superci caches update [--enabled=true|false] [--size-gb=N] [--days=N] [--images=true|false]\n  superci caches delete --repo=OWNER/NAME [KEY] [--scope=REF] --confirm",
         "GitHub's cache for jobs on AWS, kept in a bucket of your control plane's in your account, in each region its machines\nrun in. Workflows do not change: actions/cache, the setup actions' caches and Docker's type=gha reach it as they reach\nGitHub's. A job reads and writes what GitHub would let it (a pull request writes only its own branch's).\n\nretrieve  Whether it is on, what it keeps, and each repository with what it keeps now.\nlist      Each repository with its entries and size; --repo: that repository's entries (key, branch, size, last use).\nupdate    --enabled=false: jobs use GitHub's own cache. --size-gb: what one repository keeps at most (25 unless set;\n          the least recently used go first). --days: how long an entry may go unused (7 unless set). An entry saved 30\n          days ago is saved anew whatever its use. --images=false: Docker pulls every image as it always has (they are\n          kept for each job's next run on Ubuntu 26.04 machines unless turned off).\ndelete    Takes a repository's entries out, all of them or KEY's (--scope: on that branch only, as refs/heads/main)."),
     ("secrets", "  superci secrets list\n  superci secrets create NAME [--repo=OWNER/NAME] [--branch=PATTERN] [--workflow=PATTERN] [--environment=NAME]\n  superci secrets update NAME [the same]\n  superci secrets delete NAME [the same] --confirm",
         "Secrets kept for runs from a computer (`superci runs create`), as a repository's secrets are kept for its runs on\nGitHub. A run gets the ones its workflows name (${{ secrets.NAME }}) and nothing else; one it names that is not kept is\nempty, as on GitHub, and said before its jobs start. Jobs GitHub sends keep getting GitHub's own secrets.\n\nThey are written with this computer's sign-in into your control plane's own cloud (SSM on AWS, the Worker's secrets\non Cloudflare, a Dict on Modal) and are never read back out: `list` says names, where each may be used, when it was\nset and last given to a run, and who started that run. A run key (`superci keys create NAME --runs`) starts runs\nthat get them; nothing but a computer signed in changes them.\n\ncreate    Keeps NAME (letters, digits and _; not GITHUB_…), its value typed hidden when asked in a terminal, else read from\n          stdin or the variable --value-env names, never from the command (`printf %s \"$NPM_TOKEN\" | superci secrets create NPM_TOKEN`).\n          4 KB at most. --repo, --branch, --workflow (a file's name or path) and --environment (a job's\n          environment:) narrow where it may be used; patterns are GitHub's (release/*). The same name may be kept\n          for several scopes: a job gets the narrowest (an environment's, then a repository's, a workflow's, a\n          branch's). A value given with the run (--secret=NAME=VALUE) wins over all of them.\nupdate    A new value for NAME as kept for that scope.\ndelete    Takes it out."),
+    ("hosts", "  superci hosts approve CODE [--runner=WORD]\n  superci hosts list\n  superci hosts retrieve ID\n  superci hosts update ID --clear-caches\n  superci hosts delete ID --confirm",
+        "Your own computers as runners: each job in a fresh VM of its own. On the computer, `superci-host serve\n--plane=URL` (a small program of its own) shows a code; approve it here.\n\napprove   Lets a computer showing CODE join --runner (the CI's only runner of computers unless several; made, as\n          `computers`, when there is none).\nlist      The computers joined, and those waiting with a code.\nupdate    --clear-caches: empties its jobs' caches and Docker Hub's layers kept on it.\ndelete    Takes one out: its key ends at once."),
     ("keys", "  superci keys list\n  superci keys create NAME [--days=30] [--runs]\n  superci keys delete NAME",
         "Read keys and run keys, for a coding agent or a script. (Each device that looks after the CI has a key of its own,\nits device key, listed here too.)\n\ncreate    Makes a read key and shows it once. With it and the control plane's address, anything that looks works with no\n          sign-in on that machine, and nothing can be changed:\n            SUPERCI_PLANE=https://… SUPERCI_KEY=superci_read_… superci jobs list\n          Only the key's SHA-256 is kept, in your control plane. It ends by itself (30 days unless --days says\n          otherwise, 366 at most).\n          With --runs, a run key: it also starts runs from a computer (`superci runs create`), and nothing else. Its jobs keep\n          to this control plane's limits, as every job does (`superci limits`). For a coding agent that should run the\n          tests without pushing and without your sign-in.\ndelete    Ends one at once: a read or run key by its name, a computer key by its DEVICE_KEY_… name."),
     ("images", "  superci images list [--account=ID]\n  superci images create REGION [--kind=KIND] [--from=REGION:IMAGE] [--account=ID]\n  superci images update REGION [--kind=KIND] [--account=ID]\n  superci images delete REGION [--kind=KIND] --confirm [--account=ID]",
@@ -69,14 +77,14 @@ const HELP: &[(&str, &str, &str)] = &[
     ("workspaces", "  superci workspaces list\n  superci workspaces create NAME\n  superci workspaces update ID --id=NEW\n  superci workspaces update ID --plane=PLANE\n  superci workspaces delete ID --confirm",
         "A workspace has its own sign-ins to its clouds, and through them its own control plane, runners and repositories.\nNothing of one is seen from another. There is one (`default`) until you make more. With several, a command says\nwhich, by its id: --workspace=ID, or SUPERCI_WORKSPACE=ID for a whole terminal. A command that names none stops\nand lists them.\n\ncreate    Makes an empty one called NAME (AcmeCI, Build Farm), which its CI is called too. Its id is made from the\n          name (acmeci, build-farm). Then `superci login --workspace=ID`.\nupdate    Gives one another id. What it is called is `superci name update`.\ndelete    Signs it out and forgets it on this machine. Nothing in its clouds is deleted: its control plane and\n          runners keep working (`superci leave --workspace=ID --confirm` stops them first)."),
     ("leave", "  superci leave --confirm           Stops using SuperCI: what it made in your clouds is deleted.",
-        "GitHub and GitLab stop sending jobs, then the control plane is deleted with what was made for it, and with it the\nones that serve nothing. Another one that serves a code host of its own is left as it is: `--plane=ID` stops that\none by itself. The GitHub App itself is deleted on GitHub; change `runs-on: superci` back in your workflows first.\nWith several workspaces it takes --workspace=ID on the command itself, never from SUPERCI_WORKSPACE."),
+        "GitHub and GitLab stop sending jobs, then the control plane is deleted with what was made for it, and with it the\nones that serve nothing. Another one that serves a code host of its own is left as it is: `--plane=ID` stops that\none by itself. The GitHub App itself is deleted on GitHub; change `runs-on` back in your workflows,\ntaking out any route job, first.\nWith several workspaces it takes --workspace=ID on the command itself, never from SUPERCI_WORKSPACE."),
 ];
 
 const FLAGS: &str = "  --param=value      What an operation takes (also `--param value`). An id or a name comes before the flags.
   --workspace=ID     Which workspace, when several are kept on this machine (see `superci help workspaces`).
   --json             One JSON object: what was done or read, or \"error\" with \"needs\" (the command a person runs first).
   --dry-run          Checks a change and says what it would do, without doing it.
-  --confirm          Needed by what deletes something. Nothing is asked in the terminal but a secret's value.
+  --confirm          Needed by what deletes something, or changes what jobs run on. Nothing is asked in the terminal but a secret's value.
 
 Status: 0 done · 1 failed · 2 not a command, or not a whole one · 3 a person is needed first (see \"needs\").";
 
@@ -122,8 +130,8 @@ Workspaces:
 {FLAGS}
 SuperCI keeps its own sign-ins in ~/.superci (SUPERCI_HOME to put it elsewhere), by workspace, and reads no other
 tool's. On a machine with no browser, a sign-in can be given by name: SUPERCI_CLOUDFLARE_TOKEN, SUPERCI_MODAL_TOKEN_ID and
-SUPERCI_MODAL_TOKEN_SECRET.", group(&["dashboard", "login", "logout", "status"]), group(&["jobs", "runs", "secrets", "artifacts", "usage"]), group(&["planes"]), group(&["runners", "accounts", "images", "runner_images", "labels", "name", "machine", "limits", "caches"]),
-                group(&["connections", "deliveries", "projects", "public_repos"]), group(&["keys"]), group(&["workspaces"]), group(&["leave"]))
+SUPERCI_MODAL_TOKEN_SECRET.", group(&["dashboard", "login", "logout", "status"]), group(&["jobs", "runs", "secrets", "artifacts", "usage"]), group(&["planes"]), group(&["runners", "queues", "accounts", "hosts", "images", "runner_images", "labels", "name", "machine", "limits", "caches"]),
+                group(&["connections", "deliveries", "projects", "public_repos", "workflows", "repositories"]), group(&["keys"]), group(&["workspaces"]), group(&["leave"]))
         }
     }
 }
@@ -154,8 +162,8 @@ fn ended(done: Done) -> Result<Done> { if done.data["ok"] == false { Err(Fail::E
 pub struct Args { pub words: Vec<String>, flags: HashMap<String, Vec<String>> }
 
 /// Flags that stand alone; every other flag takes the word after it.
-const SWITCHES: [&str; 14] = ["json", "confirm", "dry-run", "no-browser", "all", "only-here", "stop-jobs", "help", "version", "add", "runs", "quiet", "detach", "tests"];
-const VALUES: [&str; 65] = ["filter", "limit", "after", "kind", "reference", "modal-secret", "label", "input", "event-payload", "docker-cache", "branch", "environment", "value-env", "images", "header", "extra-disk", "user-data", "period", "run", "out", "repo", "scope", "size-gb", "secret", "var", "workflow", "job", "event", "disk-speed", "workspace", "id", "from", "daily-usd", "aws-budget", "email", "enabled", "spot", "disk-iops", "gpu", "family", "scratch", "provider", "max-hours", "days", "bytes", "region", "account", "name", "plane", "host", "url", "gitlab", "max-jobs", "monthly-usd", "regions", "networks", "location", "image", "cpu", "ram", "disk", "arch", "os", "max-cpu", "token-env"];
+const SWITCHES: [&str; 16] = ["default", "json", "confirm", "dry-run", "no-browser", "all", "only-here", "stop-jobs", "help", "version", "add", "runs", "quiet", "detach", "tests", "clear-caches"];
+const VALUES: [&str; 82] = ["plan", "placement", "minute-usd", "nested-virt", "runner", "routed", "runners", "rows", "queue", "pins", "max-minutes", "repos", "branches", "tags", "events", "workflows", "forks", "filter", "limit", "after", "kind", "reference", "modal-secret", "label", "input", "event-payload", "docker-cache", "branch", "environment", "value-env", "images", "header", "extra-disk", "user-data", "period", "run", "out", "repo", "scope", "size-gb", "secret", "var", "workflow", "job", "event", "disk-speed", "workspace", "id", "from", "daily-usd", "aws-budget", "email", "enabled", "spot", "disk-iops", "gpu", "family", "scratch", "provider", "max-hours", "days", "bytes", "region", "account", "name", "plane", "host", "url", "gitlab", "max-jobs", "monthly-usd", "regions", "networks", "location", "image", "cpu", "ram", "disk", "arch", "os", "max-cpu", "token-env"];
 
 impl Args {
     pub fn parse(raw: &[String]) -> Result<Args> {
@@ -196,7 +204,7 @@ impl Done {
 /// The command a person runs first, when that is what an error asks for.
 /// A control plane on a newer version than this SuperCI: an update from here would put the older one back.
 pub fn newer_plane(version: &str) -> String {
-    format!("The control plane runs SuperCI {version}, newer than this one ({DASHBOARD_VERSION}): updating it from here would put the older version back. Update SuperCI first (npx @superci/cli@latest), then update the control plane if it asks.")
+    format!("The control plane runs SuperCI {version}, newer than this one ({DASHBOARD_VERSION}): updating it from here would put the older version back. Update SuperCI first (npx @superci/cli@{version}), then update the control plane if it asks.")
 }
 
 pub fn needs(error: &str) -> Option<&'static str> {
@@ -325,8 +333,9 @@ fn given_key() -> Option<(String, String)> {
 
 /// What a command that looks reads: the control plane, and the key it is read with. With a key given by name: that
 /// control plane, with no sign-in. Else the one in use, with this machine's key.
-/// A job that failed: its runner ran it and it failed, or it never ran.
-fn failed_job(j: &Value) -> bool { j["conclusion"] == "failure" || ["failed", "swept"].contains(&j["state"].as_str().unwrap_or_default()) }
+/// A job that failed: its runner ran it and it failed, or it never ran (a record swept with an end GitHub told ran
+/// elsewhere, as that end says).
+fn failed_job(j: &Value) -> bool { j["conclusion"] == "failure" || superci_core::records::job_status(j) == "failed" }
 
 /// What a job's whole log says of its tests (`test_results`), and where its artifacts are: a run from a computer's
 /// by name (`superci artifacts retrieve`), a code host's at its run's page.
@@ -579,6 +588,14 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             if let Some(choice) = words["choice"].as_str() { said.push(format!("{choice}.")) }
             if let Some(images) = words["images"].as_str() { said.push(format!("Docker images: {images}.")) }
             said.extend(job_start_lines(&j));
+            // Where its time went (see the control plane's `history`).
+            said.extend(crate::log_view::facts(&got).into_iter().map(|f| format!("It {f}.")));
+            // What it would take on each row of its queue (shown only: where it runs follows the order).
+            let elsewhere = crate::log_view::estimates(&got);
+            if !elsewhere.is_empty() {
+                said.push("On each row of its queue (an estimate: the order decides where it runs):".into());
+                said.extend(elsewhere.iter().map(|e| format!("  {}: {}", e["name"].as_str().unwrap_or_default(), e["text"].as_str().unwrap_or_default())));
+            }
             match got["log"].as_str() {
                 Some(log) => {
                     said.push(if got["truncated"] == true { format!("The end of its log ({} bytes in all):", got["bytes"]) } else { "Its log:".to_string() });
@@ -587,7 +604,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 }
                 None => said.push(format!("No log: {}.", got["error"].as_str().unwrap_or("the control plane gave none").trim_end_matches('.'))),
             }
-            Ok(Done { said, data: json!({ "job": words, "log": got["log"], "truncated": got["truncated"], "log_error": got["error"] }) })
+            Ok(Done { said, data: json!({ "job": words, "log": got["log"], "truncated": got["truncated"], "log_error": got["error"], "record": got["record"], "moved": got["moved"], "estimates": got["estimates"] }) })
         }
         ("runs", "create") => {
             let Some(workflow) = args.get("workflow") else { return usage("Say which workflow: `superci runs create --workflow=.github/workflows/ci.yml` (and --job=NAME when it has several jobs).") };
@@ -611,7 +628,9 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             // (The GitHub repository it is of, for a checkout whose origin does not say: its cache, its secrets' scope.)
             let repo = args.get("repo").map(str::to_string);
             if let Some(r) = &repo { if !r.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/') && r.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))) { return usage("--repo is a GitHub repository, OWNER/NAME.") } }
-            let event = crate::local_run::Event { name: args.get("event").unwrap_or("push").to_string(), labels: args.all("label").iter().map(|l| l.to_string()).collect(), inputs, payload: args.get("event-payload").map(str::to_string), repo };
+            let runners = args.get("runners").unwrap_or_default().to_string();
+            if !["", "api"].contains(&runners.as_str()) { return usage("--runners=api runs its jobs on SuperCI's own runners only (none carried to a runner service's).") }
+            let event = crate::local_run::Event { name: args.get("event").unwrap_or("push").to_string(), labels: args.all("label").iter().map(|l| l.to_string()).collect(), inputs, payload: args.get("event-payload").map(str::to_string), repo, runners };
             ended(crate::local_run::create(&url, &key, workflow, args.get("job"), &event, &secrets, &vars, how, steps)?)
         }
         ("runs", "cancel") => {
@@ -646,9 +665,15 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let span = match period { "week" => "7 days", "month" => "30 days", _ => "24 hours" };
             let (spent, theirs) = (f("usd"), f("host_usd"));
             let mut said = vec![format!("The last {span}: {} jobs, {} ran{}.", n("jobs"), n("ran"), if n("not_ran") > 0 { format!(", {} did not", n("not_ran")) } else { String::new() }),
-                format!("{:.1} machine minutes; {} minutes as GitHub or GitLab bills them (each job rounded up).", f("machine_minutes"), n("billed_minutes")),
+                format!("{:.1} machine minutes; {} minutes as GitHub bills them (each job rounded up).", f("machine_minutes"), n("billed_minutes")),
                 format!("Spent ${spent:.2}; the same jobs on the code host's own runners: ${theirs:.2}{}.", if theirs > spent { format!(" (${:.2} saved, {:.0}% less)", theirs - spent, (1.0 - spent / theirs) * 100.0) } else { String::new() })];
             if let Some(m) = u["wait_median_ms"].as_u64() { said.push(format!("Median wait for a machine: {} s.", (m + 500) / 1000)) }
+            // (This calendar month's bill, by account: what spent anything.)
+            if period == "month" {
+                let mut accounts: Vec<String> = v.status.as_ref().and_then(|s| s["spend"].as_object()).map(|m| m.keys().map(|place| v.records().account_of(place).to_string()).collect()).unwrap_or_default();
+                accounts.sort(); accounts.dedup();
+                said.extend(accounts.iter().filter(|a| v.spend_account(a) > 0.0).map(|a| format!("{a}: {}", bill_line(&v, a))));
+            }
             Ok(Done { said, data: json!({ "period": period, "usage": u }) })
         }
         ("artifacts", operation @ ("list" | "retrieve")) => {
@@ -828,6 +853,65 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             d.keep_secret(&name, &scope, &value, op == "create")?;
             Ok(Done { said: vec![format!("{name} is kept for {}: a run from a computer that names it (${{{{ secrets.{name} }}}}) gets it. It is in your control plane's cloud only, and is never shown again.", scope.said())], data: json!({ "ok": true, "name": name, "scope": scope }) })
         }
+        ("hosts", "approve") => {
+            let Some(code) = superci_core::hosts::code_of(w(2)) else { return usage("Give the code the computer shows: `superci hosts approve BCDF-GHJK`.") };
+            let mut d = ready_to_set()?;
+            in_use(&d)?;
+            let runner = args.get("runner").unwrap_or_default().to_string();
+            let into = if runner.is_empty() { String::new() } else { format!(" into {runner}") };
+            let said = apply!(d, args, format!("let the computer showing {code} run jobs{into}"), "/hosts/approve", &[field("code", code.clone()), field("runner", runner)]);
+            Ok(Done { said: vec![said], data: json!({ "ok": true, "code": code }) })
+        }
+        ("hosts", "list") | ("hosts", "retrieve") => {
+            let d = signed_in();
+            let plane = in_use(&d)?;
+            let got = crate::cloudflare::plane_get(plane.url(), &d.status_key_value(), "/hosts")?;
+            let size = |h: &Value| format!("{} {} · {} CPU · {} GB", if h["os"] == "macos" { "macOS" } else { "Linux" }, h["arch"].as_str().unwrap_or_default(), h["cpus"], h["memory_mb"].as_u64().unwrap_or(0) / 1024);
+            let hosts = got["hosts"].as_array().cloned().unwrap_or_default();
+            if w(1) == "retrieve" {
+                let Some(h) = hosts.iter().find(|h| h["id"] == w(2)) else { return Err(Fail::Failed(format!("No computer {} here: `superci hosts list` lists them.", w(2)))) };
+                let mut said = vec![format!("{} ({}) in {}: {}, SuperCI {}.", h["name"].as_str().unwrap_or_default(), w(2), h["runner"].as_str().unwrap_or_default(), size(h), h["version"].as_str().unwrap_or_default())];
+                let running: Vec<&str> = h["running"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                said.push(match h["on"].as_bool() {
+                    Some(true) if running.is_empty() => format!("On, with room for {} more job{}.", h["room"]["jobs"], ["s", ""][(h["room"]["jobs"] == 1) as usize]),
+                    Some(true) => format!("On, running {}; room for {} more.", running.join(", "), h["room"]["jobs"]),
+                    _ => crate::dashboard::waiting_on(h).map_or("Off.".to_string(), |w| format!("Off; {w}.")),
+                });
+                if h["os"] == "macos" && h["on"] == true {
+                    said.push(match h["room"]["macos_jobs"].as_u64() { Some(n) => format!("Room for {n} more macOS job{} (two at once at most).", ["s", ""][(n == 1) as usize]), None => "Takes no macOS jobs.".into() });
+                }
+                if h["on"] == true { said.extend(h["room"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).chain(crate::dashboard::making_words(h))) }
+                if let Some((free, disk)) = superci_core::hosts::short_of_disk(h).filter(|_| h["on"] == true) {
+                    said.push(format!("Too little free disk for a job: {free} GB free, and a job's disk is {disk} GB with {} GB kept free (`superci-host serve --disk-gb`).", superci_core::hosts::DISK_KEPT_GB));
+                }
+                if let Some(s) = h["stored"].as_object().filter(|o| !o.is_empty()) {
+                    let gb = |k: &str| crate::dashboard::kept_words(s.get(k).and_then(Value::as_u64).unwrap_or(0));
+                    said.push(format!("Keeps images {}, caches {}, Docker Hub's layers {}.", gb("images"), gb("caches"), gb("layers")));
+                }
+                return Ok(Done { said, data: h.clone() })
+            }
+            let state = |h: &Value| match (h["on"].as_bool(), h["running"].as_array().map_or(0, Vec::len)) { (Some(true), 0) => "on".to_string(), (Some(true), n) => format!("{n} running"), _ => "off".to_string() };
+            let mut said: Vec<String> = hosts.iter().map(|h| format!("{:<14} {:<24} {:<16} {:<28} {}", h["id"].as_str().unwrap_or_default(), h["name"].as_str().unwrap_or_default(), h["runner"].as_str().unwrap_or_default(), size(h), state(h))).collect();
+            if said.is_empty() { said.push(format!("No computers yet. On one: `curl -fsSL https://superci.dev/install-host.sh | sh`, then `superci-host serve --plane={}`.", plane.url())) }
+            let waiting = got["waiting"].as_array().cloned().unwrap_or_default();
+            said.extend(waiting.iter().map(|j| format!("Waiting: {} with the code {} (`superci hosts approve {1}`)", j["name"].as_str().unwrap_or_default(), j["code"].as_str().unwrap_or_default())));
+            Ok(Done { said, data: json!({ "hosts": hosts, "waiting": waiting }) })
+        }
+        ("hosts", "update") => {
+            if w(2).is_empty() || !args.has("clear-caches") { return usage("Say which and what: `superci hosts update ID --clear-caches` (ids are in `superci hosts list`).") }
+            let mut d = ready_to_set()?;
+            in_use(&d)?;
+            apply!(d, args, format!("clear the caches of the computer {}", w(2)), "/hosts/clear", &[field("id", w(2).to_string())]);
+            Ok(Done { said: vec![format!("{}'s caches are cleared when it next asks (within seconds when it is on).", w(2))], data: json!({ "ok": true, "host": w(2) }) })
+        }
+        ("hosts", "delete") => {
+            if w(2).is_empty() { return usage("Say which: `superci hosts delete ID --confirm` (ids are in `superci hosts list`).") }
+            confirmed(args, &format!("take the computer {} out of the CI", w(2)))?;
+            let mut d = ready_to_set()?;
+            in_use(&d)?;
+            apply!(d, args, format!("take the computer {} out of the CI", w(2)), "/hosts/remove", &[field("id", w(2).to_string())]);
+            Ok(Done { said: vec![format!("{} is taken out: its key ends now.", w(2))], data: json!({ "ok": true, "host": w(2) }) })
+        }
         ("keys", "list") => {
             let mut d = signed_in();
             let v = d.current()?.ok_or(NO_PLANE)?;
@@ -951,7 +1035,7 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let types = block_on(aws::offered_types(&http, region, &creds, &types, now())).unwrap_or(types);
             let tags = vec![("Name".to_string(), "superci-probe".to_string()), ("superci-plane".to_string(), plane_id.clone()), ("superci-job".to_string(), "1".to_string()), ("superci-repo".to_string(), "acme/app".to_string())];
             let launch = aws::Launch { region, network: network.as_ref(), image: &image, types: &types, user_data: &script, disk_gb: args.get("disk").and_then(|d| d.parse().ok()).unwrap_or(0).max(image_gb).max(20), disk_mibs: 125, disk_iops: 3000, tags: &tags, spot, os: "linux",
-                clock: None, skip: &[], avoid: &[], timer: None, jitter_ms: 0, fleet: spot, store_disk: args.get("extra-disk").and_then(|v| v.split_once(':')).and_then(|(g, m)| Some((g.parse().ok()?, m.parse().ok()?))) };
+                clock: None, skip: &[], avoid: &[], timer: None, jitter_ms: 0, fleet: spot, admission: None, deadline_ms: None, quoted_spot: None, store_disk: args.get("extra-disk").and_then(|v| v.split_once(':')).and_then(|(g, m)| Some((g.parse().ok()?, m.parse().ok()?))) };
             let mut told = aws::Told::default();
             let started = block_on(aws::run_instance(&http, &creds, &launch, now(), &mut told));
             if let Some(name) = told.template_left.take() { let _ = block_on(aws::delete_template(&http, region, &creds, &name, now())); }
@@ -1054,7 +1138,8 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         ("accounts", "update") => {
             let account = w(2);
             if account.is_empty() { return usage("Say which: `superci accounts update aws --monthly-usd=200` (or cloudflare, modal, or a further account's word).") }
-            if !["monthly-usd", "daily-usd", "aws-budget"].iter().any(|f| args.has(f)) { return usage("Say what to change: `superci accounts update aws --monthly-usd=200` (see `superci help accounts`).") }
+            if !["monthly-usd", "daily-usd", "aws-budget", "plan"].iter().any(|f| args.has(f)) { return usage("Say what to change: `superci accounts update aws --monthly-usd=200` (see `superci help accounts`).") }
+            let free = args.get("monthly-usd") == Some("free");
             let budget = args.get("aws-budget");
             if account != "aws" && (budget.is_some() || args.has("email")) { return usage("--aws-budget and --email are for aws: a budget in the account itself is AWS's.") }
             if budget.is_some_and(|b| !["none", "emails", "stops", "lift"].contains(&b)) { return usage("--aws-budget is none, emails, stops or lift (see `superci help accounts`).") }
@@ -1063,23 +1148,37 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             in_use(&d)?;
             let seen = view(&mut d)?;
             if account != "aws" && !CLOUDS.contains(&account) && !seen.records().accounts.iter().any(|a| a.name == account) { return usage(format!("{account} is not an account of this CI.")) }
+            // (Its plan, for the month's bill: set alone, before any limit.)
+            if let Some(plan) = args.get("plan") {
+                let name = superci_core::catalog::plan(&provider_word(&seen, account), plan).map_or("no plan said", |p| p.name);
+                apply!(d, args, format!("note {account}'s plan: {name}"), "/routing", &[field("action", "account_plan"), field("account", account), field("plan", plan)]);
+                if !["monthly-usd", "daily-usd", "aws-budget"].iter().any(|f| args.has(f)) {
+                    // (Read again for its plan as kept; what was read before, if it could not be: it was read once already.)
+                    let v = view(&mut d).unwrap_or(seen);
+                    return Ok(Done { said: vec![bill_line(&v, account)], data: json!({ "ok": true, "cloud": account, "plan": v.routing().account_plan.get(account) }) })
+                }
+            }
+            let seen = if args.has("plan") { view(&mut d).unwrap_or(seen) } else { seen };
             let now = seen.routing();
-            let (month, day) = (given_dollars(args, "monthly-usd", now.account_usd.get(account).copied())?, given_dollars(args, "daily-usd", now.account_daily_usd.get(account).copied())?);
+            let month = if free { String::new() } else { given_dollars(args, "monthly-usd", now.account_usd.get(account).copied())? };
+            let day = given_dollars(args, "daily-usd", now.account_daily_usd.get(account).copied())?;
             let mut fields = vec![field("action", "account_usd"), field("account", account), field("usd", month.clone()), field("daily", day.clone())];
             if let Some(b) = budget { fields.push(field("budget", b)) }
+            if let Some(m) = args.get("monthly-usd") { fields.push(field("spend", match m { "free" => "free", "none" => "none", _ => "cap" })) }
             if let Some(email) = args.get("email") { fields.push(field("email", email)) }
             let in_aws = match budget { Some("none") => "; no budget in AWS itself", Some("emails") => "; AWS emails at 80% and 100% of it", Some("stops") => "; AWS emails, and stops new machines at 100% of it", Some("lift") => "; AWS's rule taken off the control plane's role", _ => "" };
             let whose = if account == "aws" { "The AWS account".to_string() } else if CLOUDS.contains(&account) { format!("The {} account", superci_core::plane::cloud_name(account)) } else { account.to_string() };
             let together = if account == "aws" { "spot and on-demand together" } else { "its runners together" };
-            apply!(d, args, format!("let {} spend on machines {} a month and {} a day ({together}){in_aws}", whose.replacen("The", "the", 1), or_no_limit(&month), or_no_limit(&day)), "/routing", &fields);
+            let what = if free { format!("keep {} to its free usage, and {} a day ({together})", whose.replacen("The", "the", 1), or_no_limit(&day)) } else { format!("let {} spend on machines {} a month and {} a day ({together}){in_aws}", whose.replacen("The", "the", 1), or_no_limit(&month), or_no_limit(&day)) };
+            apply!(d, args, what, "/routing", &fields);
             let v = view(&mut d)?;
             let routing = v.routing();
             let (spent, cap, today, day_cap) = (v.spend_account(account), routing.account_usd.get(account).copied(), v.spend_today_account(account), routing.account_daily_usd.get(account).copied());
             if account != "aws" {
-                return Ok(Done { said: vec![month_line(&whose, spent, cap), day_line(today, day_cap)], data: json!({ "ok": true, "cloud": account, "monthly_usd": cap, "spent_usd": spent, "daily_usd": day_cap, "spent_today_usd": today }) })
+                return Ok(Done { said: vec![month_line(&whose, spent, cap), day_line(today, day_cap), bill_line(&v, account)], data: json!({ "ok": true, "cloud": account, "monthly_usd": cap, "spent_usd": spent, "daily_usd": day_cap, "spent_today_usd": today }) })
             }
             let said_budget = match &routing.aws_budget { None => "No budget in AWS itself.", Some(b) if b.stop => "In AWS itself: emails at 80% and 100% of the month's limit, and no new machines at 100%.", Some(_) => "In AWS itself: emails at 80% and 100% of the month's limit." };
-            Ok(Done { said: vec![month_line("The AWS account", spent, cap), day_line(today, day_cap), said_budget.to_string()],
+            Ok(Done { said: vec![month_line("The AWS account", spent, cap), day_line(today, day_cap), bill_line(&v, account), said_budget.to_string()],
                 data: json!({ "ok": true, "cloud": "aws", "monthly_usd": cap, "spent_usd": spent, "daily_usd": day_cap, "spent_today_usd": today, "aws_budget": routing.aws_budget.as_ref().map(|b| if b.stop { "stops" } else { "emails" }) }) })
         }
         ("accounts", "retrieve") => {
@@ -1195,7 +1294,12 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 }
             }
         }
-        ("runners", "list") => runners_of(&mut signed_in()),
+        ("runners", "list") => {
+            let mut d = signed_in();
+            if args.get("queue").is_none() { return runners_of(&mut d) }
+            let v = view(&mut d)?;
+            match queue_named(&v, args) { Ok(Some(q)) => Ok(queue_runners(&v, &q)), Ok(None) => Ok(runners_said(&v)), Err(e) => usage(e) }
+        }
         ("connections", "list") => connections(),
         ("deliveries", operation @ ("list" | "retrieve")) => {
             let id = w(2);
@@ -1270,7 +1374,14 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 Some(v) => format!("update the control plane {which} from {v} to {DASHBOARD_VERSION}"),
                 None => format!("update the control plane {which} to {DASHBOARD_VERSION}"),
             };
-            apply!(d, args, would, "/plane/update", &[field("plane", w(2))]);
+            // (Approved with --confirm, where the update changes jobs' machines: see the dashboard's `modal_cores_ask`.)
+            let mut fields = vec![field("plane", w(2))];
+            if args.has("confirm") { fields.push(field("approve", "modal-cores")) }
+            // (A dry run says what the update would wait for: Modal's new sizes approved, where its jobs' machines change.)
+            let would = if args.has("dry-run") && !args.has("confirm") && d.modal_cores_unapproved(&plane) {
+                format!("{would}, once Modal's new sizes are approved (`superci planes update --confirm`): from {}, a job on Modal gets as many cores as the CPUs it asks for, where it got half", crate::dashboard::MODAL_CORES_SINCE)
+            } else { would };
+            apply!(d, args, would, "/plane/update", &fields);
             Ok(Done::said(d.wait(Background::Update, steps)?))
         }
         ("planes", "move") => {
@@ -1316,11 +1427,87 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             Ok(Done::said(apply!(d, args, would, "/plane/leave", &fields)))
         }
 
+        // A vendor's machines (Blacksmith, GitHub's own, …), reached by their labels: a row in the order, nothing to
+        // connect here (its App is installed on GitHub from the vendor's own page).
+        ("repositories", "update") => {
+            let root = crate::local_run::checkout_root("it adds .github/workflows/superci.yml")?;
+            let repo = crate::local_run::repository(&root, args.get("repo"));
+            if repo.starts_with("local/") { return usage("Say which GitHub repository: --repo=OWNER/NAME (its origin is not GitHub's).") }
+            let mut d = signed_in();
+            to_set(&mut d)?;
+            let would = format!("write .github/workflows/superci.yml in this checkout if missing or an older carrier, and enable the carrier for {repo}");
+            let fields = [field("action", "carrier_add"), field("repo", repo.clone())];
+            if let Some(done) = dry(args, &would, "/routing", &fields) { return Ok(done) }
+            let created = crate::local_run::write_carrier(&root)?;
+            d.act("/routing", &fields)?;
+            let action = if created { "Wrote" } else { "Kept" };
+            Ok(Done { said: vec![format!("{action} .github/workflows/superci.yml. Commit it on {repo}'s default branch and each branch that uses the carrier.")],
+                data: json!({ "ok": true, "repo": repo, "path": ".github/workflows/superci.yml", "created": created }) })
+        }
+        ("workflows", "list" | "update") => {
+            let root = crate::local_run::checkout_root("it reads .github/workflows there")?;
+            let dir = root.join(".github/workflows");
+            let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml")).collect()).unwrap_or_default();
+            files.sort();
+            if files.is_empty() { return usage("No workflows here: .github/workflows has no .yml files.") }
+            let name = |p: &std::path::Path| format!(".github/workflows/{}", p.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+            let texts: Vec<(std::path::PathBuf, String)> = files.iter().map(|f| std::fs::read_to_string(f).map(|t| (f.clone(), t)).map_err(|e| format!("{}: {e}", name(f)))).collect::<std::result::Result<_, String>>()?;
+            let mut d = signed_in();
+            let v = view(&mut d)?;
+            let base = v.label();
+            // (Runner services in the default queue take jobs only through a route job: said where no workflow has one.)
+            let kept: Vec<String> = v.order().into_iter().filter(|p| !p.off).map(|p| p.cloud).collect();
+            let route = route_line(&v.status.clone().unwrap_or_default(), &kept, &base).filter(|_| !texts.iter().any(|(_, t)| t.contains(superci_core::route::USES.split('@').next().unwrap_or_default())));
+            if w(1) == "list" {
+                use superci_core::route_lines::Route::*;
+                let jobs: Vec<(String, superci_core::route_lines::Job)> = texts.iter().flat_map(|(f, t)| superci_core::route_lines::jobs(t, &base).into_iter().map(move |j| (name(f), j))).collect();
+                let said = jobs.iter().map(|(f, j)| format!("{f}  {}  {}{}", j.id, match &j.route {
+                    Routed { label, fork } => format!("routed ({label}; a fork's pull request on {fork})"),
+                    Routable { label, .. } => format!("not routed: `superci workflows update` routes it as {label}"),
+                    Other { runs_on } => format!("left as it is: runs-on {runs_on}"),
+                }, superci_core::route_lines::vm_note(j).map(|n| format!("; {n}")).unwrap_or_default())).chain(route.clone()).collect();
+                let data: Vec<Value> = jobs.iter().map(|(f, j)| json!({ "file": f, "job": j.id, "line": j.line + 1, "route": j.route })).collect();
+                return Ok(Done { said, data: json!({ "jobs": data }) })
+            }
+            let after: Vec<(std::path::PathBuf, String, bool)> = texts.into_iter().map(|(f, t)| { let new = superci_core::route_lines::update(&t, &base); let differs = new != t; (f, new, differs) }).collect();
+            // (A job that starts VMs, on a label not asking for a machine that lets it: said, never changed.)
+            let notes: Vec<String> = after.iter().flat_map(|(f, t, _)| superci_core::route_lines::jobs(t, &base).into_iter().filter_map(|j| superci_core::route_lines::vm_note(&j).map(|n| format!("{}  {}: {n}.", name(f), j.id)))).collect();
+            let changed: Vec<(std::path::PathBuf, String)> = after.into_iter().filter(|(_, _, differs)| *differs).map(|(f, t, _)| (f, t)).collect();
+            let files: Vec<String> = changed.iter().map(|(f, _)| name(f)).collect();
+            if let Some(done) = dry(args, &format!("rewrite {} workflow file{} so each job runs through SuperCI", files.len(), if files.len() == 1 { "" } else { "s" }), "", &[]) { return Ok(done) }
+            changed.iter().try_for_each(|(f, text)| std::fs::write(f, text).map_err(|e| format!("{}: {e}", name(f))))?;
+            let said = if files.is_empty() { vec!["Every job that can be routed is.".to_string()] } else { vec![format!("Rewrote {}. Commit and push them: each job then runs where SuperCI places it, and a fork's pull request on GitHub's own runners.", files.join(", "))] };
+            Ok(Done { said: said.into_iter().chain(notes).chain(route).collect(), data: json!({ "ok": true, "files": files }) })
+        }
+        ("runners", "create") if superci_core::vendors::vendor(w(2)).is_some() => {
+            let v = superci_core::vendors::vendor(w(2)).unwrap_or(&superci_core::vendors::VENDORS[0]);
+            let mut d = signed_in();
+            to_set(&mut d)?;
+            apply!(d, args, format!("add {} to the order of the control plane in use", v.name), "/routing", &[field("action", "vendor_add"), field("cloud", v.word)]);
+            let app = v.app.map(|slug| format!(" Its GitHub App must be installed for your repositories: github.com/apps/{slug}.")).unwrap_or_default();
+            Ok(Done { said: vec![format!("{} is in the order now, after the runners there.{app} A job reaches it through the workflow's route job: a job `superci:` with `uses: {}` and `with: {{ jobs: … }}`, a line per job with its label (`build: superci`), and each job's `runs-on: ${{{{ fromJSON(needs.superci.outputs.runs-on).build }}}}`. Runs from a computer reach it through the repository's carrier (`superci repositories update`).", v.name, superci_core::route::USES)], data: json!({ "ok": true, "runner": v.word }) })
+        }
+        ("runners", "delete") if superci_core::vendors::vendor(w(2)).is_some() => {
+            let word = w(2).to_string();
+            confirmed(args, &format!("take {word} out of the order"))?;
+            let mut d = signed_in();
+            to_set(&mut d)?;
+            Ok(Done::said(apply!(d, args, format!("take {word} out of the order"), "/routing", &[field("action", "vendor_remove"), field("cloud", word.clone())])))
+        }
         ("runners", "create") => {
             let cloud = w(2);
-            if !RUNNER_CLOUDS.contains(&cloud) { return usage("Say which: `superci runners create aws`, `cloudflare`, `modal` or `gcp`.") }
+            if !RUNNER_CLOUDS.contains(&cloud) { return usage(format!("Say which: `superci runners create aws`, `cloudflare`, `modal` or `gcp`, or a runner service ({}).", superci_core::vendors::VENDORS.iter().map(|v| v.word).collect::<Vec<_>>().join(", "))) }
             let mut d = ready()?;
             let plane = in_use(&d)?;
+            // (`--queue`: the queue it joins, at its end, and no other; without it, the default queue.)
+            let joins = match args.get("queue") {
+                None => None,
+                Some(q) => {
+                    // (Its view, read a moment ago by `ready`, as it stands.)
+                    let (queues, default) = view(&mut d).ok().map(|v| queues_of(&v)).unwrap_or_default();
+                    match queue_to_join(queues, &default, q) { Ok(x) => x, Err(e) => return usage(e) }
+                }
+            };
             // As the Add runners page does: a control plane starts machines in its own cloud itself; elsewhere it is
             // connected (AWS: a role it may assume; Cloudflare, Modal: a small launcher there).
             // (Several accounts or workspaces signed in to, and none named for a runner outside the control plane's own
@@ -1358,7 +1545,8 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 _ => ("/runners/cloudflare", [args.get("account").map(|a| field("account", a)), args.get("name").map(|n| field("name", n))].into_iter().flatten().collect()),
             };
             // (Done, it says nothing of its own.)
-            apply!(d, args, format!("let {cloud} run jobs for the control plane in use ({})", plane.place()), path, &fields);
+            let into = joins.as_ref().map(|q| format!(", in the queue {} alone", q.name)).unwrap_or_default();
+            apply!(d, args, format!("let {cloud} run jobs for the control plane in use ({}){into}", plane.place()), path, &fields);
             // (A further one goes by a word of its own.)
             // (A control plane that stops answering here leaves its view without a status: said by the provider.)
             let word = args.get("account").and_then(|a| view(&mut d).ok().and_then(|v| {
@@ -1366,6 +1554,25 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 records.accounts.iter().find(|c| c.cloud_id.as_deref() == Some(a)).map(|c| c.name.clone())
                     .or_else(|| v.launchers().into_iter().find(|l| l.url.starts_with(&format!("https://{a}--"))).map(|l| l.cloud))
             })).unwrap_or_else(|| cloud.to_string());
+            if let Some(q) = joins {
+                let q = joined(q, &word);
+                let name = q.name.clone();
+                // (Made, it runs in the default queue: a step after it that stops says so, and how to finish.)
+                let stopped = |e: String| Fail::Failed(format!("{word} runs jobs now, in the default queue: putting it in the queue {name} alone stopped ({e}). `superci runners order … --queue={name}` and `superci runners order …` finish it."));
+                d.act("/queues", &[field("action", "update"), field("name", name.clone()), field("queue", serde_json::to_string(&q).unwrap_or_default()), field("default", "")]).map_err(stopped)?;
+                // (Every runner made joins the order, which is the default queue's: taken out of it, as `runners
+                // order` takes one out, it is in the one named alone.)
+                // (The default queue keeps one runner at least: the only one stays in it too, said so.)
+                let (taken, alone) = taken_out(&view(&mut d).map(|v| v.order()).unwrap_or_default(), &word);
+                if let Some((on, out)) = taken {
+                    let names: Vec<String> = (0..on.len()).map(|i| format!("cloud_{i}")).chain((0..out.len()).map(|i| format!("out_{i}"))).collect();
+                    let mut fields: Vec<(&str, String)> = vec![field("action", "order")];
+                    fields.extend(names.iter().zip(on.iter().chain(&out)).map(|(name, cloud)| (name.as_str(), cloud.clone())));
+                    d.act("/routing", &fields).map_err(stopped)?;
+                }
+                if alone { return Ok(Done::said(format!("{word} runs jobs now, in the queue {name}, and in the default queue too: it keeps one runner at least, and {word} is the only one."))) }
+                return Ok(Done::said(format!("{word} runs jobs now, in the queue {name}.")))
+            }
             Ok(Done::said(format!("{word} runs jobs now.")))
         }
         ("runners", "delete") => {
@@ -1386,15 +1593,25 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         ("runners", "order") => {
             if args.words.len() < 3 { return usage("Say the order: `superci runners order aws aws-on-demand cloudflare`.") }
             let mut d = signed_in();
-            let now = view(&mut d)?.order();
+            let v = view(&mut d)?;
+            let now = v.order();
+            to_set(&mut d)?;
             // The places named, in that order; every other one is taken out of the order (its settings kept).
             let order: Vec<String> = args.words[2..].to_vec();
+            // (Another queue's runners can be none: `none` empties it; the default queue keeps one at least.)
+            let order = if order == ["none"] && args.get("queue").is_some() { vec![] } else { order };
             if let Some(unknown) = order.iter().find(|c| !now.iter().any(|p| p.cloud == **c)) { return usage(format!("{unknown} is not one of your runner providers ({}).", now.iter().map(|p| p.cloud.clone()).collect::<Vec<_>>().join(", "))) }
+            // (Another queue's: its runners, those named in that order; the default queue's is the order itself.)
+            if let Some(q) = match queue_named(&v, args) { Ok(q) => q, Err(e) => return usage(e) } {
+                let name = q.name.clone();
+                let q = superci_core::plane::Queue { order: order.clone(), ..q };
+                apply!(d, args, if order.is_empty() { format!("take every runner out of the queue {name}") } else { format!("give the queue {name} these runners, in this order: {}", order.join(", ")) }, "/queues", &[field("action", "update"), field("name", name.clone()), field("queue", serde_json::to_string(&q).unwrap_or_default()), field("default", "")]);
+                return Ok(queue_runners(&v, &q))
+            }
             let out: Vec<String> = now.iter().map(|p| p.cloud.clone()).filter(|c| !order.contains(c)).collect();
             let names: Vec<String> = (0..order.len()).map(|i| format!("cloud_{i}")).chain((0..out.len()).map(|i| format!("out_{i}"))).collect();
             let mut fields: Vec<(&str, String)> = vec![field("action", "order")];
             fields.extend(names.iter().zip(order.iter().chain(&out)).map(|(name, cloud)| (name.as_str(), cloud.clone())));
-            to_set(&mut d)?;
             apply!(d, args, format!("set the order to {}{}", order.join(", "), if out.is_empty() { String::new() } else { format!(" (taking out {})", out.join(", ")) }), "/routing", &fields);
             let mut said = vec![format!("Order: {}.", order.join(", "))];
             if !out.is_empty() { said.push(format!("Taken out: {}.", out.join(", "))) }
@@ -1414,7 +1631,9 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let regions: Vec<String> = args.get("regions").map(|r| r.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect()).unwrap_or_default();
             let names: Vec<String> = (0..regions.len()).map(|i| format!("region_{i}")).collect();
             let mut fields: Vec<(&str, String)> = vec![field("action", "pool"), field("cloud", cloud), field("current", order.iter().map(|p| p.cloud.clone()).collect::<Vec<_>>().join(",")),
-                field("max", limit("max-jobs", pool.max_jobs.map(|n| n.to_string()))), field("usd", limit("monthly-usd", pool.monthly_usd.map(|n| n.to_string())))];
+                field("max", limit("max-jobs", pool.max_jobs.map(|n| n.to_string()))), field("usd", if args.get("monthly-usd") == Some("free") { String::new() } else { limit("monthly-usd", pool.monthly_usd.map(|n| n.to_string())) })];
+            // Its spend: an amount, free only, or no limit (unsaid: as it is).
+            if let Some(m) = args.get("monthly-usd") { fields.push(field("spend", match m { "free" => "free", "none" => "none", _ => "cap" })) }
             for (name, region) in names.iter().zip(&regions) { fields.push((name, region.clone())) }
             if args.has("networks") { fields.push(field("networks", args.all("networks").into_iter().filter(|n| *n != "none").collect::<Vec<_>>().join("\n"))) }
             if let Some(location) = args.get("location") { fields.push(field("location", location)) }
@@ -1436,8 +1655,12 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let mut d = ready_to_set()?;
             in_use(&d)?;
             apply!(d, args, would, "/labels", &[field("action", if operation == "create" { "add" } else { "remove" }), field("label", w(2))]);
-            let labels = view(&mut d)?.labels();
-            Ok(Done { said: vec![format!("It answers to: {}.", labels.join(", ")), format!("In a workflow: `runs-on: {}`.", labels.first().cloned().unwrap_or_default())], data: json!({ "ok": true, "labels": labels }) })
+            let v = view(&mut d)?;
+            let labels = v.labels();
+            // (Runner services in the default queue: a label reaches them only in a route job.)
+            let first = labels.first().cloned().unwrap_or_default();
+            let named = if crate::dashboard::default_route_services(&v).is_empty() { format!("`runs-on: {first}`") } else { format!("`{first}` in a route job") };
+            Ok(Done { said: vec![format!("It answers to: {}.", labels.join(", ")), format!("In a workflow: {named}.")], data: json!({ "ok": true, "labels": labels }) })
         }
         ("name", "retrieve") => {
             let name = view(&mut signed_in())?.name();
@@ -1451,16 +1674,82 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
             let name = view(&mut d)?.name();
             Ok(Done { said: vec![format!("It is called {name}.")], data: json!({ "ok": true, "name": name }) })
         }
+        ("queues", "list") => {
+            let mut d = signed_in();
+            let v = view(&mut d)?;
+            let (queues, default) = queues_of(&v);
+            let status = v.status.clone().unwrap_or_default();
+            let said = queues.iter().map(|q| queue_line(q, &default, &status)).collect();
+            Ok(Done { said, data: json!({ "queues": queues, "default": default, "kept": v.status.as_ref().is_some_and(|s| s["queues_kept"] == true) }) })
+        }
+        ("queues", "retrieve") => {
+            let name = w(2);
+            if name.is_empty() { return usage("Say which: `superci queues retrieve standard` (`superci queues list` lists them).") }
+            let mut d = signed_in();
+            let v = view(&mut d)?;
+            let (queues, default) = queues_of(&v);
+            let want = if name == "default" { default.as_str() } else { name };
+            let Some(q) = queues.iter().find(|q| q.name == want) else { return usage(format!("{name} is no queue of this CI (its queues: {}).", queues.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", "))) };
+            Ok(Done { said: queue_lines(q, &default, &v.status.clone().unwrap_or_default(), &v.label()), data: json!({ "queue": q, "default": q.name == default }) })
+        }
+        ("queues", operation @ ("create" | "update" | "delete")) => {
+            use superci_core::plane::Queue;
+            let name = w(2);
+            if name.is_empty() { return usage(format!("Say which: `superci queues {operation} release`.")) }
+            if operation == "delete" { confirmed(args, &format!("delete the queue {name}: its jobs that wait fail, and so does every job whose label names it from then on"))? }
+            if operation == "create" && !superci_core::spec::queue_name(&name) { return usage(format!("{name} cannot name a queue: 2 to 32 lowercase letters, digits and dashes, a dash at neither end, and not default (what a label without queue= goes to).")) }
+            // (What there is, read first: then a sign-in to change it.)
+            let mut d = signed_in();
+            let v = view(&mut d)?;
+            to_set(&mut d)?;
+            let (queues, default) = queues_kept(&v);
+            let found = queues.iter().find(|q| q.name == name).cloned();
+            match (operation, &found) {
+                ("create", Some(_)) => return usage(format!("{name} is a queue of this CI already: `superci queues update {name} …` changes it.")),
+                ("update" | "delete", None) => return usage(format!("{name} is no queue of this CI (its queues: {}).", queues.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", "))),
+                _ => {}
+            }
+            if operation == "delete" {
+                if name == default { return usage(format!("{name} is the default queue (where jobs that name none go): make another the default first (`superci queues update OTHER --default`).")) }
+                apply!(d, args, format!("delete the queue {name}"), "/queues", &[field("action", "delete"), field("name", name)]);
+                return Ok(Done { said: vec![format!("{name} is deleted. Jobs whose label names it fail, saying so.")], data: json!({ "ok": true, "deleted": name }) })
+            }
+            let was = found.clone().unwrap_or(Queue { name: name.to_string(), ..Default::default() });
+            let mut q = queue_given(args, was.clone())?;
+            // Renamed: its limits, spend and jobs go on under the new name; labels naming the old one fail, saying it.
+            if let Some(to) = args.get("name").filter(|to| *to != name) {
+                if operation == "create" { return usage("A new queue is named by its own word: `superci queues create release`.") }
+                if !superci_core::spec::queue_name(to) { return usage(format!("{to} cannot name a queue: 2 to 32 lowercase letters, digits and dashes, a dash at neither end, and not default (what a label without queue= goes to).")) }
+                if queues.iter().any(|o| o.name == to) { return usage(format!("{to} is another queue of this CI.")) }
+                q = superci_core::plane::renamed(&q, to);
+            }
+            let make_default = args.has("default");
+            if operation == "update" && q == was && !make_default { return usage(format!("Say what to change: `superci queues update {name} --max-jobs=4` (see `superci help queues`).")) }
+            let renamed = if q.name != name { format!(", renaming it {}: jobs labelled queue={name} fail from then on, saying its new name", q.name) } else { String::new() };
+            let would = format!("{} the queue {name}{renamed}{}", if operation == "create" { "make" } else { "change" }, if make_default && name != default { ", and make it the default" } else { "" });
+            apply!(d, args, would, "/queues", &[field("action", operation), field("name", name), field("queue", serde_json::to_string(&q).unwrap_or_default()), field("default", if make_default { "on" } else { "" })]);
+            // (As written: the dashboard waited until the control plane showed it.)
+            let default = if make_default || name == default { q.name.clone() } else { default };
+            // (The default queue's runners said as its jobs are placed, see `queues_of`.)
+            let q = as_placed(q, name, &default, &queues_kept(&v).1, &queues_of(&v).0);
+            Ok(Done { said: queue_lines(&q, &default, &v.status.clone().unwrap_or_default(), &v.label()), data: json!({ "ok": true, "queue": q, "default": q.name == default }) })
+        }
+        // (The default queue's machine: what `runs-on: superci` alone gets; the dashboard keeps it the default queue's.)
         ("machine", operation @ ("retrieve" | "update")) => {
             let mut d = signed_in();
-            let now = view(&mut d)?.machine();
+            let seen = view(&mut d)?;
+            // (Another queue's machine: `--queue=NAME`; without it, or naming the default queue, the default one's.)
+            let queue = match queue_named(&seen, args) { Ok(q) => q, Err(e) => return usage(e) };
+            let now = queue.as_ref().map_or_else(|| seen.machine(), |q| q.machine.clone());
             if operation == "update" {
                 use superci_core::spec::{Spec, KEYS};
-                if !KEYS.iter().any(|key| args.has(key)) { return usage("Say what to change: `superci machine update --cpu=4 --ram=16` (see `superci help machine`).") }
+                // (`queue` says whose machine it is, never a key of the machine.)
+                let keys: Vec<&str> = KEYS.iter().copied().filter(|k| *k != "queue").collect();
+                if !keys.iter().any(|key| args.has(key)) { return usage("Say what to change: `superci machine update --cpu=4 --ram=16` (see `superci help machine`).") }
                 // Each key a label has, by the same name and the same rules: what is given is set (`default` leaves
                 // it to each provider's standard again), the rest stays as it is.
                 let mut want = now.pairs();
-                KEYS.iter().filter_map(|key| args.get(key).map(|value| (*key, value))).for_each(|(key, value)| {
+                keys.iter().filter_map(|key| args.get(key).map(|value| (*key, value))).for_each(|(key, value)| {
                     want.retain(|(k, _)| *k != key);
                     if value != "default" { want.push((key, value.to_string())) }
                 });
@@ -1469,11 +1758,25 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
                 if let Err(e) = machine.check() { return usage(e) }
                 to_set(&mut d)?;
                 let would = if want.is_empty() { "each provider's standard".to_string() } else { machine.label("").trim_start_matches('/').replace('/', ", ") };
-                apply!(d, args, format!("give `runs-on: superci` this machine: {would}"), "/machine", &want);
+                if let Some(q) = queue.clone() {
+                    let name = q.name.clone();
+                    let q = superci_core::plane::Queue { machine, ..q };
+                    apply!(d, args, format!("give the queue {name} this machine: {would}"), "/queues", &[field("action", "update"), field("name", name.clone()), field("queue", serde_json::to_string(&q).unwrap_or_default()), field("default", "")]);
+                } else {
+                    apply!(d, args, format!("give `runs-on: superci` this machine: {would}"), "/machine", &want);
+                }
             }
             let seen = view(&mut d)?;
+            if let Some(name) = queue.map(|q| q.name) {
+                let (machine, order) = queues_of(&seen).0.into_iter().find(|q| q.name == name).map(|q| (q.machine, q.order)).unwrap_or_default();
+                let job_label = format!("{}/queue={name}", seen.label());
+                let said = std::iter::once(format!("{} gets: {}.", label_named(&seen.status.clone().unwrap_or_default(), &order, &job_label), machine_words(&serde_json::to_value(&machine).unwrap_or_default()))).chain(route_line(&seen.status.clone().unwrap_or_default(), &order, &job_label)).collect();
+                return Ok(Done { said, data: json!({ "ok": true, "queue": name, "machine": machine }) })
+            }
             let (machine, label) = (seen.machine(), seen.label());
-            Ok(Done { said: vec![format!("`runs-on: {label}` gets: {}.", machine_words(&serde_json::to_value(&machine).unwrap_or_default()))], data: json!({ "ok": true, "machine": machine }) })
+            let order: Vec<String> = seen.order().into_iter().filter(|p| !p.off).map(|p| p.cloud).collect();
+            let said = std::iter::once(format!("{} gets: {}.", label_named(&seen.status.clone().unwrap_or_default(), &order, &label), machine_words(&serde_json::to_value(&machine).unwrap_or_default()))).chain(route_line(&seen.status.clone().unwrap_or_default(), &order, &label)).collect();
+            Ok(Done { said, data: json!({ "ok": true, "machine": machine }) })
         }
         ("limits", operation @ ("retrieve" | "update")) => {
             let mut d = signed_in();
@@ -1655,10 +1958,13 @@ fn other_limits(v: &crate::view::PlaneView) -> (Vec<String>, Value) {
         if day.is_some() { said.push(format!("  {}", day_line(v.spend_today_account(a), day))) }
         json!({ "account": a, "monthly_usd": month, "daily_usd": day, "spent_usd": v.spend_account(a), "spent_today_usd": v.spend_today_account(a) })
     }).collect();
-    let pools: Vec<Value> = routing.order.iter().filter_map(|p| p.monthly_usd.map(|cap| {
-        said.push(format!("{} spent ${:.2} this month, of {} allowed (`superci runners update {} --monthly-usd=N`).", superci_core::plane::cloud_name(&p.cloud), v.spend(&p.cloud), superci_core::plane::dollars(cap), p.cloud));
-        json!({ "cloud": p.cloud, "monthly_usd": cap, "spent_usd": v.spend(&p.cloud) })
-    })).collect();
+    // Free only: each cloud account and runner kept to its free usage (a runner service's are unless set otherwise).
+    for a in &routing.account_free { said.push(format!("The account {a} takes jobs only within its free usage (`superci accounts update {a} --monthly-usd=N` lets it spend).")) }
+    let pools: Vec<Value> = routing.order.iter().filter(|p| superci_core::vendors::vendor(&p.cloud).is_none()).filter_map(|p| match (p.free_only(), p.monthly_usd) {
+        (true, _) => { said.push(format!("{} takes jobs only within its free usage (`superci runners update {} --monthly-usd=N` lets it spend).", superci_core::plane::cloud_name(&p.cloud), p.cloud)); Some(json!({ "cloud": p.cloud, "free_only": true, "spent_usd": v.spend(&p.cloud) })) }
+        (false, Some(cap)) => { said.push(format!("{} spent ${:.2} this month, of {} allowed (`superci runners update {} --monthly-usd=N`).", superci_core::plane::cloud_name(&p.cloud), v.spend(&p.cloud), superci_core::plane::dollars(cap), p.cloud)); Some(json!({ "cloud": p.cloud, "monthly_usd": cap, "spent_usd": v.spend(&p.cloud) })) }
+        (false, None) => None,
+    }).collect();
     let data = json!({ "aws_account": aws.then(|| json!({ "monthly_usd": month, "daily_usd": day, "spent_usd": v.spend_account("aws"), "spent_today_usd": v.spend_today_account("aws"),
         "aws_budget": routing.aws_budget.as_ref().map(|b| if b.stop { "stops" } else { "emails" }) })), "accounts": accounts, "providers": pools });
     (said, data)
@@ -1670,6 +1976,20 @@ fn day_line(spent: f64, cap: Option<f64>) -> String {
 }
 
 /// What was spent on machines this month and the limit it counts against, in a line.
+/// An account's provider: its own record's, else the account's word (aws, cloudflare, modal).
+fn provider_word(v: &PlaneView, account: &str) -> String { v.records().accounts.iter().find(|a| a.name == account).map_or(account.to_string(), |a| a.provider.clone()) }
+
+/// An account's month, estimated: its machines at this month's pace so far, and its plan's own fee when said.
+fn bill_line(v: &PlaneView, account: &str) -> String {
+    let plan = v.routing().account_plan.get(account).cloned();
+    let b = superci_core::catalog::month_bill(&provider_word(v, account), plan.as_deref(), v.spend_account(account), now_ms());
+    match (b.fee, plan) {
+        (Some((name, fee)), _) => format!("This month, estimated: ${:.2} (machines ${:.2} at this pace, {name} plan ${fee:.2}).", b.usd, b.machines_usd),
+        (None, Some(p)) => format!("This month, estimated: ${:.2} for machines at this pace ({p} has no fee of its own).", b.machines_usd),
+        (None, None) => format!("This month, estimated: ${:.2} for machines at this pace (no plan said: `--plan=ID` adds its fee).", b.machines_usd),
+    }
+}
+
 fn month_line(whose: &str, spent: f64, cap: Option<f64>) -> String {
     match cap { Some(cap) => format!("{whose} spent ${spent:.2} on machines this month, of {} allowed.", superci_core::plane::dollars(cap)), None => format!("{whose} spent ${spent:.2} on machines this month; no limit is set.") }
 }
@@ -1788,6 +2108,11 @@ fn status_lines(v: &Value) -> Vec<String> {
     out.push(format!("Jobs can run  {}", if p["ready"] == true { "yes" } else { "not yet: it needs repositories (`superci connections create github OWNER`) and a runner provider (`superci runners create aws`)" }));
     let st = &v["status"];
     if st.is_null() { out.push("Its jobs could not be read just now (it did not answer with this machine's key yet). Try again in a moment.".into()); return out }
+    // (A public repository allowed whose organization's runner group refuses public repositories: its jobs would wait.)
+    for b in st["public_blocked"].as_array().into_iter().flatten() {
+        let repos: Vec<&str> = b["repos"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
+        out.push(format!("Public jobs   would wait: {}'s runner group does not allow public repositories ({}); allow them at {}", s(&b["owner"]), repos.join(", "), s(&b["page"])));
+    }
     let jobs = st["jobs"].as_array().cloned().unwrap_or_default();
     let count = |states: &[&str]| jobs.iter().filter(|j| states.contains(&j["state"].as_str().unwrap_or_default())).count();
     out.push(format!("Jobs          {} listed · {} running · {} starting · {} waiting", jobs.len(), count(&["running"]), count(&["launching", "launched"]), count(&["waiting"])));
@@ -1941,32 +2266,225 @@ fn job_line(j: &Value) -> String {
     format!("{:<12} {:<9} {} · {}{}", j["id"].as_u64().unwrap_or_default(), s("status"), title, sub, if tail.is_empty() { String::new() } else { format!("  ({})", tail.join(" · ")) })
 }
 
-fn machine_words(m: &Value) -> String {
+/// The CI's queues (the default one first) and the default's name, as the control plane says them (one that did not
+/// answer: said so).
+/// (Said: the default queue's runners as its jobs are placed, the order with what was connected since after it, as
+/// Routing lists them. A change writes back `queues_kept`: the control plane keeps the default queue's runners itself.)
+fn queues_of(v: &PlaneView) -> (Vec<superci_core::plane::Queue>, String) {
+    let (mut queues, default) = queues_kept(v);
+    let order: Vec<String> = v.order().into_iter().filter(|p| !p.off).map(|p| p.cloud).collect();
+    queues.iter_mut().filter(|q| q.name == default).for_each(|q| q.order = order.clone());
+    (queues, default)
+}
+
+/// The queues as the control plane keeps them, for a change to write back.
+fn queues_kept(v: &PlaneView) -> (Vec<superci_core::plane::Queue>, String) { crate::view::queues_in(&v.status.clone().unwrap_or_default(), &v.machine()) }
+
+/// The queue `--queue=NAME` names for a new runner to join, at its end, instead of the default one: none for the default
+/// (every new runner joins its order), or why there is none to join.
+fn queue_to_join(queues: Vec<superci_core::plane::Queue>, default: &str, name: &str) -> std::result::Result<Option<superci_core::plane::Queue>, String> {
+    let q = queues.into_iter().find(|x| x.name == name).ok_or_else(|| format!("{name} is no queue of this CI: make it first (`superci queues create {name}`)."))?;
+    Ok((q.name != default).then_some(q))
+}
+
+/// A queue with a runner at its end (where it is not already).
+fn joined(mut q: superci_core::plane::Queue, word: &str) -> superci_core::plane::Queue {
+    if !q.order.iter().any(|w| w == word) { q.order.push(word.to_string()) }
+    q
+}
+
+/// A queue changed by the flags given (each as `superci help queues` says; `none` clears one).
+fn queue_given(args: &Args, mut q: superci_core::plane::Queue) -> Result<superci_core::plane::Queue> {
+    let list = |v: &str| -> Vec<String> { if v == "none" { vec![] } else { v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() } };
+    let number = |flag: &str, now: Option<u32>| -> Result<Option<u32>> {
+        match args.get(flag) { None => Ok(now), Some("none") => Ok(None), Some(v) => v.parse::<u32>().ok().filter(|n| *n > 0).map(Some).ok_or_else(|| Fail::Usage(format!("--{flag} is a whole number above 0, or none."))) }
+    };
+    let money = |flag: &str, now: Option<f64>| -> Result<Option<f64>> { let v = given_dollars(args, flag, now)?; Ok(v.parse::<f64>().ok()) };
+    // (Its runners and its machine are the runners' and the machine's, by --queue: said where, never taken here.)
+    if args.has("rows") { return usage(format!("A queue's runners are set with `superci runners order aws aws-on-demand --queue={}`.", q.name)) }
+    if let Some(key) = superci_core::spec::KEYS.iter().find(|k| **k != "queue" && args.has(k)) { return usage(format!("A queue's machine is set with `superci machine update --{key}=… --queue={}`.", q.name)) }
+    (q.max_cpu, q.max_minutes, q.max_jobs) = (number("max-cpu", q.max_cpu)?, number("max-minutes", q.max_minutes)?, number("max-jobs", q.max_jobs)?);
+    (q.monthly_usd, q.daily_usd) = (money("monthly-usd", q.monthly_usd)?, money("daily-usd", q.daily_usd)?);
+    if let Some(v) = args.get("pins") { q.pins = list(v) }
+    for (flag, field) in [("repos", &mut q.allow.repos), ("branches", &mut q.allow.branches), ("tags", &mut q.allow.tags), ("events", &mut q.allow.events), ("workflows", &mut q.allow.workflows)] {
+        if let Some(v) = args.get(flag) { *field = list(v) }
+    }
+    match args.get("forks") { None => {} Some("allow") => q.allow.forks = true, Some("refuse") => q.allow.forks = false, Some(_) => return usage("--forks is allow or refuse.") }
+    match args.get("placement") { None => {} Some("order") => q.placement = None, Some("auto") => q.placement = Some("auto".into()), Some(_) => return usage("--placement is order or auto.") }
+    // (Nothing for a minute: the cheapest, whatever the wait.)
+    match args.get("minute-usd") { None => {} Some("none") => q.minute_usd = None, Some(v) => match v.parse::<f64>() { Ok(n) if n >= 0.0 && n.is_finite() => q.minute_usd = Some(n), _ => return usage("--minute-usd is dollars a minute of waiting is worth (0.05; 0 for the cheapest), or none.") } }
+    Ok(q)
+}
+
+/// A queue in one line: its name (the default marked), its rows, what runs and waits now, its machine.
+fn queue_line(q: &superci_core::plane::Queue, default: &str, status: &Value) -> String {
+    let rows = if q.order.is_empty() { "no runners yet".to_string() } else { q.order.join(" → ") };
+    let now = queue_now(&q.name, status);
+    format!("{:<16} {}{}{}{}  ({})", q.name, rows, if q.name == default { "  · default" } else { "" }, if q.auto().is_some() { "  · auto" } else { "" }, if now.is_empty() { String::new() } else { format!("  · {now}") }, machine_words(&json!(q.machine)))
+}
+
+/// A queue's jobs running and waiting now, as words (empty: none).
+pub fn queue_now(name: &str, status: &Value) -> String {
+    let n = |k: &str| status["queue_jobs"][name][k].as_u64().unwrap_or(0);
+    [(n("running"), "running"), (n("waiting"), "waiting")].iter().filter(|(c, _)| *c > 0).map(|(c, w)| format!("{c} {w}")).collect::<Vec<_>>().join(", ")
+}
+
+/// What Auto would have done with a queue's jobs this month, where it is not on (the status's `auto_would`), in a line.
+pub fn auto_would_said(status: &Value, queue: &str) -> Option<String> {
+    let w = &status["auto_would"][queue];
+    let jobs = w["jobs"].as_u64().filter(|n| *n > 0)?;
+    let (moved, usd, minutes) = (w["moved"].as_u64().unwrap_or(0), w["usd"].as_f64().unwrap_or(0.0), w["minutes"].as_f64().unwrap_or(0.0));
+    if moved == 0 { return Some(format!("With Auto this month: the same rows for its {jobs} jobs weighed.")) }
+    let less = |v: f64, unit: &dyn Fn(f64) -> String| if v >= 0.0 { format!("{} less", unit(v)) } else { format!("{} more", unit(-v)) };
+    Some(format!("With Auto this month: {moved} of its {jobs} jobs weighed on other rows, {} and {}.", less(usd, &|u| format!("${u:.2}")), less(minutes, &|m| format!("{m:.0} minutes"))))
+}
+
+/// Where a queue's runners (`order`) have runner services: that they take its jobs only through a route job, which
+/// lists each job with `job_label`.
+fn route_line(status: &Value, order: &[String], job_label: &str) -> Option<String> {
+    let xs = crate::view::route_services(status, order);
+    if xs.is_empty() { return None }
+    let names = crate::view::names_said(&xs.iter().map(|x| x.name).collect::<Vec<_>>());
+    Some(format!("{names} {} its jobs only through a route job: a job `superci:` with `uses: {}` and a line per job in `with: {{ jobs: … }}` (`build: {job_label}`), each job's `runs-on` read from it (`superci help workflows`).", if xs.len() == 1 { "takes" } else { "take" }, superci_core::route::USES))
+}
+
+/// How a workflow names `job_label` for a queue whose runners are `order`: in `runs-on`; or, where they include a
+/// runner service, which takes jobs only through a route job, in that route job (never offered in `runs-on` then).
+fn label_named(status: &Value, order: &[String], job_label: &str) -> String {
+    if crate::view::route_services(status, order).is_empty() { format!("`runs-on: {job_label}`") } else { format!("`{job_label}` in a route job") }
+}
+
+/// A queue as `superci queues retrieve` says it (`label`: the CI's).
+fn queue_lines(q: &superci_core::plane::Queue, default: &str, status: &Value, label: &str) -> Vec<String> {
+    let routed = !crate::view::route_services(status, &q.order).is_empty();
+    let (put, after) = if routed { ("", " in a route job") } else { ("runs-on: ", "") };
+    let mut said = vec![format!("{}{}: `{put}{label}/queue={}`{}{after}.", q.name, if q.name == default { " (the default)" } else { "" }, q.name, if q.name == default { format!(" or `{put}{label}`") } else { String::new() })];
+    if !q.was.is_empty() { said.push(format!("Formerly {}: a label naming one fails, saying its name now.", q.was.join(", "))) }
+    let now = queue_now(&q.name, status);
+    if !now.is_empty() { said.push(format!("Now: {now}.")) }
+    said.push(format!("Runners, in order: {}.", if q.order.is_empty() { format!("none yet (its jobs fail until one is added: `superci runners order aws --queue={}`)", q.name) } else { q.order.join(", ") }));
+    said.extend(route_line(status, &q.order, &if q.name == default { label.to_string() } else { format!("{label}/queue={}", q.name) }));
+    said.push(format!("Machine: {}.", machine_words(&json!(q.machine))));
+    let n = |v: Option<u32>, unit: &str| v.map(|n| format!("{n} {unit}")).unwrap_or_else(|| "the CI's".into());
+    let usd = |v: Option<f64>| v.map(superci_core::plane::dollars).unwrap_or_else(|| "no limit".into());
+    said.push(format!("Largest machine: {}; longest job: {}; jobs at once: {}.", n(q.max_cpu, "CPUs"), n(q.max_minutes, "minutes"), q.max_jobs.map(|n| n.to_string()).unwrap_or_else(|| "no limit".into())));
+    let spent = |key: &str| status[key][&q.name].as_f64().unwrap_or(0.0);
+    said.push(format!("Spend: {} a month (${:.2} so far), {} a day (${:.2} today).", usd(q.monthly_usd), spent("queue_spend"), usd(q.daily_usd), spent("queue_spend_today")));
+    let a = &q.allow;
+    let who: Vec<String> = [("repositories", &a.repos), ("branches", &a.branches), ("tags", &a.tags), ("events", &a.events), ("workflows", &a.workflows)].iter().filter(|(_, l)| !l.is_empty()).map(|(what, l)| format!("{what} {}", l.join(", "))).collect();
+    said.push(match q.auto() {
+        Some(m) => format!("Placement: auto, where a job would come to least in money and minutes, a minute at {}.", superci_core::plane::dollars(m)),
+        None => "Placement: the order, the first runner with room.".into(),
+    });
+    if q.auto().is_none() { said.extend(auto_would_said(status, &q.name)) }
+    if !q.pins.is_empty() { said.push(format!("Pinned here, and run nowhere else: {}.", q.pins.join(", "))) }
+    said.push(format!("Who may use it: {}; forks' pull requests {}.", if who.is_empty() { "any run this CI takes".to_string() } else { who.join("; ") }, if a.forks { "allowed" } else { "refused" }));
+    said
+}
+
+pub fn machine_words(m: &Value) -> String {
     let machine: superci_core::spec::Spec = serde_json::from_value(m.clone()).unwrap_or_default();
     // (As a label would say it, for what a command can copy; and in words.)
     let said = machine.describe();
     if machine.pairs().is_empty() { "each provider's standard machine (Linux, x64)".into() } else { format!("{said} ({})", machine.label("").trim_start_matches('/').replace('/', ", ")) }
 }
 
-fn runners_of(d: &mut Dashboard) -> Result<Done> {
-    let view = view(d)?;
+fn runners_of(d: &mut Dashboard) -> Result<Done> { Ok(runners_said(&view(d)?)) }
+
+/// A runner in a line, as `runners list` says it: where it starts machines, its jobs at once, its monthly limit.
+fn pool_line(p: &Value) -> String {
+    [p["regions"].as_array().map(|r| format!("in {}", r.iter().filter_map(|r| r.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default(),
+        p["jobs_at_once"].as_u64().map(|n| format!("up to {n} jobs at once")).unwrap_or_else(|| if p["provider"] == superci_core::hosts::PROVIDER { "jobs at once: as many as its computers have room for" } else { "jobs at once: as many as its account allows" }.into()), p["monthly_usd"].as_f64().map(|n| format!("up to ${n} a month")).unwrap_or_default()]
+        .into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("  ")
+}
+
+fn runners_said(view: &PlaneView) -> Done {
     let st = view.status.clone().unwrap_or_default();
     let pools = view.order();
-    let order: Vec<Value> = pools.iter().map(|p| json!({ "cloud": p.cloud, "taken_out": p.off, "max_jobs": p.max_jobs, "jobs_at_once": p.max_jobs.unwrap_or_else(|| superci_core::plane::jobs_at_once(view.records().provider_of(&p.cloud))), "monthly_usd": p.monthly_usd,
+    let order: Vec<Value> = pools.iter().map(|p| json!({ "cloud": p.cloud, "provider": view.records().provider_of(&p.cloud), "taken_out": p.off, "max_jobs": p.max_jobs, "jobs_at_once": p.max_jobs.or_else(|| view.default_jobs_at_once(view.records().provider_of(&p.cloud))), "monthly_usd": p.monthly_usd,
         "regions": if view.records().provider_of(&p.cloud) == "aws" { json!(view.pool_regions(p)) } else { Value::Null },
         "running": st["active"][&p.cloud].as_u64().unwrap_or(0), "spent_usd": st["spend"][&p.cloud].as_f64().unwrap_or(0.0) })).collect();
-    let line = |p: &Value| [p["regions"].as_array().map(|r| format!("in {}", r.iter().filter_map(|r| r.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default(),
-        p["jobs_at_once"].as_u64().map(|n| format!("up to {n} jobs at once")).unwrap_or_default(), p["monthly_usd"].as_f64().map(|n| format!("up to ${n} a month")).unwrap_or_default()]
-        .into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("  ");
-    let mut said: Vec<String> = order.iter().filter(|p| p["taken_out"] != true).enumerate().map(|(i, p)| format!("{}. {:<14} {}", i + 1, p["cloud"].as_str().unwrap_or_default(), line(p)).trim_end().to_string()).collect();
-    let out: Vec<&str> = order.iter().filter(|p| p["taken_out"] == true).filter_map(|p| p["cloud"].as_str()).collect();
-    if !out.is_empty() { said.push(format!("Taken out of the order: {} (`superci runners order` with it named puts it back).", out.join(", "))) }
+    let mut said: Vec<String> = order.iter().filter(|p| p["taken_out"] != true).enumerate().map(|(i, p)| format!("{}. {:<14} {}", i + 1, p["cloud"].as_str().unwrap_or_default(), pool_line(p)).trim_end().to_string()).collect();
+    // (Not in the default queue: in the other queues that have it, or in none.)
+    let (queues, default) = queues_of(view);
+    let out: Vec<String> = order.iter().filter(|p| p["taken_out"] == true).filter_map(|p| p["cloud"].as_str()).map(|w| held_by(w, &queues, &default)).collect();
+    if !out.is_empty() { said.push(format!("Not in the default queue, {default}: {} (`superci runners order` with one named puts it there).", out.join(", "))) }
     if said.is_empty() { said.push("No runner provider yet: `superci runners create aws` (or cloudflare, modal, or gcp).".into()) }
     if let Some(line) = preempted_words(&st) { said.push(format!("Preempted: {line}.")) }
+    said.extend(free_minutes_words(&st));
     let machine = serde_json::to_value(view.machine()).unwrap_or_default();
     // (By the label workflows name here: the first of the control plane's.)
-    said.push(format!("`runs-on: {}` gets: {}.", view.label(), machine_words(&machine)));
-    Ok(Done { said, data: json!({ "ok": true, "order": order, "machine": machine, "aws_regions": view.aws_regions(), "aws_networks": st["aws_networks"], "cloudflare_location": st["cloudflare_location"], "cloudflare_image": st["cloudflare_image"] }) })
+    let kept: Vec<String> = pools.iter().filter(|p| !p.off).map(|p| p.cloud.clone()).collect();
+    said.push(format!("{} gets: {}.", label_named(&st, &kept, &view.label()), machine_words(&machine)));
+    said.extend(route_line(&st, &kept, &view.label()));
+    Done { said, data: json!({ "ok": true, "order": order, "machine": machine, "aws_regions": view.aws_regions(), "aws_networks": st["aws_networks"], "cloudflare_location": st["cloudflare_location"], "cloudflare_image": st["cloudflare_image"] }) }
+}
+
+/// The queue `--queue=NAME` names, when it is another than the default one (None: the default queue's, as without
+/// it), or why there is none.
+fn queue_named(v: &PlaneView, args: &Args) -> std::result::Result<Option<superci_core::plane::Queue>, String> {
+    let Some(name) = args.get("queue") else { return Ok(None) };
+    let (queues, default) = queues_of(v);
+    queue_to_join(queues, &default, name)
+}
+
+/// A queue's runners in its order, each with its limits, as `runners list` says the default queue's.
+fn queue_runners(v: &PlaneView, q: &superci_core::plane::Queue) -> Done {
+    let mut listed = runners_said(v);
+    let all = listed.data["order"].as_array().cloned().unwrap_or_default();
+    let order: Vec<Value> = q.order.iter().filter_map(|w| all.iter().find(|p| p["cloud"] == w.as_str()).cloned()).collect();
+    let mut said: Vec<String> = order.iter().enumerate().map(|(i, p)| format!("{}. {:<14} {}", i + 1, p["cloud"].as_str().unwrap_or_default(), pool_line(p)).trim_end().to_string()).collect();
+    if said.is_empty() { said.push(format!("No runner in {} yet: `superci runners order aws --queue={}`.", q.name, q.name)) }
+    said.push(format!("{} gets: {}.", label_named(&v.status.clone().unwrap_or_default(), &q.order, &format!("{}/queue={}", v.label(), q.name)), machine_words(&serde_json::to_value(&q.machine).unwrap_or_default())));
+    said.extend(route_line(&v.status.clone().unwrap_or_default(), &q.order, &format!("{}/queue={}", v.label(), q.name)));
+    listed.said = said;
+    listed.data = json!({ "ok": true, "queue": q.name, "order": order, "machine": q.machine });
+    listed
+}
+
+/// A runner the default queue does not have, with the other queues that have it (or none), as `runners list` says it.
+fn held_by(word: &str, queues: &[superci_core::plane::Queue], default: &str) -> String {
+    let r#in: Vec<&str> = queues.iter().filter(|q| q.name != default && q.order.iter().any(|o| o == word)).map(|q| q.name.as_str()).collect();
+    if r#in.is_empty() { format!("{word} (in no queue)") } else { format!("{word} (in {})", r#in.join(", ")) }
+}
+
+/// A queue as a change (to `name`) leaves it, said: the default queue's runners as its jobs are placed (`placed`, see
+/// `queues_of`); another's, or a queue made the default just now, as kept.
+fn as_placed(q: superci_core::plane::Queue, name: &str, default: &str, kept_default: &str, placed: &[superci_core::plane::Queue]) -> superci_core::plane::Queue {
+    match placed.iter().find(|x| x.name == name) {
+        Some(p) if q.name == default && name == kept_default => superci_core::plane::Queue { order: p.order.clone(), ..q },
+        _ => q,
+    }
+}
+
+/// The order with `word` taken out, for a runner made into another queue (`runners create … --queue`): the runners
+/// left in it and those out of it; none where it is not in it, or is the only one there (`true`: the default queue
+/// keeps one runner at least).
+fn taken_out(now: &[superci_core::plane::Pool], word: &str) -> (Option<(Vec<String>, Vec<String>)>, bool) {
+    let alone = !now.iter().any(|p| !p.off && p.cloud != word);
+    if alone || !now.iter().any(|p| p.cloud == word && !p.off) { return (None, alone) }
+    (Some((now.iter().filter(|p| !p.off && p.cloud != word).map(|p| p.cloud.clone()).collect(), now.iter().filter(|p| p.off || p.cloud == word).map(|p| p.cloud.clone()).collect())), false)
+}
+
+/// Each vendor's free minutes for each owner, and what keeps it from taking jobs (its App not installed, its jobs
+/// stalling): the setup check's words.
+pub fn free_minutes_words(st: &Value) -> Vec<String> {
+    let mut said = vec![];
+    for o in st["label_rows"]["owners"].as_array().into_iter().flatten() {
+        for v in o["vendors"].as_array().into_iter().flatten() {
+            let left = match v["left"].as_f64() { Some(l) => format!("{:.0} free minutes left of {}", l.max(0.0), v["free"].as_str().unwrap_or_default()), None => format!("{} (it stops by itself)", v["free"].as_str().unwrap_or_default()) };
+            let mut line = format!("{} for {}: {left}", v["name"].as_str().unwrap_or_default(), o["owner"].as_str().unwrap_or_default());
+            if v["installed"] == false { line.push_str(&format!("; its App is not installed: {}", v["app"].as_str().unwrap_or_default())) }
+            if v["stalled"] == true { line.push_str("; its jobs wait without starting, so it is passed over") }
+            // What it may spend past its free amount, and what it has (free only unless set).
+            let word = v["vendor"].as_str().unwrap_or_default();
+            let pool = st["routing"]["order"].as_array().into_iter().flatten().filter_map(|p| serde_json::from_value::<superci_core::plane::Pool>(p.clone()).ok()).find(|p| p.cloud == word).unwrap_or_else(|| superci_core::plane::Pool::of(word));
+            line.push_str(&match (pool.free_only(), pool.monthly_usd) { (true, _) => "; free only".to_string(), (false, Some(cap)) => format!("; up to {} a month past its free amount", superci_core::plane::dollars(cap)), (false, None) => "; no limit past its free amount".to_string() });
+            if let Some(past) = v["past_usd"].as_f64().filter(|p| *p > 0.0) { line.push_str(&format!(" (≈ ${past:.2} so far)")) }
+            said.push(line);
+        }
+    }
+    said
 }
 
 /// Where jobs come from: the GitHub accounts connected (with where each one's App is installed) and the GitLabs.
@@ -1978,7 +2496,9 @@ fn connections() -> Result<Done> {
         let installed = st["installations"].as_array().into_iter().flatten().filter(|i| i["app"] == a["id"]).map(|i| format!("{} ({} repositories)", i["account"].as_str().unwrap_or_default(), i["repositories"].as_str().unwrap_or("selected"))).collect::<Vec<_>>();
         said.push(format!("github  {}  {}", a["owner"].as_str().unwrap_or_default(), if installed.is_empty() { "its App is not installed yet".to_string() } else { format!("installed on {}", installed.join(", ")) }));
     }
-    said.extend(view.gitlabs().into_iter().map(|g| format!("gitlab  {}{}", g.1, if g.0.is_empty() { String::new() } else { format!("  ({})", g.0) })));
+    let now = crate::dashboard::now_ms();
+    said.extend(view.gitlabs().into_iter().map(|g| format!("gitlab  {}{}{}", g.1, if g.0.is_empty() { String::new() } else { format!("  ({})", g.0) },
+        crate::view::gitlab_token_words(&view.gitlab_token(&g.0), now).map(|(_, w)| format!("  · {w}")).unwrap_or_default())));
     if said.is_empty() { said.push("Nothing is connected: `superci connections create github OWNER`, or `superci connections create gitlab --url=https://gitlab.com` (its token in SUPERCI_GITLAB_TOKEN).".into()) }
     Ok(Done { said, data: json!({ "github": st["apps"], "installations": st["installations"], "gitlab": st["gitlabs"] }) })
 }
@@ -2009,6 +2529,80 @@ fn planes() -> Result<Done> {
 mod tests {
     /// How long ago, at each change of words; tests that failed as expected listed only past 30 (with 30 or fewer, each
     /// is among those that ran, listed there).
+    /// A queue's lines as the CLI says them, what runs and waits in it now among them; the queue a new runner joins.
+    #[test]
+    fn a_queue_is_said_with_what_runs_in_it_and_a_runner_joins_one_at_its_end() {
+        use superci_core::plane::Queue;
+        let status = json!({ "queue_jobs": { "release": { "running": 2, "waiting": 1 }, "standard": { "running": 0, "waiting": 3 } }, "queue_spend": { "release": 1.5 } });
+        let release = Queue { name: "release".into(), order: vec!["aws".into(), "modal".into()], pins: vec!["acme/eu".into()], max_cpu: Some(16), max_minutes: Some(30), monthly_usd: Some(50.0), allow: superci_core::plane::Allow { tags: vec!["v*".into()], ..Default::default() }, ..Default::default() };
+        let empty = Queue { name: "standard".into(), ..Default::default() };
+        assert_eq!((queue_now("release", &status), queue_now("standard", &status), queue_now("nope", &status)), ("2 running, 1 waiting".to_string(), "3 waiting".to_string(), String::new()));
+        assert!(queue_line(&release, "standard", &status).starts_with("release          aws → modal  · 2 running, 1 waiting  ("));
+        assert!(queue_line(&empty, "standard", &json!({})).starts_with("standard         no runners yet  · default  ("));
+        let lines = queue_lines(&release, "standard", &status, "acmeci");
+        assert_eq!(lines[..2], ["release: `runs-on: acmeci/queue=release`.".to_string(), "Now: 2 running, 1 waiting.".into()]);
+        assert!(lines.contains(&"Pinned here, and run nowhere else: acme/eu.".to_string()) && lines.contains(&"Who may use it: tags v*; forks' pull requests refused.".to_string()) && lines.contains(&"Spend: $50 a month ($1.50 so far), no limit a day ($0.00 today).".to_string())
+            && lines.contains(&"Largest machine: 16 CPUs; longest job: 30 minutes; jobs at once: no limit.".to_string()) && lines.contains(&"Placement: the order, the first runner with room.".to_string()), "{lines:?}");
+        // Auto: said in its lines and its line, at a minute's price (unless set, $0.05).
+        let auto = Queue { placement: Some("auto".into()), ..release.clone() };
+        assert!(queue_lines(&auto, "standard", &status, "acmeci").contains(&"Placement: auto, where a job would come to least in money and minutes, a minute at $0.05.".to_string()));
+        assert!(queue_line(&auto, "standard", &status).starts_with("release          aws → modal  · auto  · 2 running"));
+        // What Auto would have done this month, where it is not on.
+        let would = json!({ "auto_would": { "release": { "jobs": 12, "moved": 5, "usd": 0.4, "minutes": -3.2 }, "standard": { "jobs": 2, "moved": 0, "usd": 0.0, "minutes": 0.0 } } });
+        assert!(queue_lines(&release, "standard", &would, "acmeci").contains(&"With Auto this month: 5 of its 12 jobs weighed on other rows, $0.40 less and 3 minutes more.".to_string()));
+        assert_eq!((auto_would_said(&would, "standard").as_deref(), auto_would_said(&would, "nope")), (Some("With Auto this month: the same rows for its 2 jobs weighed."), None));
+        assert_eq!(auto_would_said(&json!({ "auto_would": { "q": { "jobs": 0, "moved": 0 } } }), "q"), None);
+        assert_eq!(auto_would_said(&json!({ "auto_would": { "q": { "jobs": 1, "moved": 1, "usd": -0.01, "minutes": 2.0 } } }), "q").as_deref(), Some("With Auto this month: 1 of its 1 jobs weighed on other rows, $0.01 more and 2 minutes less."));
+        assert!(!queue_lines(&auto, "standard", &would, "acmeci").iter().any(|l| l.starts_with("With Auto")));
+        assert!(queue_lines(&Queue { minute_usd: Some(0.5), ..auto }, "standard", &status, "acmeci").contains(&"Placement: auto, where a job would come to least in money and minutes, a minute at $0.50.".to_string()));
+        assert_eq!(queue_lines(&empty, "standard", &json!({}), "acmeci")[..2], ["standard (the default): `runs-on: acmeci/queue=standard` or `runs-on: acmeci`.".to_string(), "Runners, in order: none yet (its jobs fail until one is added: `superci runners order aws --queue=standard`).".into()]);
+        // Runner services in a queue: they take its jobs only through a route job, said with its label (the
+        // default's, its label alone); one with none says nothing of it.
+        let vendor = Queue { name: "vendor".into(), order: vec!["blacksmith".into(), "aws".into(), "github".into(), "blacksmith".into()], ..Default::default() };
+        let said = queue_lines(&vendor, "standard", &json!({}), "acmeci");
+        assert_eq!(said[0], "vendor: `acmeci/queue=vendor` in a route job.");
+        assert_eq!(said[2], format!("Blacksmith and GitHub take its jobs only through a route job: a job `superci:` with `uses: {}` and a line per job in `with: {{ jobs: … }}` (`build: acmeci/queue=vendor`), each job's `runs-on` read from it (`superci help workflows`).", superci_core::route::USES), "{said:?}");
+        let standard = queue_lines(&Queue { name: "standard".into(), ..vendor.clone() }, "standard", &json!({}), "acmeci");
+        assert!(standard[2].starts_with("Blacksmith and GitHub take") && standard[2].contains("(`build: acmeci`)"), "{standard:?}");
+        assert!(queue_lines(&Queue { order: vec!["github".into()], ..vendor.clone() }, "standard", &json!({}), "acmeci")[2].starts_with("GitHub takes its jobs only through a route job"));
+        assert!(!lines.iter().any(|l| l.contains("route job")));
+        assert_eq!([crate::view::names_said(&[]), crate::view::names_said(&["A", "B", "C"])], ["", "A, B and C"]);
+        // Joining: the default's order takes every new runner (nothing more); another queue, at its end, once.
+        let queues = vec![empty.clone(), release.clone()];
+        // A runner made into another queue is taken out of the order, which is the default queue's: not where it is not
+        // in it, nor where it is the only one there.
+        let pool = |w: &str, off: bool| superci_core::plane::Pool { off, ..superci_core::plane::Pool::of(w) };
+        let now = [pool("aws", false), pool("cloudflare", true), pool("modal", false)];
+        assert_eq!(taken_out(&now, "modal"), (Some((vec!["aws".to_string()], vec!["cloudflare".to_string(), "modal".into()])), false));
+        assert_eq!((taken_out(&now, "cloudflare"), taken_out(&now, "nope")), ((None, false), (None, false)));
+        assert_eq!(taken_out(&[pool("modal", false), pool("cloudflare", true)], "modal"), (None, true));
+        // Said after a change: the default queue's runners as placed (renamed too), another's or one made the default
+        // just now as kept; a runner the default queue lacks, with the others that have it.
+        let q = |name: &str, order: &[&str]| superci_core::plane::Queue { name: name.into(), order: order.iter().map(|w| w.to_string()).collect(), ..Default::default() };
+        let placed = [q("standard", &["aws", "cloudflare"]), q("release", &["modal"])];
+        let order = |x: superci_core::plane::Queue| x.order;
+        assert_eq!(order(as_placed(q("standard", &[]), "standard", "standard", "standard", &placed)), ["aws", "cloudflare"]);
+        assert_eq!(order(as_placed(q("base", &[]), "standard", "base", "standard", &placed)), ["aws", "cloudflare"]);
+        assert_eq!(order(as_placed(q("release", &["cf"]), "release", "release", "standard", &placed)), ["cf"]);
+        assert_eq!(order(as_placed(q("release", &["cf"]), "release", "standard", "standard", &placed)), ["cf"]);
+        assert_eq!(order(as_placed(q("gone", &["cf"]), "gone", "gone", "gone", &placed)), ["cf"]);
+        assert_eq!(["aws", "cloudflare", "modal"].map(|w| held_by(w, &placed, "standard")), ["aws (in no queue)", "cloudflare (in no queue)", "modal (in release)"]);
+        assert_eq!(queue_to_join(queues.clone(), "standard", "standard"), Ok(None));
+        assert_eq!(queue_to_join(queues.clone(), "standard", "nope").unwrap_err(), "nope is no queue of this CI: make it first (`superci queues create nope`).");
+        let joins = queue_to_join(queues, "standard", "release").unwrap().unwrap();
+        assert_eq!((joined(joins.clone(), "cloudflare").order, joined(joins, "aws").order), (vec!["aws".to_string(), "modal".into(), "cloudflare".into()], vec!["aws".to_string(), "modal".into()]));
+        // A control plane that does not know queues: standard alone, as it runs every job: the order's runners (not
+        // those taken out), the machine as its machine, the CI's largest machine, any run.
+        let machine = superci_core::spec::Spec { cpu: Some(8), ..Default::default() };
+        let (old, default) = crate::view::queues_in(&json!({ "routing": { "order": [{ "cloud": "aws" }, { "cloud": "modal", "off": true }, { "cloud": "cloudflare" }], "max_cpu": 16 } }), &machine);
+        assert_eq!((old.len(), old[0].name.as_str(), old[0].machine.cpu, default.as_str()), (1, "standard", Some(8), "standard"));
+        assert_eq!((old[0].order.clone(), old[0].max_cpu, old[0].allow.forks), (vec!["aws".to_string(), "cloudflare".into()], Some(16), true));
+        let (bare, _) = crate::view::queues_in(&json!({}), &machine);
+        assert_eq!((bare[0].order.len(), bare[0].allow.forks), (0, true));
+        let (kept, default) = crate::view::queues_in(&json!({ "queues": [{ "name": "a" }, { "name": "b" }], "routing": { "default_queue": "b" } }), &machine);
+        assert_eq!((kept.len(), default.as_str()), (2, "b"));
+    }
+
     #[test]
     fn how_long_ago_and_tests_that_failed_as_expected_are_said_at_their_edges() {
         let now = 10_000_000_000u64;
@@ -2113,11 +2707,11 @@ mod tests {
             && !help("runs").contains("its machine's type") && !help("machines").contains("--filter takes"));
         // Every command `run` and `in_browser` know is in some resource's lines.
         for command in ["superci dashboard", "superci login", "superci logout", "superci status", "superci jobs list", "superci jobs retrieve ID", "superci runs list", "superci runs retrieve ID", "superci keys list", "superci keys create NAME", "superci keys delete NAME",
-            "superci runners list", "superci runners create", "superci runners update CLOUD", "superci runners order", "superci runners delete CLOUD", "superci labels list", "superci labels create NAME", "superci labels delete NAME", "superci machine retrieve", "superci machine update", "superci limits retrieve", "superci limits update",
+            "superci queues list", "superci queues retrieve NAME", "superci queues create NAME", "superci queues update NAME", "superci queues delete NAME --confirm", "superci runners list", "superci runners create", "superci runners update CLOUD", "superci runners order", "superci runners delete CLOUD", "superci labels list", "superci labels create NAME", "superci labels delete NAME", "superci machine retrieve", "superci machine update", "superci limits retrieve", "superci limits update",
             "superci planes list", "superci planes create", "superci planes update", "superci planes move ID", "superci planes allow", "superci planes delete ID", "superci leave --confirm", "superci connections list", "superci connections create github OWNER", 
             "superci deliveries list", "superci deliveries retrieve ID", "superci connections create gitlab", "superci connections delete github OWNER", "superci connections delete gitlab", "superci projects list", "superci projects update", "superci public_repos list", "superci public_repos create", "superci public_repos delete",
             "superci runner_images list", "superci runner_images create NAME", "superci runner_images update NAME", "superci runner_images delete NAME", "superci accounts list", "superci accounts retrieve aws", "superci deliveries list", "superci projects update PROJECT_ID",
-            "superci workspaces list", "superci workspaces create NAME", "superci workspaces update ID --id=NEW", "superci workspaces delete ID --confirm"] {
+            "superci workspaces list", "superci workspaces create NAME", "superci workspaces update ID --id=NEW", "superci workspaces delete ID --confirm", "superci workflows list", "superci workflows update", "superci repositories update"] {
             assert!(all.contains(command), "{command}");
         }
     }
@@ -2143,12 +2737,12 @@ mod tests {
         let run = |line: &str| run(&args(line), &mut |_| {}).map(|d| d.said).unwrap_err();
         let signed_out = Fail::Failed(NOT_SIGNED_IN.into());
         for line in ["status", "jobs list", "jobs retrieve 7", "runs list", "runs retrieve 7", "deliveries list", "deliveries retrieve 7", "keys list", "keys create agent", "keys delete agent", "runners list", "labels list", "labels create acmeci", "name retrieve", "name update AcmeCI", "connections list", "planes list", "public_repos list", "machine retrieve", "machine update --cpu=8",
-            "planes update", "planes create modal", "planes create aws --region=us-east-1", "runners create aws", "runners create gcp --url=https://launcher.example", "runners order aws", "runners update aws --max-jobs=3", "limits retrieve", "limits update --max-cpu=8", "limits update --max-hours 12",
+            "queues list", "queues retrieve standard", "queues create release --branches=main", "queues update release --default", "runners order aws-on-demand --queue=release", "machine update --cpu=8 --queue=release", "planes update", "planes create modal", "planes create aws --region=us-east-1", "runners create aws", "runners create gcp --url=https://launcher.example", "runners order aws", "runners update aws --max-jobs=3", "limits retrieve", "limits update --max-cpu=8", "limits update --max-hours 12",
             "public_repos create acme/site", "public_repos delete acme/site", "projects list", "projects update 7 --enabled=true", "projects update --all --enabled=true", "planes allow", "planes move abcdef123456",
             "planes update --dry-run", "runners create cloudflare --dry-run", "runner_images list", "runner_images create rust-ci --reference=ghcr.io/acme/ci:1", "runner_images update rust-ci --reference=ghcr.io/acme/ci:2", "runner_images update rust-ci --modal-secret=", "runner_images delete rust-ci"] {
             assert_eq!(run(line), signed_out, "{line}");
         }
-        for line in ["planes delete abcdef123456", "leave", "runners delete aws", "runners delete gcp", "labels delete superci", "connections delete github acme", "connections delete gitlab"] {
+        for line in ["queues delete release", "planes delete abcdef123456", "leave", "runners delete aws", "runners delete gcp", "labels delete superci", "connections delete github acme", "connections delete gitlab"] {
             assert!(matches!(run(line), Fail::Unconfirmed(e) if e.starts_with("This would ") && e.ends_with("Add --confirm to do it, or --dry-run to check it first.")), "{line}");
             assert_eq!(run(&format!("{line} --confirm")), signed_out, "{line}");
             assert_eq!(run(&format!("{line} --dry-run")), signed_out, "{line}: a dry run checks the sign-in too");

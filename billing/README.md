@@ -14,7 +14,7 @@ charges are outside the run allocations.
 ## Configuration
 
 Use dedicated Lambda functions and a private, encrypted, versioned S3 bucket.
-The collector's source access is DynamoDB Query on the job partition and AWS
+The collector's source access is DynamoDB Query on the job partitions and AWS
 Cost Explorer reads. Its writes are confined to its billing bucket. A separate
 issuer reads the GitHub App private key from SSM and returns read-only
 installation tokens scoped to one allowlisted repository. Neither function
@@ -45,6 +45,29 @@ and writes its settings locally. To build the token issuer, supply
 dependencies built for the Lambda architecture/runtime. The `policies`
 function builds policy templates given your existing resource names.
 Packaging makes no AWS changes.
+
+## AWS control plane upgrade to v0.26.0
+
+1. On the collector role, allow `dynamodb:Query` on the existing table for
+   exactly the partition keys in `deploy.policies`. They include `job` and
+   `job.0` through `job.15`. The collector needs no table scan or write access.
+2. Deploy the collector before upgrading the controller. Preserve the repository
+   allowlist, GitHub activity scope, verified CPU evidence and billing filters.
+   Run a collection and check that `collection.ddb_rows_by_partition` has 17
+   entries. Empty shards are expected on the old controller. A failed query
+   leaves the previous worker cache and published snapshot in place.
+3. After the controller upgrade, verify that shard counts grow, that a new AWS
+   job matches its GitHub runner and that daily totals include all unassigned
+   charges. Raw row counts can include two copies while jobs move. The collector
+   reads the old partition first, then each shard, and keeps the current copy
+   by GitHub job ID. All reads share one capacity budget. Reads use eventual
+   consistency, so check the next refresh for recently moved records.
+
+Keep the default SuperCI runner name and default AWS account when using this
+collector. It matches `superci-<plane>-<job>` and runner replacement suffixes.
+Before renaming the CI or adding another AWS account, verify the runner name
+and account mapping separately. After the first sharded write, a rollback
+requires a controller and collector that both read the new partitions.
 
 ## Closed-run recovery and machine-size evidence
 

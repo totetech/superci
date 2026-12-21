@@ -33,13 +33,7 @@ warnings.showwarning = hear
 
 TRUST = json.loads(base64.b64decode("__TRUST__"))  # {"issuer", "subject", "keys": {"keys": [...]}}
 
-def runner_command(jit, fail=None):
-    """GitHub's runner for one job; a failing runner (`fail`: base64 of why) gets a job-started hook that says why and
-    fails the job before any step (both are base64, so safe on the command line)."""
-    if not fail:
-        return ["/home/runner/run.sh", "--jitconfig", jit]
-    return ["bash", "-c", f"printf '#!/bin/bash\\necho {fail} | base64 -d\\nexit 1\\n' > /tmp/superci-fail.sh && chmod 755 /tmp/superci-fail.sh"
-            f" && ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-fail.sh exec /home/runner/run.sh --jitconfig {jit}"]
+# __RUNNER_COMMAND__
 
 NAME = "__NAME__"
 
@@ -95,14 +89,21 @@ def function_name(reference=None, secret=None):
     return "run_" + hashlib.sha256(f"{reference}\n{secret or ''}".encode()).hexdigest()[:12]
 
 
-async def start_function(jobs, q, cpu, ram_gb, max_minutes, gpu):
+def cores_of(body):
+    # The cores the control plane sends; a control plane before 0.26.0 sends none, only CPUs as GitHub counts them
+    # (vCPUs), which it then took as Modal's cores of two each: so a launcher made by a newer CLI starts its jobs as
+    # that control plane always did, until it is updated.
+    return float(body["cores"]) if body.get("cores") else float(body.get("cpu") or 2) / 2
+
+
+async def start_function(jobs, q, cores, ram_gb, max_minutes, gpu):
     """A job's runner as a preemptible Function call of the app `jobs`, told the link it says a preemption with; its
     call's id (`fc-…`). A Function not deployed (Function mode set, or an image changed, and not deployed since) is
     said, as Modal refusing it."""
     name = function_name(q.get("image"), q.get("image_secret"))
     try:
-        f = modal.Function.from_name(jobs, name).with_options(cpu=(cpu / 2,) * 2, memory=(ram_gb * 1024,) * 2, timeout=max_minutes * 60, gpu=gpu)
-        call = await f.spawn.aio(q["jit"], q.get("fail"), q.get("notice"))
+        f = modal.Function.from_name(jobs, name).with_options(cpu=(cores,) * 2, memory=(ram_gb * 1024,) * 2, timeout=max_minutes * 60, gpu=gpu)
+        call = await f.spawn.aio(q["jit"], q.get("fail"), q.get("notice"), *([q["check"]] if q.get("check") else []))
     except modal.exception.NotFoundError as e:
         return None, (f"Modal refused: no Function {name} in the app {jobs} (Function mode deploys one per image: "
                       f"`superci runners create modal`, or `modal --account=WORKSPACE`, deploys them again). Modal: {e}")
@@ -177,18 +178,19 @@ def web():
         if "jit" not in body:  # GitLab's jobs run in Docker, which Modal's sandboxes do not have
             raise HTTPException(status_code=400, detail="Modal runs no Docker for GitLab jobs")
         if body.get("function"):
-            id, error = await start_function(FUNCTIONS, body, float(body.get("cpu") or 2), int(body.get("ram_gb") or 8), int(body.get("max_minutes", 70)), body.get("gpu"))
+            id, error = await start_function(FUNCTIONS, body, cores_of(body), int(body.get("ram_gb") or 8), int(body.get("max_minutes", 70)), body.get("gpu"))
             if error:
                 raise HTTPException(status_code=400, detail=error)
             # (A launcher from before Function mode says back a sandbox: the control plane stops it, see `kind`.)
             return {"id": id, "kind": "function", "image": body.get("image")}
         try:
             sandbox = await modal.Sandbox.create.aio(
-                *runner_command(body["jit"], body.get("fail")),
+                *runner_command(body["jit"], body.get("fail"), body.get("check"), body),
                 app=app, image=job_image(body.get("image"), body.get("image_secret")), workdir="/home/runner",
-                # CPUs as GitHub counts them (vCPUs); Modal's are physical cores of two each. Held to what it asks for, so
-                # it is billed exactly that (Modal bills the higher of reserved and used).
-                cpu=(float(body.get("cpu") or 2) / 2,) * 2, memory=(int(body.get("ram_gb") or 8) * 1024,) * 2, timeout=int(body.get("max_minutes", 70)) * 60,
+                # The cores the control plane sends: as many as the CPUs the job asks for, as a job sees them (one a
+                # core, see providers/modal). Held to what it asks for, so it is billed exactly that (Modal bills the
+                # higher of reserved and used).
+                cpu=(cores_of(body),) * 2, memory=(int(body.get("ram_gb") or 8) * 1024,) * 2, timeout=int(body.get("max_minutes", 70)) * 60,
                 gpu=body.get("gpu"),  # one of Modal's ("T4", "L4", …), or none
             )
         except modal.exception.InvalidError as e:

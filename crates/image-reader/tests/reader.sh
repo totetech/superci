@@ -8,8 +8,11 @@ cd /srv && cp -r /t/out /srv/out
 cp -r /srv/out/$PIN /srv/bad && mkdir -p /srv/badroot && mv /srv/bad /srv/badroot/$PIN && printf 'XXXX' | dd of=/srv/badroot/$PIN/p/000020 bs=1 seek=100 conv=notrunc 2>/dev/null
 mkdir -p /srv/otherroot && cp -r /srv/out/$PIN /srv/otherroot/$PIN && sed -i 's/"piece":1048576/"piece":1048576 /' /srv/otherroot/$PIN/index.json
 mkdir -p /srv/hotroot && cp -r /srv/out/$PIN /srv/hotroot/$PIN && echo '[5,6,7]' > /srv/hotroot/$PIN/hot.json
+# (A server started in the background: waited for until it answers, ten seconds at most, never a fixed sleep: a busy
+# machine starts Python slower than that.)
+listening() { for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return; sleep 0.1; done; }
 (cd /srv && python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &)
-sleep 1
+listening 8000
 pass=0; fail=0
 ok() { if [ "$2" = "$3" ]; then echo "ok   $1 (${SECONDS} s)"; pass=$((pass+1)); else echo "FAIL $1 (${SECONDS} s): got '$2', expected '$3'"; fail=$((fail+1)); fi; }
 start_at() { # address, cache name, extra args
@@ -41,6 +44,8 @@ ok "each piece checked" "$(grep -c 'each checked' /mnt/a/log)" 1
 # (The hot list's pieces that reads have not asked for already: some, or none left.)
 ok "hot list used" "$(grep -cE 'hot: [0-3] pieces' /mnt/a/log)" 1
 ok "nothing failed" "$(stat_of a failed)" 0
+# (Its folder shows the image alone: any other name is not there.)
+ok "no other file is there" "$( [ -e /mnt/a/file/nothing-else ] && echo there || echo not)" not
 
 # 2. A changed piece: only what lies in it fails to read; the rest reads; nothing wrong is ever handed out.
 start badroot b
@@ -48,7 +53,9 @@ bad=$(sums b)
 ok "a file in the changed piece is refused" "$(echo "$bad" | grep -c 'Input/output error')" 1
 ok "other files still read" "$(echo "$bad" | grep -v 'error' | grep -c -F -f <(grep -v big.bin /t/expected.txt | cut -d' ' -f1))" 9
 ok "the changed piece is said" "$(grep -c 'piece 20: not what the index says' /mnt/b/log | sed 's/[1-9][0-9]*/some/')" some
-ok "counted as failed" "$( [ "$(stat_of b failed)" -ge 1 ] && echo yes)" yes
+# (Written within a second or so of the failure; a busy machine may take longer: asked for up to ten seconds.)
+counted=no; for i in $(seq 1 8); do [ "$(stat_of b failed)" -ge 1 ] 2>/dev/null && { counted=yes; break; }; done
+ok "counted as failed" "$counted" yes
 
 # 3. Another index than the address names: the reader stops.
 mkdir -p /mnt/c/file /mnt/c/cache
@@ -150,7 +157,7 @@ class Slow(http.server.SimpleHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', 8002), functools.partial(Slow, directory='/srv')).serve_forever()
 PY
 (python3 /srv/slow.py >/dev/null 2>&1 &)
-sleep 1
+listening 8002
 start_at "http://127.0.0.1:8002/out/$PIN" o --parallel 1 --ahead 4
 ok "one slow fetcher: files read" "$(sums o | sha256sum)" "$(cat /t/expected.txt | sha256sum)"
 
@@ -171,7 +178,7 @@ class Cut(http.server.SimpleHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', 8003), functools.partial(Cut, directory='/srv')).serve_forever()
 PY
 (python3 /srv/cut.py >/dev/null 2>&1 &)
-sleep 1
+listening 8003
 start_at http://127.0.0.1:8003/cutroot q
 sums q > /dev/null
 ok "a piece the address has not is said" "$(grep -c '^piece 5: ' /mnt/q/log | sed 's/[1-9][0-9]*/some/')" some
@@ -180,5 +187,39 @@ ok "a hot list cut short is not used" "$(grep -c 'hot:' /mnt/q/log)" 0
 finish q > /dev/null
 ok "an index cut short stops it" "$(stops http://127.0.0.1:8003/cutindex /mnt/c/file /mnt/c/cache | grep -c '^1 .*no index.json at the address')" 1
 
+# 15. In a container registry: the address is the index's blob, every other file the blob of its checksum, a token
+# taken where the registry's refusal says and taken again when it ends (each good for 30 requests here), the redirect
+# followed without the token. A registry that does not say where a token is had, and an index it has not: it stops.
+(cd /srv && python3 /t/registry.py 8004 /srv/out/$PIN 30 >/dev/null 2>&1 &)
+listening 8004
+INDEX=$(sha256sum /srv/out/$PIN/index.json | cut -d' ' -f1)
+start_at "http://127.0.0.1:8004/v2/r/blobs/sha256:$INDEX" r
+ok "from a registry: files read as packed" "$(sums r | sha256sum)" "$(cat /t/expected.txt | sha256sum)"
+ok "from a registry: each piece checked" "$(grep -c 'each checked' /mnt/r/log)" 1
+ok "from a registry: the hot list found by its checksum" "$(grep -cE 'hot: [0-3] pieces' /mnt/r/log)" 1
+ok "from a registry: a token taken again when it ended" "$( [ "$(cat /srv/tokens.txt)" -ge 2 ] && echo yes)" yes
+ok "from a registry: nothing failed" "$(stat_of r failed)" 0
+finish r > /dev/null
+ok "a registry that does not say where a token is had stops it" "$(stops "http://127.0.0.1:8004/v2/norealm/blobs/sha256:$INDEX" /mnt/c/file /mnt/c/cache | grep -c '^1 .*not told where a token is had')" 1
+ok "an index the registry has not stops it" "$(stops "http://127.0.0.1:8004/v2/r/blobs/sha256:$(printf '0%.0s' $(seq 64))" /mnt/c/file /mnt/c/cache | grep -c '^1 .*404 Not Found')" 1
+# (Each way a token is not had stops it, said; a registry refusing even a fresh one, and a folder refusing, too.)
+for case in "emptyrealm:not told where a token is had" "deadrealm:a token: " "failrealm:a token: 500" "junkrealm:a token: expected" "cutrealm:a token: " "bare:a token: none in the answer" "refuses:refused with a fresh token"; do
+  ok "a registry, ${case#*:}: it stops" "$(stops "http://127.0.0.1:8004/v2/${case%%:*}/blobs/sha256:$INDEX" /mnt/c/file /mnt/c/cache | grep -c "^1 .*${case#*:}")" 1
+done
+ok "a folder that refuses stops it" "$(stops http://127.0.0.1:8004/locked /mnt/c/file /mnt/c/cache | grep -c '^1 .*401')" 1
+# (A hot list the registry has not: the image read as packed without it.)
+start_at "http://127.0.0.1:8004/v2/nohot/blobs/sha256:$INDEX" s
+ok "a hot list the registry has not: files read as packed" "$(sums s | sha256sum)" "$(cat /t/expected.txt | sha256sum)"
+ok "a hot list the registry has not: not used" "$(grep -c 'hot:' /mnt/s/log)" 0
+finish s > /mnt/s/ended
+ok "a hot list the registry has not: unmounted, it ends" "$(cat /mnt/s/ended)" 0
+# (An index that names no hot list, from a registry: none read. nohot's was packed before its hot.json was written.)
+(cd /srv && python3 /t/registry.py 8005 /srv/nohot/$NOHOT 30 >/dev/null 2>&1 &)
+listening 8005
+start_at "http://127.0.0.1:8005/v2/r/blobs/sha256:$(sha256sum /srv/nohot/$NOHOT/index.json | cut -d' ' -f1)" u
+ok "a registry's index that names no hot list: files read as packed" "$(sums u | sha256sum)" "$(cat /t/expected.txt | sha256sum)"
+ok "a registry's index that names no hot list: none read" "$(grep -c 'hot:' /mnt/u/log)" 0
+finish u > /dev/null
+
 echo "passed $pass, failed $fail"
-[ $fail = 0 ] || { for d in a b c d e f g hb hc hd i m n o q; do echo "--- $d"; tail -5 /mnt/$d/log 2>/dev/null; cat /mnt/$d/mounterr 2>/dev/null; done; }
+[ $fail = 0 ] || { for d in a b c d e f g hb hc hd i m n o q r s u; do echo "--- $d"; tail -5 /mnt/$d/log 2>/dev/null; cat /mnt/$d/mounterr 2>/dev/null; done; }

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from collector import DEFAULT_ACTIVITY_BUDGET, DEFAULT_METADATA_BUDGET
+from collector import DEFAULT_ACTIVITY_BUDGET, DEFAULT_METADATA_BUDGET, JOB_PARTITIONS
 
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +27,7 @@ def policies(*, account, region, bucket, table, collector, issuer, parameter):
             logs(collector),
             {"Effect": "Allow", "Action": ["dynamodb:Query"],
              "Resource": f"arn:aws:dynamodb:{region}:{account}:table/{table}",
-             "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["job"]}}},
+             "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": list(JOB_PARTITIONS)}}},
             {"Effect": "Allow", "Action": ["ce:GetCostAndUsage"], "Resource": "*"},
             {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": f"arn:aws:s3:::{bucket}"},
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],

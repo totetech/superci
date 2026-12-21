@@ -1,4 +1,4 @@
-![CI on AWS spot. 8.6x cheaper.](https://raw.githubusercontent.com/supercorp-ai/superci/main/superci.jpg)
+![SuperCI, the open-source CI router, sends 2 of 100 Linux jobs to your Mac, 20 to Cloudflare and 78 to AWS Spot.](https://raw.githubusercontent.com/supercorp-ai/superci/main/superci.jpg)
 
 # SuperCI
 
@@ -17,6 +17,8 @@ jobs:
   test:
     runs-on: superci
 ```
+
+No cloud account yet? Start on Modal, whose Starter plan includes $30 of compute a month (about 3,800 minutes on 2 CPUs): sign in with Modal in the dashboard. Modal runs no Docker and no Arm: GitLab jobs (which run in Docker) go to AWS or Cloudflare, Arm ones to AWS. A GitHub job that runs Docker itself fails on Modal, so give it `provider=aws` or `provider=cloudflare`.
 
 Each job gets a machine of its own, of the size its label asks for (`superci/cpu=16`, `superci/arch=arm64`, `superci/gpu=any`, `superci/os=windows`), and the machine is gone when the job ends. You pay your cloud's prices; there is no service of ours in between.
 
@@ -46,6 +48,16 @@ To let a coding agent move a repository's jobs (from GitHub's runners, Blacksmit
 npx skills add supercorp-ai/superci
 ```
 
+## Where did a GitHub job run?
+
+Open **Set up job** in the job's log. Its **Machine** group, as GitHub's own runners have, says what took the job (even when the first place in your order had no room) and the CPU the job sees:
+
+- `Cloudflare, 4 CPU, 12 GB` or `Modal, 2 CPU, 8 GB` for a container, `Modal Functions` for a Modal Function
+- `AWS c7i.xlarge, us-east-1` for an AWS machine
+- `your computer, 4 CPU, 16 GB` for a job on your own computers (never the computer's name: a log may be public)
+
+An image's own setup information is left as it is.
+
 ## How it is put together
 
 - **The dashboard** (`crates/cli`) runs on your computer. It deploys and updates everything else with SuperCI's own sign-ins to your clouds, kept in `~/.superci` (it reads no other tool's credentials), by workspace when you look after several CIs from one computer; everything it does is also a command on the same sign-ins, for scripts and coding agents (`superci status --json`, `superci planes update`, `superci runners update aws --max-jobs=20`; `superci` alone lists them), and `superci logout` removes them.
@@ -68,7 +80,7 @@ target/release/superci
 
 `build.sh` needs Rust, [worker-build 0.8.7](https://crates.io/crates/worker-build/0.8.7) (`cargo install --locked worker-build --version 0.8.7`), zig with [cargo-zigbuild](https://crates.io/crates/cargo-zigbuild), and `zip`.
 
-The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS, Linux and Windows, and a launcher). A release is the workflow **Publish to npm** (`.github/workflows/publish.yml`), run by hand with the version: it builds, tests, tries the packages on macOS and Windows, publishes through npm's trusted publishing, and tags the release; then it publishes the crates (`scripts/crates-publish.sh`), writes the Homebrew formula into the tap (`scripts/brew-formula.sh`), and tries `install.sh`, all three from npm's files or the same source. A pull request is built and tested by `.github/workflows/test.yml` and every test measured by `.github/workflows/coverage.yml`; main takes it through a merge queue, where Coverage measures what main becomes (passing at once when that exact code was measured already), and Test runs on main once a week.
+The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS, Linux and Windows, and a launcher). A release is the workflow **Publish to npm** (`.github/workflows/publish.yml`), run by hand with the version: it builds, tests, tries the packages on macOS and Windows, publishes through npm's trusted publishing, and tags the release; then it publishes the crates (`scripts/crates-publish.sh`), writes the Homebrew formula into the tap (`scripts/brew-formula.sh`), and tries `install.sh`, all three from npm's files or the same source. A pull request is built and checked by `.github/workflows/test.yml` (main requires its build); once merged, every test is measured on main by `.github/workflows/coverage.yml` (passing at once when that exact code was measured already), and Test runs on main once a week.
 
 ## Contributors
 
@@ -78,6 +90,8 @@ The npm packages are packed with `./scripts/npm-pack.sh` (the program for macOS,
 - [@alen-hubora](https://github.com/alen-hubora)
 - Nathan Palmer ([@nathanpalmer](https://github.com/nathanpalmer))
 - Philipp ([@Tentoxa](https://github.com/Tentoxa))
+- [@jayjain-splink](https://github.com/jayjain-splink)
+- Alejandro Garcia ([@ag-andesite](https://github.com/ag-andesite))
 
 ## License
 

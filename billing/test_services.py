@@ -15,6 +15,18 @@ import sync_dashboard
 from configuration import runner_cpu_evidence
 
 
+def job_page(*jobs, capacity=0, cursor=None):
+    page = {"Items": [{"v": {"S": json.dumps(job)}} for job in jobs],
+            "ConsumedCapacity": {"CapacityUnits": capacity}}
+    if cursor:
+        page["LastEvaluatedKey"] = cursor
+    return page
+
+
+def legacy_table(*jobs):
+    return lambda **args: job_page(*jobs) if args["ExpressionAttributeValues"][":p"]["S"] == "job" else job_page()
+
+
 class ServicesTests(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ, {
@@ -70,22 +82,76 @@ class ServicesTests(unittest.TestCase):
         c.allowed={'example/backend'};c.put=mock.Mock();c.get=mock.Mock(return_value={});c.ddb=mock.Mock()
         value={'job_id':1,'run_id':10,'repo':'example/backend','cloud':'aws','at_ms':1794000000000,
                'cost_usd':.1,'hello':'private-url','local':'private-token','jit':'private-key'}
-        c.ddb.query.return_value={'Items':[{'v':{'S':json.dumps(value)}}]}
+        c.ddb.query.side_effect=legacy_table(value)
         c.native_owners();saved=json.dumps(c.put.call_args.args)
         self.assertNotIn('private-',saved)
-        query=c.ddb.query.call_args.kwargs
-        self.assertEqual(query['ExpressionAttributeValues'],{':p':{'S':'job'}})
-        self.assertEqual(query['Limit'],250)
-        self.assertEqual(query['ReturnConsumedCapacity'],'TOTAL')
+        queries = [call.kwargs for call in c.ddb.query.call_args_list]
+        self.assertEqual([q["ExpressionAttributeValues"][":p"]["S"] for q in queries],
+                         ["job"] + [f"job.{i}" for i in range(16)])
+        for query in queries:
+            self.assertEqual(query['Limit'],250)
+            self.assertEqual(query['ReturnConsumedCapacity'],'TOTAL')
+            self.assertEqual(query['ProjectionExpression'], '#v')
+
+    def test_migration_uses_current_shard_and_paginates_each_partition(self):
+        c = collector.Collector.__new__(collector.Collector)
+        c.table = "t"
+        c.start = "2026-11-01"
+        c.allowed = {"example/backend"}
+        c.get, c.put, c.ddb = mock.Mock(return_value={}), mock.Mock(), mock.Mock()
+        old = dict(job_id=1, run_id=10, repo="example/backend", state="launching",
+                   cloud="aws", cpu=4, at_ms=1794000000000)
+        moved = old | dict(state="done", cpu=8, ran=9, hello="discard", runner_suffix="-r1")
+        def cursor(part):
+            return {"p": {"S": part}, "k": {"S": "job:1"}}
+        def query(**args):
+            part = args["ExpressionAttributeValues"][":p"]["S"]
+            if part == "job":
+                if "ExclusiveStartKey" not in args:
+                    return job_page(old, old | {"job_id": 2}, cursor=cursor(part))
+                self.assertEqual(args["ExclusiveStartKey"], cursor(part))
+                return job_page(old | {"job_id": 3})
+            if part == "job.0":
+                if "ExclusiveStartKey" not in args:
+                    return job_page(cursor=cursor(part))
+                self.assertEqual(args["ExclusiveStartKey"], cursor(part))
+                return job_page(moved, old | {"job_id": 2, "cloud": "gcp"})
+            self.assertNotIn("ExclusiveStartKey", args)
+            if part == "job.15":
+                return job_page(old | {"job_id": 4}, old | {"job_id": 3, "provider": "gitlab"})
+            return job_page()
+        c.ddb.query.side_effect = query
+        owners = c.native_owners()
+        self.assertEqual(set(owners), {1, 3, 4})
+        self.assertEqual((owners[1]["state"], owners[1]["cpu"]), ("done", 8))
+        self.assertNotIn("discard", json.dumps(c.put.call_args.args))
+        self.assertEqual(c.job_partition_counts["job"], 3)
+        self.assertEqual(c.job_partition_counts["job.0"], 2)
+        self.assertEqual(c.ddb.query.call_count, 19)
+        c.put.assert_called_once_with("state/worker-metadata.json", {str(k): v for k, v in owners.items()})
+
+    def test_missing_shard_access_does_not_publish_partial_worker_cache(self):
+        c = collector.Collector.__new__(collector.Collector)
+        c.table = "t"
+        c.start = "2026-11-01"
+        c.allowed = {"example/backend"}
+        c.get, c.put, c.ddb = mock.Mock(return_value={}), mock.Mock(), mock.Mock()
+        c.ddb.query.side_effect = [job_page(), PermissionError("missing shard access")]
+        with self.assertRaises(PermissionError):
+            c.native_owners()
+        c.put.assert_not_called()
 
     def test_background_reads_are_paced_by_consumed_capacity(self):
         c=collector.Collector.__new__(collector.Collector)
         c.table='t';c.start='2026-11-01';c.now=datetime(2026,11,13,tzinfo=timezone.utc)
         c.allowed=set();c.put=mock.Mock();c.get=mock.Mock(return_value={});c.ddb=mock.Mock()
-        c.ddb.query.return_value={'Items':[],'ConsumedCapacity':{'CapacityUnits':25}}
-        with mock.patch.object(collector.time,'monotonic',side_effect=[1,1.05]),mock.patch.object(collector.time,'sleep') as sleep:
-            c.native_owners();self.assertAlmostEqual(sleep.call_args.args[0],.2)
-        self.assertEqual(c.ddb_read_units,25)
+        c.ddb.query.side_effect = [job_page(capacity=25), job_page(capacity=15)] + [job_page(capacity=.5)] * 15
+        with mock.patch.object(collector.time,'monotonic',side_effect=[1,1.05]*17),mock.patch.object(collector.time,'sleep') as sleep:
+            c.native_owners()
+            self.assertEqual(sleep.call_count, 2)
+            self.assertAlmostEqual(sleep.call_args_list[0].args[0], .2)
+            self.assertAlmostEqual(sleep.call_args_list[1].args[0], .1)
+        self.assertEqual(c.ddb_read_units,47.5)
 
     def test_verified_failure_runner_cpu_recovery_is_narrow(self):
         c=collector.Collector.__new__(collector.Collector)
@@ -96,7 +162,7 @@ class ServicesTests(unittest.TestCase):
             c.cpu_evidence = runner_cpu_evidence()
         values=[base|{'job_id':100,'run_id':10},
                 base|{'job_id':101,'run_id':10}]
-        c.ddb.query.return_value={'Items':[{'v':{'S':json.dumps(v)}} for v in values]}
+        c.ddb.query.side_effect=legacy_table(*values)
         rows=c.native_owners()
         self.assertEqual(rows[100]['cpu'],2)
         self.assertIn('CloudTrail',rows[100]['cpu_source'])
@@ -110,7 +176,7 @@ class ServicesTests(unittest.TestCase):
             c=collector.Collector.__new__(collector.Collector)
             c.table='t';c.start='2026-11-01';c.now=datetime(2026,11,13,tzinfo=timezone.utc)
             c.allowed={'example/backend'};c.put=mock.Mock();c.get=mock.Mock(return_value={});c.ddb=mock.Mock()
-            c.ddb.query.return_value={'Items':[{'v':{'S':json.dumps(value|{'cloud':cloud})}}]}
+            c.ddb.query.side_effect=legacy_table(value|{'cloud':cloud})
             rows=c.native_owners(billed)
             self.assertEqual(1 in rows,expected)
             if expected:
@@ -224,12 +290,13 @@ class ServicesTests(unittest.TestCase):
         self.assertFalse(any(a.startswith(('ec2:','iam:','events:')) for a in actions))
         self.assertEqual({a for a in actions if a.startswith('dynamodb:')},{'dynamodb:Query'})
         row=next(s for s in c if 'dynamodb:Query' in s['Action'])
-        self.assertEqual(row['Condition']['ForAllValues:StringEquals']['dynamodb:LeadingKeys'],['job'])
+        self.assertEqual(row['Condition']['ForAllValues:StringEquals']['dynamodb:LeadingKeys'],
+                         ["job"] + [f"job.{i}" for i in range(16)])
 
     def test_worker_metadata_survives_controller_record_expiry(self):
         c=collector.Collector.__new__(collector.Collector)
         c.table='t';c.start='2026-11-01';c.now=datetime(2026,11,13,tzinfo=timezone.utc)
-        c.allowed={'example/backend'};c.put=mock.Mock();c.ddb=mock.Mock();c.ddb.query.return_value={'Items':[]}
+        c.allowed={'example/backend'};c.put=mock.Mock();c.ddb=mock.Mock();c.ddb.query.return_value=job_page()
         retained={'job_id':1,'run_id':10,'repo':'example/backend','at_ms':1794000000000,'cost_usd':.1}
         c.get=mock.Mock(return_value={'1':retained})
         self.assertEqual(c.native_owners(),{1:retained})

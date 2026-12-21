@@ -99,11 +99,13 @@ def hosted_price(job):
 
 def equivalent_price(job, cpu):
     """Same-duration GitHub reference for minimum actual CPU/requested RAM."""
-    labels=' '.join(job.get('labels') or [])
+    # SuperCI parses label keys case-insensitively. Keep the final setting of
+    # a queue label visible even if GitHub lists other labels after it.
+    labels='/'.join(job.get('labels') or []).lower()
     requested=re.search(r'(?:^|/)cpu=(\d+)(?:/|$)',labels)
     ram=re.search(r'(?:^|/)ram=(\d+)(?:/|$)',labels)
     cores=max(int(cpu or 0),int(requested.group(1)) if requested else 0,(int(ram.group(1))+3)//4 if ram else 0)
-    if cores<=0 or '/gpu=' in labels or '/os=windows' in labels:return None
+    if cores<=0 or '/gpu=' in labels or '/os=windows' in labels or '/os=macos' in labels:return None
     table=[(2,'.005'),(4,'.008'),(8,'.014'),(16,'.026'),(32,'.050'),(64,'.098')] if '/arch=arm64' in labels else [(2,'.006'),(4,'.012'),(8,'.022'),(16,'.042'),(32,'.082'),(64,'.162'),(96,'.252')]
     return next((Decimal(p) for n,p in table if n>=cores),None)
 

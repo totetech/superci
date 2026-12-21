@@ -182,6 +182,30 @@ fn reading_with_a_key_given_by_name_holds_with_each_call_and_store_operation_fai
 }
 
 /// Signed in to the control plane's AWS: a view that cannot be read finds the control plane again through AWS.
+/// Signed in, in a checkout with a workflow and an origin of its own to push to.
+fn plane_with_workflows() -> Setup {
+    let (served, home, _) = plane();
+    let dir = home.join("checkout");
+    std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+    std::fs::write(dir.join(".github/workflows/ci.yml"), "on: push\njobs:\n  tests:\n    runs-on: superci/cpu=8\n    steps:\n      - run: make test\n").unwrap();
+    let remote = home.join("remote.git");
+    for (at, args) in [(&home, vec!["init", "-q", "--bare", remote.to_str().unwrap()]), (&dir, vec!["init", "-q"]), (&dir, vec!["remote", "add", "origin", remote.to_str().unwrap()])] {
+        assert!(std::process::Command::new("git").current_dir(at).args(&args).status().unwrap().success());
+    }
+    (served, home, dir)
+}
+
+/// Label rows' commands: a vendor's row in and out of the order, a checkout's workflows read and routed, its carrier
+/// pushed and told to the control plane.
+#[test]
+fn label_rows_hold_with_each_call_and_store_operation_failing() {
+    let _one = one_at_a_time();
+    each(plane_with_workflows, &[], &[&["runners", "create", "groundbox"]], &[
+        &["runners", "create", "blacksmith", "--json"], &["runners", "delete", "groundbox", "--confirm", "--json"], &["workflows", "list", "--json"],
+        &["workflows", "update", "--json"], &["repositories", "update", "--repo=acme/app", "--json"],
+    ]);
+}
+
 #[test]
 fn reading_signed_in_holds_with_each_call_and_store_operation_failing() {
     let _one = one_at_a_time();
@@ -215,8 +239,9 @@ fn changing_runners_and_limits_holds_with_each_call_and_store_operation_failing(
     let _one = one_at_a_time();
     each(plane, &[], &[], &[
         &["runners", "update", "cloudflare", "--max-jobs=20", "--monthly-usd=50", "--location=weur", "--json"], &["runners", "order", "cloudflare", "--json"],
-        &["limits", "update", "--max-hours=12", "--max-cpu=16", "--monthly-usd=100", "--daily-usd=10", "--json"], &["accounts", "update", "aws", "--monthly-usd=80", "--daily-usd=8", "--json"],
-        &["machine", "update", "--cpu=4", "--ram=16", "--json"],
+        &["limits", "update", "--max-hours=12", "--max-cpu=16", "--monthly-usd=100", "--daily-usd=10", "--json"], &["accounts", "update", "aws", "--monthly-usd=80", "--daily-usd=8", "--json"], &["accounts", "update", "cloudflare", "--plan=workers-paid", "--json"], &["accounts", "update", "cloudflare", "--plan=workers-paid", "--monthly-usd=40", "--json"],
+        &["machine", "update", "--cpu=4", "--ram=16", "--json"], &["queues", "list", "--json"], &["queues", "update", "standard", "--max-jobs=8", "--json"],
+        &["queues", "create", "release", "--branches=main", "--max-jobs=2", "--json"], &["runners", "order", "cloudflare", "--queue=release", "--json"], &["machine", "update", "--cpu=2", "--queue=release", "--json"], &["runners", "create", "aws", "--queue=standard", "--region=us-east-1", "--dry-run", "--json"],
     ]);
 }
 

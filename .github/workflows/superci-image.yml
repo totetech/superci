@@ -1,0 +1,184 @@
+name: SuperCI image
+# GitHub's runner image (ghcr.io/supercorp-ai/superci-image:ubuntu26 and :ubuntu24), copied on request from its own runners into SuperCI's registry: the image
+# own computers' Linux jobs run on, as they would on GitHub. One image per Ubuntu, both architectures. With each amd64 one,
+# its twins (`twins-<its manifest's sha256>`): one more layer, for a Mac running its x64 jobs on Rosetta (see .github/superci-image/twins.py).
+# With each amd64 one, the same files for Cloudflare's containers (`full-<its tag>`, `full-ubuntu26`, `full-ubuntu24`):
+# one squashfs file in pieces, read a piece at a time (see the full job below).
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: { group: superci-image, cancel-in-progress: false }
+env:
+  REPO: ghcr.io/supercorp-ai/superci-image
+  # (How it is packed: a newer one copies GitHub's version again, as the packer changed what it holds.)
+  SETUP: "8"
+  # (How the twins are made: a newer one makes them again for each image.)
+  TWINS: "3"
+  # (How the full image for Cloudflare is made: a newer one makes it again for each copy.)
+  FULL: "1"
+jobs:
+  # The twins' own programs, for arm64: the handler binfmt runs for a marked x64 file, the preload the twins run with,
+  # the rustc twin. (Built on arm64, natively.)
+  twin-tools:
+    if: github.repository == 'supercorp-ai/superci'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: .github/superci-image, persist-credentials: false }
+      - run: |
+          cd .github/superci-image/twins
+          mkdir -p out
+          gcc -O2 -static -s -o out/handler handler.c
+          gcc -O2 -shared -fPIC -s -o out/twinpre.so twinpre.c -ldl
+          cargo build --release --locked --manifest-path rustc-twin/Cargo.toml --target-dir /tmp/rustc-twin
+          cp /tmp/rustc-twin/release/rustc-twin out/
+          file out/*
+      - uses: actions/upload-artifact@v4
+        with: { name: twin-tools, path: .github/superci-image/twins/out/ }
+  copy:
+    # (The image copied whatever became of the twins' programs: its twins are made only when they were built.)
+    needs: twin-tools
+    if: github.repository == 'supercorp-ai/superci' && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ubuntu: ubuntu26, runner: ubuntu-26.04, arch: amd64 }
+          - { ubuntu: ubuntu26, runner: ubuntu-26.04-arm, arch: arm64 }
+          - { ubuntu: ubuntu24, runner: ubuntu-24.04, arch: amd64 }
+          - { ubuntu: ubuntu24, runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions: { contents: read, packages: write }
+    outputs:
+      ubuntu26-amd64: ${{ steps.tag.outputs.ubuntu26-amd64 }}
+      ubuntu26-arm64: ${{ steps.tag.outputs.ubuntu26-arm64 }}
+      ubuntu24-amd64: ${{ steps.tag.outputs.ubuntu24-amd64 }}
+      ubuntu24-arm64: ${{ steps.tag.outputs.ubuntu24-arm64 }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: .github/superci-image, persist-credentials: false }
+      # (Copied once per GitHub version: one already copied is left as it is.)
+      - id: tag
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          version=$(jq -r '.[] | select(.group == "Runner Image") | .detail' /imagegeneration/imagedata.json | sed -n 's/^Version: //p')
+          # (`ubuntu26-20261129.15.1-amd64`: GitHub's version of it, each architecture its own.)
+          tag="${{ matrix.ubuntu }}-$version-${{ matrix.arch }}"
+          echo "${{ matrix.ubuntu }}-${{ matrix.arch }}=$tag" >> "$GITHUB_OUTPUT"
+          had=$(skopeo inspect --retry-times 5 --creds "x:$GH_TOKEN" "docker://$REPO:$tag" 2> /dev/null | jq -r '.Labels["dev.superci.setup"] // ""')
+          if [ "$had" = "$SETUP" ]; then echo "have=1" >> "$GITHUB_OUTPUT"; echo "$tag copied already"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # (Every file looked through as it is packed: the job's own token in any, or the runner's credentials, and it is
+      # not given on; what looks like a key or token, said by file, in the run's artifact.)
+      - if: steps.tag.outputs.have != '1'
+        env: { TOKEN: "${{ github.token }}" }
+        run: sudo SETUP=$SETUP TOKEN=$TOKEN python3 .github/superci-image/pack.py /mnt/image ${{ matrix.arch }}
+      - if: always() && steps.tag.outputs.have != '1'
+        uses: actions/upload-artifact@v4
+        with: { name: "secrets-${{ matrix.ubuntu }}-${{ matrix.arch }}", path: "/mnt/secrets-${{ matrix.arch }}.json", if-no-files-found: ignore }
+      - if: steps.tag.outputs.have != '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          dir=/mnt/image
+          sudo skopeo copy --retry-times 5 --dest-creds "x:$GH_TOKEN" "oci:$dir:image" "docker://$REPO:${{ steps.tag.outputs.tag }}"
+      # The twins, made once the image is packed (from the runner as the image has it), for its version alone.
+      - id: twins
+        if: matrix.arch == 'amd64' && needs.twin-tools.result == 'success'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          # (Named by the image's own digest: the twins mark copies of its files, so they belong to it alone.)
+          digest=$(skopeo inspect --retry-times 5 --creds "x:$GH_TOKEN" --format '{{.Digest}}' "docker://$REPO:${{ steps.tag.outputs.tag }}")
+          echo "name=twins-${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          had=$(skopeo inspect --retry-times 5 --creds "x:$GH_TOKEN" "docker://$REPO:twins-${digest#sha256:}" 2> /dev/null | jq -r '.Labels["dev.superci.twins"] // ""')
+          if [ "$had" = "$TWINS" ]; then echo "have=1" >> "$GITHUB_OUTPUT"; echo "twins made already"; fi
+      - if: matrix.arch == 'amd64' && steps.twins.outcome == 'success' && steps.twins.outputs.have != '1'
+        uses: actions/download-artifact@v4
+        with: { name: twin-tools, path: /tmp/twin-tools }
+      - if: matrix.arch == 'amd64' && steps.twins.outcome == 'success' && steps.twins.outputs.have != '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gcc -O2 -static -s -o /tmp/twin-tools/cpuinfo-x64 .github/superci-image/twins/cpuinfo-x64.c
+          gcc -O2 -shared -fPIC -s -o /tmp/twin-tools/openat2.so .github/superci-image/twins/openat2.c -ldl
+          sudo python3 .github/superci-image/twins.py /mnt/twins /tmp/twin-tools
+          sudo TWINS=$TWINS python3 .github/superci-image/layer.py /mnt/twins /mnt/twins-image "${{ steps.tag.outputs.tag }}"
+          sudo skopeo copy --retry-times 5 --dest-creds "x:$GH_TOKEN" "oci:/mnt/twins-image:image" "docker://$REPO:${{ steps.twins.outputs.name }}"
+  # The same image for Cloudflare's containers, whose disk cannot hold it: as one squashfs file in pieces, blobs of the
+  # same repository, which image-reader reads as a job needs them (see crates/image-reader). Tagged
+  # `full-<the copy's tag>` and `full-<ubuntu>`, the tag a Cloudflare runner's full image follows. The files the usual
+  # tools open first (recorded on GitHub's runner of the same Ubuntu, hot-paths.sh) are kept together at its end, so a
+  # job fetches them at once.
+  full:
+    needs: copy
+    if: github.repository == 'supercorp-ai/superci' && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ubuntu: ubuntu26, runner: ubuntu-26.04 }
+          - { ubuntu: ubuntu24, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions: { contents: read, packages: write }
+    env:
+      TAG: ${{ needs.copy.outputs[format('{0}-amd64', matrix.ubuntu)] }}
+    steps:
+      - id: have
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          [ -n "$TAG" ] || { echo "::error::No copy of ${{ matrix.ubuntu }} (amd64) to make it from."; exit 1; }
+          token=$(curl -fsS -u "x:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:supercorp-ai/superci-image:pull" | jq -r .token)
+          had=$(curl -sS -H "Authorization: Bearer $token" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/supercorp-ai/superci-image/manifests/full-$TAG" | jq -r '.annotations["dev.superci.setup"] // ""' 2> /dev/null)
+          if [ "$had" = "$FULL" ]; then echo "have=1" >> "$GITHUB_OUTPUT"; echo "full-$TAG made already"; fi
+      - if: steps.have.outputs.have != '1'
+        uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - if: steps.have.outputs.have != '1'
+        name: The reader (static, x86_64) and the tools
+        run: |
+          sudo apt-get install -y -qq musl-tools squashfs-tools strace pigz > /dev/null
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p image-reader --target x86_64-unknown-linux-musl
+          sudo mkdir -p /mnt/full && sudo chown "$(id -u)" /mnt/full
+      - if: steps.have.outputs.have != '1'
+        name: The files a job opens first
+        run: |
+          bash .github/superci-image/hot-paths.sh > /mnt/full/hot-paths.txt
+          echo "$(wc -l < /mnt/full/hot-paths.txt) files"
+      - if: steps.have.outputs.have != '1'
+        name: As one squashfs file, in pieces
+        run: |
+          reader=target/x86_64-unknown-linux-musl/release/image-reader
+          python3 .github/superci-image/squash.py "$REPO" "$TAG" /mnt/full/hot-paths.txt "/mnt/full/full-$TAG.sqsh" /mnt/full/hot.json
+          $reader pack "/mnt/full/full-$TAG.sqsh" /mnt/full/packed --hot /mnt/full/hot.json --reader $reader
+          rm "/mnt/full/full-$TAG.sqsh"
+      - if: steps.have.outputs.have != '1'
+        name: Its pieces to ghcr.io
+        env: { GH_TOKEN: "${{ github.token }}", SETUP: "${{ env.FULL }}" }
+        run: python3 .github/superci-image/push-pieces.py /mnt/full/packed/* "$REPO" "full-$TAG,full-${{ matrix.ubuntu }}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always() && steps.have.outputs.have != '1'
+        uses: actions/upload-artifact@v4
+        with: { name: "hot-paths-${{ matrix.ubuntu }}", path: /mnt/full/hot-paths.txt, if-no-files-found: ignore }
+  # (Both architectures under one name: the newest of each.)
+  name:
+    needs: copy
+    if: github.repository == 'supercorp-ai/superci'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions: { packages: write }
+    strategy:
+      matrix:
+        ubuntu: [ubuntu26, ubuntu24]
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          AMD64: ${{ needs.copy.outputs[format('{0}-amd64', matrix.ubuntu)] }}
+          ARM64: ${{ needs.copy.outputs[format('{0}-arm64', matrix.ubuntu)] }}
+        run: |
+          # (ghcr.io refusing for a while, 429 or a 5xx: asked again, 30 s apart, five times.)
+          again() { for i in 1 2 3 4 5; do "$@" && return; echo "Failed ($i of 5), again in 30 s."; sleep 30; done; return 1; }
+          again sh -c 'echo "$GH_TOKEN" | docker login ghcr.io -u x --password-stdin'
+          again docker buildx imagetools create -t "$REPO:${{ matrix.ubuntu }}" "$REPO:$AMD64" "$REPO:$ARM64"
+          again docker buildx imagetools inspect "$REPO:${{ matrix.ubuntu }}"
