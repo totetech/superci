@@ -43,6 +43,10 @@ impl PlaneView {
             None => self.gitlab_url().map(|u| vec![(String::new(), u, scopes(&st["permissions"]["gitlab_scopes"]))]).unwrap_or_default(),
         }
     }
+    /// What the control plane says of a GitLab connection's token (by the connection's name; see `TokenChain::said`).
+    pub fn gitlab_token(&self, id: &str) -> Value {
+        self.status.as_ref().and_then(|st| st["gitlabs"].as_array()?.iter().find(|g| g["id"].as_str().unwrap_or_default() == id).map(|g| g["token"].clone())).unwrap_or_default()
+    }
     /// Every label it answers to, the one workflows are shown first (a control plane from before it could have several: its one).
     pub fn labels(&self) -> Vec<String> {
         let said: Vec<String> = self.status.as_ref().and_then(|s| s["labels"].as_array().cloned()).unwrap_or_default().iter().filter_map(|l| l.as_str().map(str::to_string)).collect();
@@ -55,16 +59,7 @@ impl PlaneView {
     /// The latest jobs, each a machine's row. A machine that took another job's work than the one it was started
     /// for (GitHub gives a waiting job to any runner with its label, so jobs queued together run on each other's
     /// machines) is listed as the job it ran: that job's name, its page and how it ended, as GitHub shows them.
-    pub fn jobs(&self) -> Vec<Value> {
-        let mut jobs = self.status.as_ref().and_then(|s| s["jobs"].as_array().cloned()).unwrap_or_default();
-        let own: std::collections::HashMap<u64, Value> = jobs.iter().filter_map(|j| Some((j["job_id"].as_u64()?, j.clone()))).collect();
-        for j in jobs.iter_mut() {
-            let Some(ran) = j["ran"].as_u64().and_then(|id| own.get(&id)) else { continue };
-            j["started_for"] = j["job_id"].clone();
-            ["job_id", "name", "workflow", "run_id", "attempt", "repo", "conclusion"].into_iter().for_each(|field| j[field] = ran[field].clone());
-        }
-        jobs
-    }
+    pub fn jobs(&self) -> Vec<Value> { as_ran(self.status.as_ref().and_then(|s| s["jobs"].as_array().cloned()).unwrap_or_default()) }
     pub fn app_slug(&self) -> Option<String> { self.status.as_ref().and_then(|s| s["app"]["slug"].as_str().map(str::to_string)) }
     /// Where the first App's GitHub is, when not github.com.
     pub fn app_host(&self) -> Option<String> { self.status.as_ref().and_then(|s| s["app"]["host"].as_str().map(str::to_string)) }
@@ -126,7 +121,14 @@ impl PlaneView {
     /// When AWS last refused a machine by its budget's rule, if it has.
     pub fn budget_stopped_ms(&self) -> Option<u64> { self.status.as_ref().and_then(|s| s["aws_budget_stopped_ms"].as_u64()) }
     /// Whether this control plane keeps a limit for the whole CI and for a cloud account (one from before does not).
+    /// How many jobs a runner of `provider` runs at once when none is set for it: as many as its account allows on a
+    /// control plane that keeps queues (0.21.1 on: Cloudflare's 20 alone), 20 for each on one from before.
+    pub fn default_jobs_at_once(&self, provider: &str) -> Option<u32> {
+        if self.status.as_ref().is_some_and(|s| s["queues"].is_array()) { superci_core::plane::jobs_at_once(provider) } else { Some(superci_core::plane::CLOUDFLARE_JOBS_AT_ONCE) }
+    }
     pub fn account_limits(&self) -> bool { self.status.as_ref().is_some_and(|s| s["account_limits"] == true) }
+    /// Whether the control plane keeps free only for a runner and an account (an older one drops it unsaid).
+    pub fn spend_choices(&self) -> bool { self.status.as_ref().is_some_and(|s| s["spend_choices"] == true) }
     /// Whether the control plane keeps a machine held to one AWS region (`region=`): an older one drops it unsaid.
     pub fn region_label(&self) -> bool { self.status.as_ref().is_some_and(|s| s["region_label"] == true) }
     /// Whether this control plane starts Cloudflare containers itself.
@@ -137,10 +139,14 @@ impl PlaneView {
         let mut c: Vec<String> = self.aws.then(|| "aws".to_string()).into_iter().chain(self.own_containers().then_some(own)).chain(self.launchers().into_iter().map(|a| a.cloud)).collect();
         // (A further AWS account by its word; its on-demand machines come with the order, as AWS's first's.)
         c.extend(self.status.as_ref().and_then(|s| s["aws_further"].as_array().cloned()).unwrap_or_default().iter().filter(|a| a["connected"] == true).filter_map(|a| a["name"].as_str().map(str::to_string)));
+        // (Runners of your own computers: there as they are added, their computers on or not.)
+        let records = self.records();
+        c.extend(records.runners.iter().filter(|r| !r.gone && records.provider_of(&r.name) == superci_core::hosts::PROVIDER).map(|r| r.name.clone()));
         c.dedup();
         c
     }
-    /// The places jobs go, in order: as set, then any connected since. AWS is two places: its spot machines (`aws`)
+    /// The places jobs go, in order: as set, then any connected since that it never had (the control plane writes them
+    /// into it). AWS is two places: its spot machines (`aws`)
     /// and its on-demand ones (right after, unless the order has them elsewhere).
     pub fn order(&self) -> Vec<superci_core::plane::Pool> {
         use superci_core::plane::{Pool, AWS_ON_DEMAND};
@@ -155,10 +161,12 @@ impl PlaneView {
             let sandboxes: Vec<String> = places.iter().filter(|c| records.provider_of(c) == "modal").cloned().collect();
             for word in sandboxes { let at = places.iter().position(|c| *c == word).map_or(places.len(), |at| at + 1); places.insert(at, format!("{word}-functions")) }
         }
-        let mut order: Vec<_> = routing.order.into_iter().filter(|p| places.contains(&p.cloud)).collect();
+        // (A vendor's row is in the order without being connected: its machines are reached by their labels.)
+        let mut order: Vec<_> = routing.order.into_iter().filter(|p| places.contains(&p.cloud) || superci_core::vendors::vendor(&p.cloud).is_some()).collect();
         for c in places {
-            if order.iter().any(|p| p.cloud == c) { continue }
-            let new = Pool { regions: vec![], off: records.modal_function(&c), cloud: c.clone(), max_jobs: None, monthly_usd: None };
+            // (One the order had and that was taken out of it: out, as the control plane has it.)
+            if order.iter().any(|p| p.cloud == c) || routing.known.contains(&c) { continue }
+            let new = Pool { regions: vec![], off: records.modal_function(&c), cloud: c.clone(), max_jobs: None, monthly_usd: None, free: None };
             match c.strip_suffix("-on-demand").or(c.strip_suffix("-functions")).and_then(|first| order.iter().position(|p| p.cloud == first)) { Some(at) => order.insert(at + 1, new), None => order.push(new) }
         }
         order
@@ -256,9 +264,12 @@ pub fn in_use(views: &[PlaneView]) -> usize {
         .or_else(|| active.first().copied()).or_else(|| staying.first().copied()).unwrap_or(0)
 }
 
+/// Whether version `a` (none: unknown) comes before `b`: by their numbers, a release after its candidates
+/// (`0.22.0-rc.1` before `0.22.0`), `-rc.1` before `-rc.2`.
 pub fn older(a: Option<&str>, b: &str) -> bool {
-    let parse = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    a.is_none_or(|a| parse(a) < parse(b))
+    let numbers = |v: &str| v.split('.').map(|n| n.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    let key = |v: &str| { let (release, candidate) = v.split_once('-').unwrap_or((v, "")); (numbers(release), candidate.is_empty(), numbers(candidate)) };
+    a.is_none_or(|a| key(a) < key(b))
 }
 
 pub fn plane_view(plane: &Plane, key: Option<&str>) -> PlaneView {
@@ -286,6 +297,45 @@ mod tests {
 
     fn seen(status: Option<Value>) -> PlaneView {
         PlaneView { plane: Plane::Seen { url: "https://plane.example".into(), plane_id: "aaaaaaaaaaaa".into() }, online: true, github: false, installed: false, aws: false, runners: false, gitlab: false, moved_to: None, standby: false, version: None, status }
+    }
+
+    /// The order as shown: as kept, then the places connected that it never had; one taken out of it (known to the
+    /// control plane) not put back, though still connected.
+    #[test]
+    fn the_order_shown_leaves_out_a_place_taken_out_of_it() {
+        let words = |status: Value| { let mut v = seen(Some(status)); v.aws = true; v.order().into_iter().map(|p| p.cloud).collect::<Vec<_>>() };
+        let launchers = serde_json::json!([{ "cloud": "modal", "url": "https://modal.example" }]);
+        assert_eq!(words(serde_json::json!({ "routing": { "order": [{ "cloud": "modal" }] }, "launchers": launchers })), ["modal", "aws", "aws-on-demand"]);
+        assert_eq!(words(serde_json::json!({ "routing": { "order": [{ "cloud": "modal" }], "known": ["modal", "aws", "aws-on-demand"] }, "launchers": launchers })), ["modal"]);
+        assert_eq!(words(serde_json::json!({ "routing": { "order": [{ "cloud": "modal" }], "known": ["modal", "aws"] }, "launchers": launchers })), ["modal", "aws-on-demand"]);
+    }
+
+    /// A release comes after its candidates, a later candidate after an earlier one, and numbers count as numbers.
+    #[test]
+    fn a_release_candidate_comes_before_its_release() {
+        for (a, b) in [("0.22.0-rc.1", "0.22.0"), ("0.22.0-rc.1", "0.22.0-rc.2"), ("0.21.9", "0.22.0-rc.1"), ("0.9.0", "0.10.0")] {
+            assert!(older(Some(a), b), "{a} before {b}");
+            assert!(!older(Some(b), a), "{b} not before {a}");
+        }
+        assert!(older(None, "0.22.0") && !older(Some("0.22.0"), "0.22.0"));
+    }
+
+    /// A GitLab token is said by how it stands: its end, a new one needed (refused, or ending within two weeks), not
+    /// asked; and a control plane that says nothing of it, or of that connection.
+    #[test]
+    fn a_gitlab_tokens_words_say_how_it_stands() {
+        let now = superci_core::plane::day_of("2026-12-01").unwrap() * 86_400_000;
+        let words = |t: Value| gitlab_token_words(&t, now);
+        assert_eq!(words(Value::Null), None);
+        assert_eq!(words(serde_json::json!({ "dead": true })), Some(("bad", "GitLab refuses its token: connect a new one".into())));
+        assert_eq!(words(serde_json::json!({ "note": "GitLab answered 500 when asked of its token" })), Some(("open", "Its token was not looked at: GitLab answered 500 when asked of its token".into())));
+        assert_eq!(words(serde_json::json!({ "ends": "2027-11-30", "dead": false })), Some(("good", "Its token ends 2027-11-30".into())));
+        assert_eq!(words(serde_json::json!({ "ends": "2026-12-15", "dead": false })), Some(("good", "Its token ends 2026-12-15".into())), "two weeks to go");
+        assert_eq!(words(serde_json::json!({ "ends": "2026-12-14", "dead": false })), Some(("bad", "Its token ends 2026-12-14: connect a new one before then".into())));
+        assert_eq!(words(serde_json::json!({ "ends": null, "dead": false })), Some(("good", "Its token never ends".into())));
+        let v = seen(Some(serde_json::json!({ "gitlabs": [{ "id": "", "url": "https://gitlab.com", "token": { "ends": "2027-01-30" } }, { "id": "corp", "url": "https://gitlab.corp" }] })));
+        assert_eq!((v.gitlab_token("")["ends"].as_str(), v.gitlab_token("corp"), v.gitlab_token("none")), (Some("2027-01-30"), Value::Null, Value::Null));
+        assert_eq!((seen(None).gitlab_token(""), seen(Some(serde_json::json!({}))).gitlab_token("")), (Value::Null, Value::Null));
     }
 
     /// One from before there could be several GitLabs says its one, with its token's scopes; one without GitLab, none.
@@ -332,4 +382,60 @@ pub fn image_kind_name(kind: &str) -> String {
         _ if os == "windows25" => "Windows Server 2025".to_string(),
         _ => kind.to_string(),
     }
+}
+
+/// A GitLab token as said (`gitlab_token`) at `now_ms`: a dot's kind (bad: it needs a new one, now or within two
+/// weeks; open: GitLab could not be asked) and the words. None: a control plane from before it said.
+pub fn gitlab_token_words(t: &Value, now_ms: u64) -> Option<(&'static str, String)> {
+    if !t.is_object() { return None }
+    if t["dead"] == true { return Some(("bad", "GitLab refuses its token: connect a new one".into())) }
+    if let Some(note) = t["note"].as_str() { return Some(("open", format!("Its token was not looked at: {note}"))) }
+    Some(match t["ends"].as_str() {
+        Some(e) if superci_core::plane::day_of(e).is_some_and(|d| d * 86_400_000 < now_ms + 14 * 86_400_000) => ("bad", format!("Its token ends {e}: connect a new one before then")),
+        Some(e) => ("good", format!("Its token ends {e}")),
+        None => ("good", "Its token never ends".into()),
+    })
+}
+
+/// The runner services in a queue's order (its runners' words; Blacksmith, GitHub's own, …), each once: a job reaches them only through a
+/// route job, never by naming the CI's label in `runs-on` itself (that runs on its clouds and computers only).
+pub fn route_services(status: &Value, order: &[String]) -> Vec<&'static superci_core::vendors::Vendor> {
+    let records = records_in(status);
+    let mut found: Vec<&'static superci_core::vendors::Vendor> = vec![];
+    for x in order.iter().filter_map(|w| superci_core::vendors::vendor(records.provider_of(w))) {
+        if !found.iter().any(|f| f.word == x.word) { found.push(x) }
+    }
+    found
+}
+
+/// Their names as a sentence says them: "Blacksmith", "Blacksmith and GitHub", "Blacksmith, Namespace and GitHub".
+pub fn names_said(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The CI's queues (the default one first) and the default's name, from a control plane's status; one that does not
+/// know queues: `standard`, the only queue there is, as such a control plane runs every job (its order, `machine`,
+/// its CI's limits, any run).
+pub fn queues_in(status: &Value, machine: &superci_core::spec::Spec) -> (Vec<superci_core::plane::Queue>, String) {
+    use superci_core::plane::{Queue, Routing, STANDARD};
+    let default = status["routing"]["default_queue"].as_str().unwrap_or(STANDARD).to_string();
+    let queues = serde_json::from_value::<Vec<Queue>>(status["queues"].clone()).ok().filter(|_| status["queues"].is_array())
+        .unwrap_or_else(|| vec![superci_core::plane::standard_queue(&serde_json::from_value::<Routing>(status["routing"].clone()).unwrap_or_default(), machine)]);
+    (queues, default)
+}
+
+/// Jobs as their machines ran them: a machine that took another job's work than the one it was started for (GitHub
+/// gives a waiting job to any runner with its label) is listed as the job it ran, when that job is among them.
+pub fn as_ran(mut jobs: Vec<Value>) -> Vec<Value> {
+    let own: std::collections::HashMap<u64, Value> = jobs.iter().filter_map(|j| Some((j["job_id"].as_u64()?, j.clone()))).collect();
+    for j in jobs.iter_mut() {
+        let Some(ran) = j["ran"].as_u64().and_then(|id| own.get(&id)) else { continue };
+        j["started_for"] = j["job_id"].clone();
+        ["job_id", "name", "workflow", "run_id", "attempt", "repo", "conclusion"].into_iter().for_each(|field| j[field] = ran[field].clone());
+    }
+    jobs
 }

@@ -39,9 +39,11 @@ fn serve(dir: &std::path::Path, args: &[String], env: &[(&str, &str)]) -> Servic
         format!("--index={}", dir.join("index.json").display()), format!("--containerd={}", dir.join("none.sock").display())]).args(args)
         .stderr(std::fs::File::create(dir.join("log")).unwrap());
     for (k, v) in env { c.env(k, v); }
-    let s = Service(c.spawn().unwrap(), dir.to_path_buf());
+    let mut s = Service(c.spawn().unwrap(), dir.to_path_buf());
     let until = Instant::now() + Duration::from_secs(20);
-    while !s.socket().exists() { assert!(Instant::now() < until, "{}", s.log()); std::thread::sleep(Duration::from_millis(20)) }
+    // (Up once its socket takes a connection, not once the file is there: it is made a moment before it listens. One
+    // that ended meanwhile is given back as it is.)
+    while std::os::unix::net::UnixStream::connect(s.socket()).is_err() && s.0.try_wait().unwrap().is_none() { assert!(Instant::now() < until, "{}", s.log()); std::thread::sleep(Duration::from_millis(20)) }
     s
 }
 
@@ -91,6 +93,9 @@ fn what_the_program_is_told_amiss_is_said_and_its_service_says_it_is_ready() {
     // systemd's socket at a path too long for one: not told, up all the same; stopped as a terminal stops it.
     let dir = folder("longnotify");
     let s = serve(&dir, &[], &[("NOTIFY_SOCKET", &format!("/{}", "n".repeat(200)))]);
+    // (Up, and past telling systemd, before it is stopped.)
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.log().contains("answering on") { assert!(Instant::now() < until, "{}", s.log()); std::thread::sleep(Duration::from_millis(20)) }
     unsafe { libc::kill(s.0.id() as i32, libc::SIGINT); }
     let mut s = s;
     let until = Instant::now() + Duration::from_secs(10);

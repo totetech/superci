@@ -100,28 +100,62 @@ exec "$real" "$@"
 /// container's disk.
 ///
 /// An address that ends in its index's checksum (as `image-reader pack` names what it makes) is checked here: the
-/// index against the address, the reader program against the index (and the reader checks every piece).
+/// index against the address, the reader program against the index (and the reader checks every piece). In a container
+/// registry (`https://ghcr.io/v2/<repository>/blobs/sha256:<the index's checksum>`) each file is the blob of its own
+/// checksum, and a token for what anyone may read is taken where the registry's refusal says. A tag there
+/// (`https://ghcr.io/v2/<repository>/manifests/<tag>`, as `full-ubuntu24`, which SuperCI moves to each day's copy of
+/// GitHub's image) is read once as the job starts: the index its manifest names (`dev.superci.index`) is the one the
+/// job is pinned to, and checked as above.
 ///
 /// If the image cannot be had, the job does not run in the container's small image instead (it would fail there for
 /// want of tools, without saying why): what was set up is taken down, and the job fails at once saying so (`SUPERCI_FAIL`,
 /// as for a job nothing can run).
 const FULL_IMAGE: &str = r#"full_image() {
-  local img=/mnt/image root=/mnt/image/merged pin="${SUPERCI_IMAGE##*/}" why="" want dev
+  local img=/mnt/image root=/mnt/image/merged pin="${SUPERCI_IMAGE##*/}" why="" want dev blobs="" token=""
   case "$pin" in *[!0-9a-f]*) pin="" ;; esac
   [ ${#pin} -ge 16 ] || pin=""
+  local at="$SUPERCI_IMAGE"
+  case "$at" in */v2/*/blobs/sha256:*) blobs="${at%sha256:*}"; pin="${at##*sha256:}" ;; */v2/*/manifests/*) blobs="${at%manifests/*}blobs/"; pin="" ;; esac
+  # (A file at the address; from a registry, with its token once it asks for one. A fourth word: what is accepted.)
+  fetch() {
+    local code
+    if [ -n "$token" ]; then code=$(curl -sSL --retry 2 -m "$3" -o "$2" -D /tmp/image-headers -w '%{http_code}' -H "Accept: ${4:-*/*}" -H "Authorization: Bearer $token" "$1")
+    else code=$(curl -sSL --retry 2 -m "$3" -o "$2" -D /tmp/image-headers -w '%{http_code}' -H "Accept: ${4:-*/*}" "$1"); fi
+    if [ "$code" = 401 ] && [ -n "$blobs" ] && [ -z "$token" ]; then
+      local said realm
+      said=$(tr -d '\r' < /tmp/image-headers | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: Bearer //p' | head -1)
+      realm=$(echo "$said" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
+      [ -n "$realm" ] || return 1
+      token=$(curl -fsS --retry 2 -m 15 "$realm?service=$(echo "$said" | sed -n 's/.*service="\([^"]*\)".*/\1/p')&scope=$(echo "$said" | sed -n 's/.*scope="\([^"]*\)".*/\1/p')" | tr -d ' \n' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+      [ -n "$token" ] || return 1
+      fetch "$@"; return
+    fi
+    [ "$code" = 200 ]
+  }
   up() {
     sudo mkdir -p $img/file $img/lower $img/cache $img/up $img/work $root $img/docker || { why="no room for it on this machine"; return 1; }
-    curl -fsSL --retry 2 -m 15 -o /tmp/image-index.json "$SUPERCI_IMAGE/index.json" || { why="its index could not be fetched"; return 1; }
+    # (A tag: the index it names today, the address from here on.)
+    if [ -n "$blobs" ] && [ -z "$pin" ]; then
+      fetch "$at" /tmp/image-manifest.json 15 application/vnd.oci.image.manifest.v1+json || { why="its tag could not be read"; return 1; }
+      pin=$(tr -d ' \n' < /tmp/image-manifest.json | grep -o '"dev.superci.index":"sha256:[0-9a-f]\{64\}"' | cut -d: -f3 | tr -d '"')
+      [ -n "$pin" ] || { why="its tag names no image"; return 1; }
+      at="${blobs}sha256:$pin"
+      echo "superci: GitHub's full image, $at" >&2
+    fi
+    fetch "$( [ -n "$blobs" ] && echo "$at" || echo "$at/index.json")" /tmp/image-index.json 15 || { why="its index could not be fetched"; return 1; }
     if [ -n "$pin" ]; then case "$(sha256sum /tmp/image-index.json | cut -d' ' -f1)" in "$pin"*) ;; *) why="its index is not the one the address names"; return 1 ;; esac; fi
-    curl -fsSL --retry 2 -m 30 -o /tmp/image-reader "$SUPERCI_IMAGE/reader-x86_64" && chmod +x /tmp/image-reader || { why="its reader program could not be fetched"; return 1; }
     want=$(tr -d ' \n' < /tmp/image-index.json | grep -o '"x86_64":"[0-9a-f]\{64\}"' | cut -d'"' -f4)
+    fetch "$( [ -n "$blobs" ] && echo "${blobs}sha256:$want" || echo "$at/reader-x86_64")" /tmp/image-reader 30 && chmod +x /tmp/image-reader || { why="its reader program could not be fetched"; return 1; }
     if [ -n "$pin" ] || [ -n "$want" ]; then [ "$(sha256sum /tmp/image-reader | cut -d' ' -f1)" = "$want" ] || { why="its reader program is not the one its index names"; return 1; }; fi
-    sudo sh -c "nohup /tmp/image-reader '$SUPERCI_IMAGE' $img/file $img/cache > /tmp/image-reader.log 2>&1 & echo \$! > /tmp/image-reader.pid"
+    sudo sh -c "nohup /tmp/image-reader '$at' $img/file $img/cache > /tmp/image-reader.log 2>&1 & echo \$! > /tmp/image-reader.pid"
     for i in $(seq 1 600); do ls $img/file/* >/dev/null 2>&1 && break; sudo kill -0 "$(cat /tmp/image-reader.pid 2>/dev/null)" 2>/dev/null || break; sleep 0.05; done
     ls $img/file/* >/dev/null 2>&1 || { why="it did not come up ($(tail -1 /tmp/image-reader.log 2>/dev/null | tr -d '\r\n%' | cut -c1-160))"; return 1; }
     sudo mount -t squashfs -o loop,ro $img/file/* $img/lower || { why="it could not be mounted"; return 1; }
     dev=$(findmnt -n -o SOURCE $img/lower 2>/dev/null); [ -n "$dev" ] && echo 4096 | sudo tee /sys/block/${dev##*/}/queue/read_ahead_kb >/dev/null 2>&1
     sudo mount -t overlay overlay -o lowerdir=$img/lower,upperdir=$img/up,workdir=$img/work $root || { why="its writable layer could not be made"; return 1; }
+    # (Its top root's and its home not writable by others, as on GitHub's runners: tools that keep a cache under it
+    # (SWC, Go, Nix) refuse one whose parents another user could replace.)
+    sudo chown 0:0 $root && sudo chmod 755 $root && { [ ! -d $root/home/runner ] || sudo chmod go-w $root/home/runner; }
     sudo mount -t proc proc $root/proc && sudo mount --rbind /sys $root/sys && sudo mount --rbind /dev $root/dev || { why="it could not be set up"; return 1; }
     sudo mkdir -p $root/var/lib/docker $root/opt/actions-runner
     sudo mount --bind $img/docker $root/var/lib/docker && sudo mount --bind ${SUPERCI_RUNNER_DIR:-/home/runner} $root/opt/actions-runner || { why="it could not be set up"; return 1; }
@@ -130,9 +164,12 @@ const FULL_IMAGE: &str = r#"full_image() {
     printf '%s' "$SUPERCI_DOCKER" | sudo tee $root/usr/local/bin/docker >/dev/null && sudo chmod 755 $root/usr/local/bin/docker
     # The runner's files here are this machine's runner's: the image's must be the same one.
     [ "$(sudo chroot $root /usr/bin/id -u runner 2>/dev/null)" = "$(id -u)" ] || { why="its user runner is not this machine's (id $(id -u))"; return 1; }
+    # A queue with rules: the job-started hook that asks whether the job may use it (see SUPERCI_CHECK below), inside.
+    if [ -n "$SUPERCI_CHECK" ]; then echo "$SUPERCI_CHECK" | base64 -d | sudo tee $root/tmp/superci-check.sh >/dev/null && sudo chmod 755 $root/tmp/superci-check.sh || { why="it could not be set up"; return 1; }; hook=/tmp/superci-check.sh; fi
   }
+  local hook=""
   if up; then
-    exec sudo chroot $root /usr/bin/sudo -u runner -H bash -c 'while IFS= read -r l; do k=${l%%=*}; v=${l#*=}; v=${v#\"}; v=${v%\"}; case "$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) ;; *) [ "$k" != "$l" ] && export "$k=$v" ;; esac; done < /etc/environment; cd /opt/actions-runner && exec ./run.sh --jitconfig "$0"' "$SUPERCI_JIT"
+    exec sudo chroot $root /usr/bin/sudo -u runner -H bash -c 'while IFS= read -r l; do k=${l%%=*}; v=${l#*=}; v=${v#\"}; v=${v%\"}; case "$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) ;; *) [ "$k" != "$l" ] && export "$k=$v" ;; esac; done < /etc/environment; export LANG="${LANG:-C.UTF-8}"; [ -n "$1" ] && export ACTIONS_RUNNER_HOOK_JOB_STARTED=$1; cd /opt/actions-runner && exec ./run.sh --jitconfig "$0"' "$SUPERCI_JIT" "$hook"
   fi
   sudo umount -R -l $root >/dev/null 2>&1; sudo umount -l $img/lower >/dev/null 2>&1
   sudo kill "$(cat /tmp/image-reader.pid 2>/dev/null)" >/dev/null 2>&1; sudo umount -l $img/file >/dev/null 2>&1
@@ -144,10 +181,64 @@ const FULL_IMAGE: &str = r#"full_image() {
 
 /// What starts GitHub's runner in a Cloudflare container: inside GitHub's full image when one is set (`SUPERCI_IMAGE`; see
 /// `FULL_IMAGE`; a job whose image cannot be had fails saying so), else as the container's own image has it: the wrapper first (from SUPERCI_DOCKER), then the runner with
-/// its just-in-time configuration (from SUPERCI_JIT, kept off the command line).
-pub fn start() -> String { format!("{FULL_IMAGE}{PLAIN}") }
+/// its just-in-time configuration (from SUPERCI_JIT, kept off the command line). A queue with rules gives its runner a
+/// job-started hook (`SUPERCI_CHECK`, base64 of `aws::check_hook`'s script) that asks whether the job may use it.
+pub fn start() -> String {
+    // The full image bind-mounts this directory at /opt/actions-runner.
+    format!("(root=\"${{SUPERCI_RUNNER_DIR:-/home/runner}}\"; machine=\"Cloudflare, ${{SUPERCI_SIZE:-4 CPU, 12 GB}}\"\n{})\nunset SUPERCI_SIZE\n{KVM}{FULL_IMAGE}{PLAIN}", crate::github::SETUP_INFO)
+}
 
-const PLAIN: &str = r#"if [ -n "$SUPERCI_FAIL" ]; then printf '#!/bin/bash\necho %s | base64 -d\nexit 1\n' "$SUPERCI_FAIL" > /tmp/superci-fail.sh && chmod 755 /tmp/superci-fail.sh && export ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-fail.sh; fi
+/// A container's `/dev/kvm` is root's alone; GitHub's runner opens it to every user (its udev rule, mode 0666), so a
+/// job's VMs (an Android emulator, Firecracker) start as the runner user. Where there is none, nothing.
+const KVM: &str = "[ ! -c /dev/kvm ] || sudo chmod 666 /dev/kvm >/dev/null 2>&1 || :\n";
+
+const PLAIN: &str = r#"if [ -n "$SUPERCI_FAIL" ]; then printf '#!/bin/bash\necho %s | base64 -d\nexit 1\n' "$SUPERCI_FAIL" > /tmp/superci-fail.sh && chmod 755 /tmp/superci-fail.sh && export ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-fail.sh
+elif [ -n "$SUPERCI_CHECK" ]; then echo "$SUPERCI_CHECK" | base64 -d > /tmp/superci-check.sh && chmod 755 /tmp/superci-check.sh && export ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-check.sh || exit 1; fi
+unset SUPERCI_CHECK
 printf '%s' "$SUPERCI_DOCKER" | sudo tee /usr/local/bin/docker >/dev/null && sudo chmod 755 /usr/local/bin/docker
 unset SUPERCI_DOCKER
+# (/ and the runner's home not writable by others, as on GitHub's runners: Cloudflare's / belongs to a user the image
+# does not have, and the home is open to all.)
+sudo chown 0:0 / >/dev/null 2>&1; sudo chmod go-w / /home/runner >/dev/null 2>&1 || :
+# (UTF-8 as on GitHub's runners, whose machines set it: a container starts with no locale, and Ruby, Python and
+# others then read files as ASCII. A step's own LANG or LC_ALL still wins.)
+export LANG="${LANG:-C.UTF-8}"
 exec /home/runner/run.sh --jitconfig "$SUPERCI_JIT""#;
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn github_sees_the_container_size_and_cpu_even_before_the_full_image_starts() {
+        let dir = std::env::temp_dir().join(format!("superci-setup-{}", crate::crypto::random_id(10)));
+        std::fs::create_dir(&dir).unwrap();
+        let start = super::start();
+        let (setup, _) = start.split_once("full_image()").unwrap();
+        let run = || std::process::Command::new("bash").args(["-ec", setup])
+            .env("SUPERCI_RUNNER_DIR", &dir).env("SUPERCI_SIZE", "2 CPU, 8 GB").status().unwrap();
+        assert!(run().success());
+        let path = dir.join(".setup_info");
+        let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(info[0]["group"], "Machine");
+        assert!(info[0]["detail"].as_str().unwrap().starts_with("Cloudflare, 2 CPU, 8 GB\nCPU: "));
+        std::fs::remove_file(&path).unwrap();
+        // Simulate a guest that exposes its architecture but masks the CPU model.
+        let masked = format!("awk() {{ echo unknown; }}\nsysctl() {{ echo unknown; }}\nuname() {{ echo x86_64; }}\n{setup}");
+        assert!(std::process::Command::new("bash").args(["-ec", &masked])
+            .env("SUPERCI_RUNNER_DIR", &dir).status().unwrap().success());
+        let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(info[0]["detail"], "Cloudflare, 4 CPU, 12 GB\nCPU: x86_64");
+        std::fs::remove_file(&path).unwrap();
+        // A Linux machine without /dev/kvm says so, and one that says it has no Docker says that too.
+        let bare = format!("awk() {{ echo Xeon; }}\nsysctl() {{ echo Xeon; }}\nuname() {{ echo Linux; }}\n[ ! -c /dev/kvm ] || exit 3\ndocker='none in Modal'\n{setup}");
+        let status = std::process::Command::new("bash").args(["-ec", &bare]).env("SUPERCI_RUNNER_DIR", &dir).status().unwrap();
+        if status.code() != Some(3) {
+            assert!(status.success());
+            let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(info[0]["detail"], "Cloudflare, 4 CPU, 12 GB\nCPU: Xeon\nNested virtualization: none here (the label nested-virt=true asks for a machine with it)\nDocker: none in Modal");
+        }
+        std::fs::write(&path, "existing").unwrap();
+        assert!(run().success());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "existing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

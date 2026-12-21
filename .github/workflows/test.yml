@@ -8,6 +8,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      arch:
+        description: Linux architecture for the build and portable tests
+        type: choice
+        options: [x64, arm64]
+        default: x64
       only:
         description: A nextest filter (test(=name) | test(=other)); empty, every test and sweep
         type: string
@@ -15,15 +20,18 @@ on:
 
 permissions:
   contents: read
-  # (The layers jobs, quick, cancel the rest of the run when they fail: see their last step. The tests job is the
-  # last over, so its failure is left a failure.)
-  actions: write
 
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 env:
+  # Match scripts/compat.sh for the deeply nested debug builds of the mock cloud tests.
+  RUST_MIN_STACK: "16777216"
+  X64_TESTS: >-
+    ((package(=superci-host) | package(=superci-init)) & binary(=vm)) |
+    (package(=superci) & binary(=browser)) |
+    (package(=superci-layers) & (binary(=machine) | test(=a_layer_from_the_store_is_served_and_mounted_again_after_a_restart)))
   # What `./build.sh` makes that the tests need (the program crates carry it): kept between runs while the sources it
   # is built from are the same, so a run that changes tests alone does not build it again (as the Coverage workflow).
   PROGRAMS: |
@@ -36,45 +44,138 @@ env:
     target/aarch64-unknown-linux-musl/release/superci-cache
     target/aarch64-unknown-linux-musl/release/superci-layers
     target/x86_64-pc-windows-gnu/release/superci-cache.exe
+    target/vm
 
 jobs:
-  # Everything built once: the programs the binary carries (kept between runs while their sources stay) and the tests,
-  # compiled into one archive the test jobs run from without compiling again.
-  build:
+  # Only the extra checks below depend on which paths changed. Every PR and push to main runs the full suite.
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.diff.outputs.app }}
+      updater: ${{ steps.diff.outputs.updater }}
+      carrier: ${{ steps.diff.outputs.carrier }}
+      routing: ${{ steps.diff.outputs.routing }}
+    steps:
+      # A PR checkout is GitHub's merge commit. Its first parent is the base we compare with.
+      - uses: actions/checkout@v6
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE" ]; then exit 0; fi
+          git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"
+          changed=$(git diff --name-only "$BASE" HEAD)
+          if grep -qE '^crates/core/(src/(plane|hosts)|tests/plane)\.rs$' <<< "$changed"; then echo "routing=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -qE '^(crates/core/src/label_rows\.rs|\.github/workflows/superci\.yml)$' <<< "$changed"; then echo "carrier=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -qE '^apps/mac/' <<< "$changed"; then echo "app=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -qE '^(crates/host/src/(app_update|update)\.rs|\.github/check-mac-update\.sh)$' <<< "$changed"; then echo "updater=true" >> "$GITHUB_OUTPUT"; fi
+
+  # Compare with the previous release (crates/compat), including job placement and both
+  # control planes through the same jobs on every row (what each asks the clouds, answers, keeps, and reads of the
+  # other's), from its own core on crates.io; Modal's programs of both run on what each sends. A difference not in
+  # crates/compat/intended.json fails here, on the pull request, before it is merged. (The CLI's commands and kept state against the released program are Coverage's: they need the full build.)
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/compat-tag
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compat
+      # (As ./scripts/compat.sh runs it anywhere: the last release's tag and program, this CLI built with the programs
+      # it carries standing empty (reading a control plane uses none of them), every check required. Python runs
+      # Modal's programs.)
+      - run: ./scripts/compat.sh --stand-in
+
+  # Only changes to the menu or its updater need an Apple runner. All installation paths here are temporary.
+  mac-app:
+    needs: changes
+    if: needs.changes.outputs.app == 'true' || needs.changes.outputs.updater == 'true'
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: swift test --package-path apps/mac
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.updater == 'true'
+      - name: Install and roll back signed copies of SuperCI for Mac
+        if: needs.changes.outputs.updater == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: supercorp-ai/superci
+        run: bash .github/check-mac-update.sh
+
+  # Everything built once: the programs the binary carries (kept between runs while their sources stay) and the tests,
+  # compiled into one archive. Only consumers on the build's architecture can download that archive.
+  # The separate test-programs tarball contains explicit build targets for both architectures.
+  build:
+    needs: changes
+    # Upload the native archive for all events. Test and sweep jobs use this same architecture.
+    runs-on: &linux ${{ inputs.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    outputs:
+      arch: ${{ steps.key.outputs.arch }}
     # What the program carries, built for the tests with quicker settings (a release ships with LTO and one codegen
     # unit, for small programs; the tests do not care how small).
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # Keep the archive and temporary build files small on a job's disk. Debug assertions stay on.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_INCREMENTAL: "false"
     steps:
       - uses: actions/checkout@v6
       - id: key
-        run: echo "programs=programs-2-${{ runner.os }}-${{ hashFiles('build.sh', 'Cargo.lock', 'Cargo.toml', 'scripts/mkfs-erofs/**', 'crates/core/src/**', 'crates/core/Cargo.toml', 'crates/plane-*/src/**', 'crates/plane-*/Cargo.toml', 'crates/plane-cloudflare/wrangler.toml', 'crates/runners-cloudflare/src/**', 'crates/runners-cloudflare/Cargo.toml', 'crates/runners-cloudflare/wrangler.toml', 'crates/cache/src/**', 'crates/cache/Cargo.toml', 'crates/layers/src/**', 'crates/layers/Cargo.toml', 'crates/layers/build.rs', 'crates/layers/assets/**', 'crates/layers/proto/**') }}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "arch=$RUNNER_ARCH" >> "$GITHUB_OUTPUT"
+          echo "programs=programs-3-${{ runner.os }}-${{ hashFiles('build.sh', 'Cargo.lock', 'Cargo.toml', 'scripts/mkfs-erofs/**', 'scripts/mke2fs/**', 'crates/vm-init/src/**', 'crates/vm-init/Cargo.toml', 'crates/core/src/**', 'crates/providers/src/**', 'crates/providers/Cargo.toml', 'crates/core/Cargo.toml', 'crates/core/build.rs', 'providers/**', 'crates/plane-*/src/**', 'crates/plane-*/Cargo.toml', 'crates/plane-cloudflare/wrangler.toml', 'crates/runners-cloudflare/src/**', 'crates/runners-cloudflare/Cargo.toml', 'crates/runners-cloudflare/wrangler.toml', 'crates/cache/src/**', 'crates/cache/Cargo.toml', 'crates/layers/src/**', 'crates/layers/Cargo.toml', 'crates/layers/build.rs', 'crates/layers/assets/**', 'crates/layers/proto/**') }}" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,x86_64-pc-windows-gnu,wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      # Restore the packaged binaries after the Rust cache, which also restores target/.
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ startsWith(github.job, 'layers') && 'layers' || github.job }}
+      # Restore once, after the Rust cache has cleaned target/. All programs have explicit targets.
       - uses: actions/cache/restore@v4
         id: programs
         with:
           path: ${{ env.PROGRAMS }}
           key: ${{ steps.key.outputs.programs }}
+      # (Restored: as new as the checkout, which they are, the key being what they are built from. Kept with their old
+      # times, a release build's check took every one for older than its sources, and refused them.)
+      - name: The programs restored, dated now
+        if: steps.programs.outputs.cache-hit == 'true'
+        run: for p in $PROGRAMS; do [ ! -e "$p" ] || find "$p" -exec touch {} +; done
       # (No cache of Zig's own: one of 250 MB a run filled the repository's cache, and the Rust cache was evicted.)
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
           use-cache: false
-      # (cargo-zigbuild built, downloaded; worker-build has no build to download: compiled once, then kept by the Rust
-      # cache.)
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild,cargo-nextest
+      - name: GitHub CLI for Worker tools on Slim
+        if: steps.programs.outputs.cache-hit != 'true'
+        run: command -v gh >/dev/null || sudo sh crates/layers/e2e/apt-install.sh gh
       - name: worker-build
         if: steps.programs.outputs.cache-hit != 'true'
-        run: cargo install --locked worker-build@0.8.7
+        uses: ./.github/actions/worker-build
+      - name: worker-build's programs, fetched with this run's token
+        if: steps.programs.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/worker-tools.sh
       - name: Build
         if: steps.programs.outputs.cache-hit != 'true'
         run: ./build.sh
@@ -87,13 +188,26 @@ jobs:
           key: ${{ steps.key.outputs.programs }}
       - name: The tests, compiled into one archive
         run: cargo nextest archive --workspace --archive-file tests.tar.zst
+      - name: Check the carrier template and job assignments
+        if: needs.changes.outputs.carrier == 'true' || needs.changes.outputs.routing == 'true'
+        run: |
+          cargo nextest run --workspace -E 'package(=superci-core) & (
+            test(the_carrier_asks_with_its_token_and_drops_it_before_the_job) |
+            test(how_a_job_itself_ended_is_kept_apart_from_whether_a_machine_ran_it) |
+            test(github_sizes_never_shrink_to_fit_a_computer))'
       - uses: actions/upload-artifact@v4
         with:
-          name: tests
+          name: tests-${{ runner.arch }}
           retention-days: 1
-          path: |
-            tests.tar.zst
-            ${{ env.PROGRAMS }}
+          path: tests.tar.zst
+      # GitHub's artifact ZIP drops executable bits. Keep them on the VM tools for the x64 tests.
+      - name: Archive the programs
+        run: printf '%s\n' "$PROGRAMS" | tar -cf test-programs.tar -T -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-programs
+          retention-days: 1
+          path: test-programs.tar
 
   # What a release needs, checked beside the tests (from the programs the build made): the program for Windows, the
   # crates as crates.io would get them, the installer.
@@ -109,11 +223,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@v2
+      - *rust-cache
       # (After the Rust cache: what it restores of target/ would take the programs' place.)
       - uses: actions/download-artifact@v4
         with:
-          name: tests
+          name: test-programs
+      # (Dated now, not as built: the checkout above is newer than the build was, and the release build refuses a
+      # program older than what it is built from.)
+      - name: Extract the programs
+        run: tar -m -xf test-programs.tar && rm test-programs.tar
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -121,20 +239,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
-      - name: The program for Windows builds
-        run: cargo zigbuild --release --target x86_64-pc-windows-gnu -p superci
-      - name: The crates pack and build as crates.io would get them
-        run: ./scripts/crates-publish.sh --dry-run
-      - name: The installer installs the latest release
-        run: |
-          SUPERCI_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
-          "$RUNNER_TEMP/bin/superci" --version
+      - uses: ./.github/actions/release-checks
 
   # The tests, in four parts side by side, run from the build's archive (unpacked where it was built, so the paths
   # compiled into the tests are where they were). Each sweep's scenario runs once here.
   test:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: *linux
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -142,30 +253,41 @@ jobs:
         part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # The archive also includes the compatibility tests. Each partition needs the same release tag.
+      - uses: ./.github/actions/compat-tag
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - uses: actions/download-artifact@v4
         with:
-          name: tests
-      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
-      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
+          name: tests-${{ runner.arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-programs
+      - name: Extract the programs
+        run: tar -xf test-programs.tar && rm test-programs.tar
       - name: Public resolvers
-        run: |
-          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
-          sudo systemctl restart systemd-resolved
-          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
-          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
+        run: bash .github/public-resolvers.sh
       # (The layer store's tests make EROFS files as the converter does, and serve them as root.)
       - name: mkfs.erofs
-        run: sudo sh crates/layers/e2e/apt-mirrors.sh && sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq erofs-utils >/dev/null
+        run: sudo sh crates/layers/e2e/apt-install.sh erofs-utils
+      # Parallel Worker tests share npx's cache on this runner.
+      - name: Install Wrangler before the Worker tests
+        run: npx -y wrangler@4.149.0 --version
       - name: Part ${{ matrix.part }} of the tests
         env:
           ONLY: ${{ inputs.only }}
         run: |
           set -- --profile ci --partition count:${{ matrix.part }}/4 --no-fail-fast
-          if [ -n "$ONLY" ]; then set -- "$@" -E "$ONLY"; fi
-          cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite "$@"
+          filter="not ($X64_TESTS)"
+          if [ -n "$ONLY" ]; then
+            filter="($filter) & ($ONLY)"
+            set -- "$@" --no-tests=pass
+          fi
+          set -- "$@" -E "$filter"
+          cargo-nextest nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite "$@"
       # (Each test's time, for Coverage's parts: see `times`.)
       - uses: actions/upload-artifact@v4
         if: always() && inputs.only == ''
@@ -174,10 +296,61 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
 
+  # The VM and layer-mount suites need KVM or EROFS, and the browser suite needs Chrome. Use the x64 runner
+  # for those tests. Only compile again when the archive was built on Arm.
+  test-x64:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SUPERCI_NO_SKIPS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.build.outputs.arch != 'X64'
+      - uses: Swatinem/rust-cache@v2
+        if: needs.build.outputs.arch != 'X64'
+      - uses: actions/download-artifact@v4
+        if: needs.build.outputs.arch == 'X64'
+        with:
+          name: tests-${{ runner.arch }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-programs
+      - name: Extract the programs
+        run: tar -xf test-programs.tar && rm test-programs.tar
+      - uses: ./.github/actions/vm-kit
+      - name: The kernel's EROFS
+        run: sudo modprobe erofs && grep erofs /proc/filesystems
+      - name: The x64 tests
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          filter="$X64_TESTS"
+          set -- --profile ci --no-fail-fast
+          if [ -n "$ONLY" ]; then
+            filter="($filter) & ($ONLY)"
+            set -- "$@" --no-tests=pass
+          fi
+          if [ "${{ needs.build.outputs.arch }}" = X64 ]; then
+            cargo-nextest nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite "$@" -E "$filter"
+          else
+            cargo nextest run -p superci-host -p superci-init -p superci -p superci-layers "$@" -E "$filter"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.only == ''
+        with:
+          name: junit-x64
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
   # Each test's time from this run, over the last kept, kept for the Coverage workflow to deal its parts by (newest
   # first, `.github/test-times.json` where none is kept): the parts stay of about the same length as tests come and go.
   times:
-    needs: test
+    needs: [test, test-x64]
     if: always() && needs.test.result != 'skipped' && inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -207,7 +380,7 @@ jobs:
   sweeps:
     needs: build
     if: github.event_name != 'workflow_dispatch' || inputs.only == ''
-    runs-on: ubuntu-latest
+    runs-on: *linux
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -223,17 +396,30 @@ jobs:
           tool: cargo-nextest
       - uses: actions/download-artifact@v4
         with:
-          name: tests
-      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
-      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
+          name: tests-${{ runner.arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-programs
+      - name: Extract the programs
+        run: tar -xf test-programs.tar && rm test-programs.tar
       - name: Public resolvers
-        run: |
-          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
-          sudo systemctl restart systemd-resolved
-          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
-          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
+        run: bash .github/public-resolvers.sh
+      - name: Install Wrangler before the Worker sweeps
+        run: npx -y wrangler@4.149.0 --version
       - name: Slice ${{ matrix.part }} of every sweep's faults
-        run: cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast -E 'binary(~sweep_) | test(~holds_with_each_call_and_store_operation_failing) | (package(superci-core) & binary(=plane) & test(every_test_here))'
+        run: cargo-nextest nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast -E 'binary(~sweep_) | test(~holds_with_each_call_and_store_operation_failing) | (package(superci-core) & binary(=plane) & test(every_test_here))'
+
+  aws-rollout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: aws-rollout
+      - name: Test the AWS controller with the deployed job layout
+        run: cargo test --locked -p superci-plane-aws --features single-job-partition
 
   tote-services:
     if: github.event_name != 'workflow_dispatch' || inputs.only == ''
@@ -262,7 +448,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - *rust-cache
       - uses: actions/setup-go@v6
         with:
           go-version-file: crates/layers/conformance/go.mod
@@ -274,12 +460,6 @@ jobs:
         run: |
           go test -c -o conformance.test .
           sudo SUPERCI_LAYERS="$GITHUB_WORKSPACE/target/debug/superci-layers" ./conformance.test -test.count=1 -test.v
-      # One job failed: the rest of the run is cancelled, so a failure is known at once.
-      - name: Stop the run
-        if: failure()
-        run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   # Docker with superci-layers against Docker as it comes, on the machines' versions and the newest: the same work
   # both ways, the same results (crates/layers/e2e/docker.sh).
@@ -297,25 +477,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - *rust-cache
       - name: superci-layers
         run: cargo build -p superci-layers
-      # (Public resolvers for the runner and Docker's containers and builds: GitHub's Ubuntu runners could not resolve
-      # Ubuntu's archive through their own, 2026-11-11. Kept beside what the runner sets.)
       - name: Public resolvers
-        run: |
-          sudo mkdir -p /etc/systemd/resolved.conf.d && printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' | sudo tee /etc/systemd/resolved.conf.d/public.conf >/dev/null
-          sudo systemctl restart systemd-resolved
-          sudo mkdir -p /etc/docker && { sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}'; } | jq '. + {"dns": ["1.1.1.1", "8.8.8.8"]}' | sudo tee /etc/docker/daemon.json.new >/dev/null
-          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json && sudo systemctl restart docker
+        run: bash .github/public-resolvers.sh
       - name: Docker ${{ matrix.docker }} with containerd ${{ matrix.containerd }}
         run: |
           docker build --progress=plain --build-arg DOCKER='${{ matrix.docker }}' --build-arg CONTAINERD='${{ matrix.containerd }}' -t e2e crates/layers/e2e
           docker volume create e2e-lib
           docker run --rm --privileged -e IMAGES=mirror.gcr.io/library -v "$PWD/target/debug/superci-layers:/superci-layers:ro" -v e2e-lib:/var/lib e2e
-      # One job failed: the rest of the run is cancelled, so a failure is known at once.
-      - name: Stop the run
-        if: failure()
-        run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}

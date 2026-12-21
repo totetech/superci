@@ -62,7 +62,8 @@ if kind == "jobs":
     ns["time"] = mock.Mock(time=lambda: 1_790_000_000, sleep=lambda s: None, monotonic=lambda: clock[0])
     notice = "https://plane.example/interrupted?runner=superci-abc-7&t=0123456789abcdef"
     assert ns["run_job"]("J", None, notice) == {"exit": 0}
-    ns["subprocess"].Popen.assert_called_once_with(["/home/runner/run.sh", "--jitconfig", "J"], cwd="/home/runner", start_new_session=True)
+    ns["subprocess"].Popen.assert_called_once_with(ns["runner_command"]("J"), cwd="/home/runner", start_new_session=True)
+    assert "machine='Modal Functions'" in ns["runner_command"]("J")[2]
     assert told == []
     assert ns["run_job"]("J", None, notice) == {"preempted": True}
     assert ns["subprocess"].Popen.call_count == 1, "no runner started again"
@@ -149,7 +150,7 @@ if kind == "jobs":
     told_at = []
     ns["urllib"] = mock.Mock(); ns["urllib"].request.urlopen.side_effect = lambda r, timeout: told_at.append(real_time.time()) or mock.Mock()
     ns["subprocess"], ns["time"], ns["threading"], ns["os"] = RealProcesses, real_time, real_threading, real_os
-    ns["runner_command"] = lambda jit, fail: [run_sh]
+    ns["runner_command"] = lambda jit, fail, check=None: [run_sh]
     # (Only this test's listener: the computer running the test may run GitHub's own runner, never to be interrupted.)
     def ours():
         found = []
@@ -189,7 +190,7 @@ async def started(fails=None, **asked):
     modal.reset_mock()
     call = mock.Mock(object_id="fc-1")
     modal.Function.from_name.return_value.with_options.return_value.spawn.aio = mock.AsyncMock(side_effect=fails, return_value=call)
-    q = {"jit": "J", "cpu": 8, "ram_gb": 16, "max_minutes": 60, "function": True, "notice": "https://plane.example/interrupted?runner=r&t=t", **asked}
+    q = {"jit": "J", "cpu": 8, "cores": 8, "ram_gb": 16, "max_minutes": 60, "function": True, "notice": "https://plane.example/interrupted?runner=r&t=t", **asked}
     if kind == "launcher":
         ns["verify"] = lambda *_: None
         ns["web"]()
@@ -205,9 +206,18 @@ async def started(fails=None, **asked):
 said = asyncio.run(started(image="ghcr.io/acme/ci:1", image_secret="ghcr-read", gpu="T4"))
 assert said == ({"id": "fc-1", "kind": "function", "image": "ghcr.io/acme/ci:1"} if kind == "launcher" else {"id": "fc-1"}), said
 modal.Function.from_name.assert_called_once_with("superci-functions-abc", name("ghcr.io/acme/ci:1", "ghcr-read"))
-modal.Function.from_name.return_value.with_options.assert_called_once_with(cpu=(4.0, 4.0), memory=(16384, 16384), timeout=3600, gpu="T4")
+modal.Function.from_name.return_value.with_options.assert_called_once_with(cpu=(8.0, 8.0), memory=(16384, 16384), timeout=3600, gpu="T4")
 modal.Function.from_name.return_value.with_options.return_value.spawn.aio.assert_called_once_with("J", None, "https://plane.example/interrupted?runner=r&t=t")
 modal.Sandbox.create.aio.assert_not_called()
+# A queue's check (base64 of its hook): passed on to the Function; its runner's hook asks before the job's steps.
+asyncio.run(started(check="Q0hFQ0s="))
+modal.Function.from_name.return_value.with_options.return_value.spawn.aio.assert_called_once_with("J", None, "https://plane.example/interrupted?runner=r&t=t", "Q0hFQ0s=")
+checked = ns["runner_command"]("J", None, "Q0hFQ0s=")
+assert checked[:2] == ["bash", "-c"] and checked[4:] == ["J", "Q0hFQ0s="]
+assert "export ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-check.sh || exit 1" in checked[2]
+failing = ns["runner_command"]("J", "V0hZ", "Q0hFQ0s=")
+assert "superci-fail.sh" in failing[2] and "superci-check.sh" not in failing[2], failing
+assert ns["runner_command"]("J")[2].endswith('export LANG="${LANG:-C.UTF-8}"\nexec /home/runner/run.sh --jitconfig "$1"')
 # A Function not deployed: the job is told how to deploy it.
 said = asyncio.run(started(NotFoundError("Function not found")))
 assert said["error"].startswith("Modal refused: no Function run in the app superci-functions-abc") and "`superci runners create modal`" in said["error"] and said.get("status", 400) == 400, said

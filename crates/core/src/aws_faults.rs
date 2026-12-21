@@ -335,7 +335,7 @@ fn a_network_of_the_accounts_own_is_looked_up_holding_with_each_call_failing() {
 
 /// A launch of `types` (spot or not), in `network` if any.
 fn launch<'a>(types: &'a [String], network: Option<&'a Network>, spot: bool, timer: Option<&'a dyn crate::io::Timer>, clock: Option<&'a dyn Clock>, skip: &'a [(String, String)]) -> Launch<'a> {
-    Launch { region: "us-east-1", network, image: "ami-1", types, user_data: "#!/bin/bash\necho hi\n", disk_gb: 30, clock, skip, disk_mibs: 125, disk_iops: 3000, tags: &[], spot, os: "linux", avoid: &[], timer, jitter_ms: 0, fleet: true, store_disk: Some((20, 125)) }
+    Launch { region: "us-east-1", network, image: "ami-1", types, user_data: "#!/bin/bash\necho hi\n", disk_gb: 30, clock, skip, disk_mibs: 125, disk_iops: 3000, tags: &[], spot, os: "linux", avoid: &[], timer, jitter_ms: 0, fleet: true, admission: None, deadline_ms: None, quoted_spot: None, store_disk: Some((20, 125)) }
 }
 
 struct NoWait;
@@ -435,7 +435,7 @@ fn small_readings_of_aws_s_words_take_every_shape() {
     assert_eq!((budget_name("p1"), budget_role_name("p1"), stop_policy_name("p1")), ("superci-p1".into(), "superci-budget-p1".into(), "superci-stop-p1".into()));
     assert!(spot_quota_link("eu-north-1").ends_with(SPOT_CPU_QUOTA));
     assert_eq!((cpus("t3.micro"), cpus("m7a.weird")), (1, 0));
-    for (region, usd) in [("us-west-1", 0.096), ("eu-north-1", 0.0836), ("ap-south-1", 0.0912), ("ca-central-1", 0.088), ("eu-west-2", 0.0928), ("eu-central-1", 0.0952), ("eu-west-1", 0.088), ("us-east-1", 0.08), ("nowhere-1", 0.096)] { assert_eq!(disk_gb_month(region), usd) }
+    for (region, usd) in [("us-west-1", 0.096), ("eu-north-1", 0.0836), ("ap-south-1", 0.0912), ("ca-central-1", 0.088), ("eu-west-2", 0.0928), ("eu-central-1", 0.0952), ("eu-west-1", 0.088), ("us-east-1", 0.08), ("nowhere-1", 0.096)] { assert_eq!(disk_gb_month(region, 0), usd) }
     assert_eq!(image_flavor("my-own-image-*"), "my-own-image");
     // A table's row with one cell, and a region that is none: left out.
     assert!(published_images("### `k`\n\n| Region | AMI ID |\n| only |\n| |\n| US-EAST-1 | `ami-0123456789abcdef0` |\n", "k").is_empty());
@@ -471,9 +471,11 @@ fn small_readings_of_aws_s_words_take_every_shape() {
 
 #[test]
 fn a_machines_start_up_script_refuses_what_it_cannot_put_together() {
-    for bad in ["http://a.example/x", "https://a.example/x y"] { assert!(runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into() }, 60, "linux", Some(bad)).is_err(), "{bad}") }
+    for bad in ["http://a.example/x", "https://a.example/x y"] { assert!(runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into(), check: None }, 60, "linux", Some(bad)).is_err(), "{bad}") }
     assert!(runner_user_data_for(&crate::io::Work::GitLab { url: "https://gitlab.com".into(), token: "t".into() }, 60, "windows", None).unwrap_err().contains("GitHub jobs only"));
-    assert!(runner_user_data_for(&crate::io::Work::GitHub { jit: "not base64!".into() }, 60, "windows", None).is_err());
+    assert!(runner_user_data_for(&crate::io::Work::GitHub { jit: "not base64!".into(), check: None }, 60, "windows", None).is_err());
+    // A queue's check at an address that cannot be one: no start script (the job never runs unchecked).
+    for os in ["linux", "windows"] { assert!(runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into(), check: Some("http://plane.example/x".into()) }, 60, os, None).is_err(), "{os}") }
     let gitlab = runner_user_data_for(&crate::io::Work::GitLab { url: "https://gitlab.com".into(), token: "t".into() }, 60, "linux", Some("https://a.example/n?x=1")).unwrap();
     assert!(gitlab.contains("pkill -TERM -f /tmp/gitlab-runner"));
     assert!(runner_user_data_for(&crate::io::Work::Fail { jit: "abc".into(), why: "eA==".into() }, 60, "linux", Some("https://a.example/n")).is_ok());

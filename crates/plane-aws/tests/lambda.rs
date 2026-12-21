@@ -111,8 +111,15 @@ fn url_event(method: &str, path: &str, headers: Value, body: &str) -> Value {
 }
 
 fn item(aws: &Aws, key: &str) -> Option<String> {
-    let p = key.split(':').next().unwrap();
-    aws.items.lock().unwrap().get(&(TABLE.to_string(), p.to_string(), key.to_string())).and_then(|i| i["v"]["S"].as_str().map(str::to_string))
+    aws.items.lock().unwrap().get(&(TABLE.to_string(), part(key), key.to_string())).and_then(|i| i["v"]["S"].as_str().map(str::to_string))
+}
+
+/// The partition the function keeps a key in: its kind, and for a job one of sixteen shards (FNV-1a of the key).
+fn part(key: &str) -> String {
+    let kind = key.split(':').next().unwrap();
+    if cfg!(feature = "single-job-partition") || kind != "job" { return kind.to_string() }
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("job.{}", hash % 16)
 }
 
 fn aws() -> Aws {
@@ -161,18 +168,46 @@ fn the_control_plane_answers_its_url_sweeps_and_wakes_itself_as_lambda_runs_it()
     // One left by a sweep cut off long ago is not waited for.
     aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:sweeping".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:sweeping" }, "v": { "S": (now_ms() - 600_000).to_string() } }));
     assert_eq!(runtime.invoke(json!({ "superci": "sweep" })).1, json!({ "swept": true }));
-    // Its own wake-up: the time waited out, then a sweep, its note gone.
-    aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:waking".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:waking" }, "v": { "S": now_ms().to_string() } }));
+    // Its own wake-up consumes only the exact reservation that dispatched it.
+    let at = now_ms() + 1500;
+    aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:waking".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:waking" }, "v": { "S": at.to_string() } }));
     let began = Instant::now();
-    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": now_ms() + 1500 })).1, json!({ "swept": true }));
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": at })).1, json!({ "swept": true }));
     assert!(began.elapsed() >= Duration::from_millis(1200), "waited for its time: {:?}", began.elapsed());
-    assert_eq!(item(&aws, "aws:waking"), None);
+    assert_eq!(item(&aws, "aws:waking"), Some("0".into()));
+    // An older delivery must not erase the next wake or run its sweep.
+    let old_at = now_ms() - 1;
+    let replacement = now_ms() + 200;
+    aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:waking".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:waking" }, "v": { "S": replacement.to_string() } }));
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": old_at })).1, json!({ "swept": false, "superseded": true }));
+    assert_eq!(item(&aws, "aws:waking"), Some(replacement.to_string()));
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": replacement })).1, json!({ "swept": true }));
+    // A busy sweep must not swallow an earlier launch retry. It may have read
+    // its job snapshot before that job arrived, and so may schedule no retry.
+    aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:sweeping".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:sweeping" }, "v": { "S": now_ms().to_string() } }));
+    let retry = now_ms() + 50;
+    aws.items.lock().unwrap().insert((TABLE.into(), "aws".into(), "aws:waking".into()), json!({ "p": { "S": "aws" }, "k": { "S": "aws:waking" }, "v": { "S": retry.to_string() } }));
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": retry })).1, json!({ "swept": false }));
+    let rearmed_ticket = item(&aws, "aws:waking").unwrap();
+    let reservation: Value = serde_json::from_str(&rearmed_ticket).unwrap();
+    let rearmed = reservation["at"].as_u64().unwrap();
+    assert!(rearmed >= now_ms() + 700 && rearmed <= now_ms() + 1000);
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": retry })).1, json!({ "swept": false, "superseded": true }));
+    assert_eq!(item(&aws, "aws:waking"), Some(rearmed_ticket));
+    aws.items.lock().unwrap().remove(&(TABLE.into(), "aws".into(), "aws:sweeping".into()));
+    assert_eq!(runtime.invoke(json!({ "superci": "wake", "at": rearmed, "token": reservation["token"] })).1, json!({ "swept": true }));
     assert!(aws.unanswered.lock().unwrap().iter().all(|u| !u.contains("dynamodb")), "{:?}", aws.unanswered.lock().unwrap());
 }
 
 /// A stand-in for mkfs.erofs: the tar it is given, written where it is told (its last argument); a tar that says
 /// "refuse" refused.
+/// (Written once: a test writing it again while another runs it is refused, "text file busy".)
 fn mkfs_dir() -> std::path::PathBuf {
+    static MADE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(made_mkfs).clone()
+}
+
+fn made_mkfs() -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("superci-lambda-converter-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join("mkfs.erofs");
@@ -316,7 +351,7 @@ fn a_batch_read_dynamodb_never_processes_is_read_key_by_key() {
     let (id, (body, signature)) = github.queue("tests", "superci/cpu=2", now_ms());
     let event = url_event("POST", "/webhook", json!({ "x-github-event": "workflow_job", "x-hub-signature-256": signature, "content-type": "application/json" }), &String::from_utf8(body).unwrap());
     assert_eq!(runtime.invoke(event).1["statusCode"].as_u64(), Some(202));
-    let unprocessed = json!({ "Responses": { TABLE: [] }, "UnprocessedKeys": { TABLE: { "Keys": [{ "p": { "S": "job" }, "k": { "S": format!("job:{id}") } }] } } });
+    let unprocessed = json!({ "Responses": { TABLE: [] }, "UnprocessedKeys": { TABLE: { "Keys": [{ "p": { "S": part(&format!("job:{id}")) }, "k": { "S": format!("job:{id}") } }] } } });
     aws.fail("DynamoDB_20120810.BatchGetItem", 200, &unprocessed.to_string(), None);
     let began = Instant::now();
     assert_eq!(runtime.invoke(json!({ "superci": "sweep" })).1, json!({ "swept": true }));
@@ -450,4 +485,73 @@ fn the_converter_says_which_step_s3_or_mkfs_did_not_take() {
     let _f = start(&at, "http://127.0.0.1:9", &[("SUPERCI_CONVERTER", "1"), ("LAMBDA_TASK_ROOT", dir.to_str().unwrap())]);
     let done = runtime.invoke(job(&blob, "layers/staging/x", bucket)).1;
     assert!(error(&done).starts_with("fetching the blob") && done["unsaid"].is_string(), "{done}");
+}
+
+#[test]
+fn a_priority_waiting_wake_progresses_while_an_older_sweep_is_busy() {
+    let aws = aws();
+    for (key, value) in [("AWS_WAITING_RETRY_BATCH", "1"), ("AWS_GLOBAL_VCPU_LIMIT", "8"), ("AWS_LAUNCH_INTERVAL_MS", "1000"),
+        ("ROUTING", r#"{"order":[{"cloud":"aws","max_jobs":0},{"cloud":"aws-on-demand","off":true}]}"#)] {
+        aws.put(&format!("/superci/{PLANE}/{key}"), value);
+    }
+    let (runtime, at) = Runtime::serve();
+    let _f = start(&at, &aws.url, &[("PLANE_ID", PLANE), ("TABLE", TABLE), ("AWS_LAMBDA_FUNCTION_NAME", TABLE)]);
+    assert_eq!(runtime.invoke(url_event("GET", "/health", json!({}), "")).1["statusCode"], 200);
+    let put = |key: &str, value: String| {
+        aws.items.lock().unwrap().insert((TABLE.into(), part(key), key.into()),
+            json!({"p":{"S":part(key)},"k":{"S":key},"v":{"S":value}}));
+    };
+    let now = now_ms();
+    let waiting = json!({"job_id":71,"run_id":3,"repo":"acme/app","state":"waiting","at_ms":now-60_000,
+        "installation_id":42,"cloud":"aws","label":"superci/spot=true","seen_in_progress":false});
+    serde_json::from_value::<superci_core::plane::Job>(waiting.clone()).expect("production-shaped queued job fixture");
+    put("job:71", waiting.to_string());
+    // The health request built the empty indexes; a queued job is indexed by keep() in production.
+    put("live:71", "1".into());
+    put("aws:sweeping", now.to_string());
+    put("aws:waking", now.to_string());
+    let answer = runtime.invoke(json!({"superci":"wake","at":now}));
+    assert_eq!(answer, ("response".into(), json!({"swept":false})));
+    let job: Value = serde_json::from_str(&item(&aws, "job:71").unwrap()).unwrap();
+    assert_eq!(job["state"], "waiting");
+    assert!(job["error"].is_string(), "the priority placement was attempted despite the occupied sweep mutex: {job}");
+    assert_eq!(item(&aws, "aws:waiting-retry-cursor"), Some("job:71".into()));
+    assert_eq!(item(&aws, "aws:sweeping"), Some(now.to_string()), "the older maintenance sweep retains its lock");
+    let lease: Value = serde_json::from_str(&item(&aws, "launch-lease:aws-priority-waiting").unwrap()).unwrap();
+    assert_eq!(lease["until_ms"], 0, "the priority pass released only its own lease");
+    assert!(aws.unanswered.lock().unwrap().iter().all(|u| !u.contains("dynamodb")), "{:?}", aws.unanswered.lock().unwrap());
+}
+
+#[test]
+fn a_priority_dispatched_worker_is_handled_without_waiting_for_a_sweep() {
+    let aws = aws();
+    for (key, value) in [("AWS_WAITING_RETRY_BATCH", "8"), ("AWS_GLOBAL_VCPU_LIMIT", "8"), ("AWS_LAUNCH_INTERVAL_MS", "500"),
+        ("AWS_PLANNING_INTERVAL_MS", "250"),
+        ("ROUTING", r#"{"order":[{"cloud":"aws","max_jobs":0},{"cloud":"aws-on-demand","off":true}]}"#)] {
+        aws.put(&format!("/superci/{PLANE}/{key}"), value);
+    }
+    let (runtime, at) = Runtime::serve();
+    let _f = start(&at, &aws.url, &[("PLANE_ID", PLANE), ("TABLE", TABLE), ("AWS_LAMBDA_FUNCTION_NAME", TABLE)]);
+    assert_eq!(runtime.invoke(url_event("GET", "/health", json!({}), "")).1["statusCode"], 200);
+    let put = |key: &str, value: String| {
+        let p = part(key);
+        aws.items.lock().unwrap().insert((TABLE.into(), p.clone(), key.into()), json!({"p":{"S":p},"k":{"S":key},"v":{"S":value}}));
+    };
+    let now = now_ms();
+    let mut waiting = json!({"job_id":71,"run_id":3,"repo":"acme/app","state":"waiting","at_ms":now-60_000,
+        "installation_id":42,"cloud":"aws","label":"superci/spot=true","seen_in_progress":false});
+    serde_json::from_value::<superci_core::plane::Job>(waiting.clone()).expect("production-shaped dispatched job");
+    put("job:71", waiting.to_string()); put("live:71", "1".into()); put("aws:sweeping", now.to_string());
+    assert_eq!(runtime.invoke(json!({"superci":"later","what":"retry job:71","at":now+20})),
+        ("response".into(), json!({"retried":true})));
+    let job: Value = serde_json::from_str(&item(&aws, "job:71").unwrap()).unwrap();
+    assert_eq!(job["state"], "waiting"); assert!(job["error"].as_str().is_some_and(|why| why.contains("runs 0 at once")));
+    assert_eq!(item(&aws, "aws:sweeping"), Some(now.to_string()));
+    // A delayed/duplicated worker never revives a job canceled in the meantime.
+    waiting["state"] = "cancelled".into(); put("job:71", waiting.to_string());
+    assert_eq!(runtime.invoke(json!({"superci":"later","what":"retry job:71","at":now})).0, "response");
+    assert_eq!(serde_json::from_str::<Value>(&item(&aws, "job:71").unwrap()).unwrap()["state"], "cancelled");
+    assert_eq!(runtime.invoke(json!({"superci":"later","what":"start job:71","at":now})).0, "error");
+    assert_eq!(runtime.invoke(json!({"superci":"later","what":"retry job:71","at":now_ms()+60_000})).0, "error");
+    assert!(aws.unanswered.lock().unwrap().iter().all(|u| !u.contains("ec2")), "no machine API is reached for the blocked/canceled worker");
 }

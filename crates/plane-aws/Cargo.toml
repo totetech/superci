@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Build the first rollout against the existing layout so rollback sees every job.
+single-job-partition = []
+
 [[bin]]
 name = "bootstrap"
 path = "src/main.rs"

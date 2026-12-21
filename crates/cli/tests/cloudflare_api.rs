@@ -47,13 +47,21 @@ fn a_cloudflare_control_plane_is_deployed_given_its_containers_shown_and_deleted
     assert!(!ok && said.contains("Your control plane is in this Cloudflare account already"), "{said}");
     let (ok, said) = run(&["status", "--plane=cfplane00001"]);
     assert!(ok && said.contains("Control plane Cloudflare · Acme") && said.contains("https://superci.acme.workers.dev"), "{said}");
-    // Its own containers: the image prepared, the container application made, switched on.
+    // Its own containers: the image prepared, the container application made, switched on; into a queue made first,
+    // and that one alone. A queue there is none of: refused before anything is made.
+    let (ok, said) = run(&["runners", "create", "cloudflare", "--plane=cfplane00001", "--queue=nope"]);
+    assert!(!ok && said.contains("nope is no queue of this CI: make it first (`superci queues create nope`)."), "{said}");
+    let (ok, said) = run(&["queues", "create", "small", "--plane=cfplane00001"]);
+    assert!(ok, "{said}");
     step("04-containers");
-    let (ok, said) = run(&["runners", "create", "cloudflare", "--plane=cfplane00001"]);
-    assert!(ok && said.contains("cloudflare runs jobs now."), "{said}");
+    let (ok, said) = run(&["runners", "create", "cloudflare", "--plane=cfplane00001", "--queue=small"]);
+    // (The only runner: the default queue keeps it too, as it keeps one at least.)
+    assert!(ok && said.contains("cloudflare runs jobs now, in the queue small, and in the default queue too: it keeps one runner at least, and cloudflare is the only one."), "{said}");
+    let order = |queue: &str| { let (_, said) = run(&["queues", "retrieve", queue, "--plane=cfplane00001", "--json"]); serde_json::Deserializer::from_str(&said).into_iter::<serde_json::Value>().next().and_then(Result::ok).map(|v| v["queue"]["order"].clone()) };
+    assert_eq!((order("small"), order("standard")), (Some(serde_json::json!(["cloudflare"])), Some(serde_json::json!(["cloudflare"]))));
     assert_eq!(served.aws.worker_settings("superci").into_iter().find(|(k, _)| k == "CONTAINERS").map(|(_, v)| v).as_deref(), Some("on"));
-    let (ok, said) = run(&["runners", "list", "--plane=cfplane00001"]);
     // With no number set, the 20 it runs at once is said, never left out as if there were no limit.
+    let (ok, said) = run(&["runners", "list", "--plane=cfplane00001"]);
     assert!(ok && said.contains("1. cloudflare") && said.contains("up to 20 jobs at once"), "{said}");
     // Secrets on Cloudflare: the Worker hands its control plane those a run is given with each request, so a
     // control plane there keeps 12, about 4.8 KB each; past either, refused before anything is written.
@@ -74,7 +82,7 @@ fn a_cloudflare_control_plane_is_deployed_given_its_containers_shown_and_deleted
     // The dashboard: its Runners and Add runners pages, Cloudflare's spending read.
     step("05-dashboard");
     let (_child, link) = common::dashboard(&home);
-    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=runners&c=cfplane00001&fragment=1").1) }).find(|p| p.contains("Cloudflare") && !p.contains("Reading your control plane")).unwrap_or_default();
+    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=routing&c=cfplane00001&fragment=1").1) }).find(|p| p.contains("Cloudflare") && !p.contains("Reading your control plane")).unwrap_or_default();
     assert!(page.contains("Cloudflare Containers"), "{page}");
     drop(_child);
     // Taken out, then the control plane deleted with its Worker and container application.
@@ -248,7 +256,7 @@ fn cloudflare_then_modal(workspace: &str) {
     assert!(ok && said.contains("1. cloudflare") && said.contains("2. modal"), "{said}");
     step("06-dashboard");
     let (_child, link) = common::dashboard(&home);
-    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=runners&c=cfplane00002&fragment=1").1) }).find(|p| p.contains("Modal") && !p.contains("Reading your control plane")).unwrap_or_default();
+    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=routing&c=cfplane00002&fragment=1").1) }).find(|p| p.contains("Modal") && !p.contains("Reading your control plane")).unwrap_or_default();
     assert!(page.contains("Cloudflare") && page.contains("Modal"), "{page}");
     drop(_child);
     // Everything moved to the Modal one: its settings and history, then its runners (Cloudflare's through an agent
@@ -300,7 +308,7 @@ fn a_cloudflare_control_planes_containers_are_set_and_cloudflare_and_modal_contr
     std::fs::write(&file, kept.to_string()).unwrap();
     let step = |name: &str| served.aws.replaying(&std::fs::read_to_string(format!("{}/fixtures/update/{name}.jsonl", env!("CARGO_MANIFEST_DIR"))).unwrap(), &[]);
     let run = |id: &str, args: &[&str]| {
-        let o = common::command(&home).args(args).env("SUPERCI_NEW_PLANE_ID", id).output().unwrap();
+        let o = common::command(&home).args(args).env("SUPERCI_NEW_PLANE_ID", id).env("SUPERCI_PAUSE_MS", "1").output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
     };
     step("01-deploy-cf");
@@ -324,8 +332,31 @@ fn a_cloudflare_control_planes_containers_are_set_and_cloudflare_and_modal_contr
     step("05-update-cf");
     let (ok, said) = run("", &["planes", "update", "cfplane00003", "--plane=cfplane00003"]);
     assert!(ok && said.contains(&format!("Updated to {}", env!("CARGO_PKG_VERSION"))), "{said}");
+    // A settings outage or another Worker's identity must stop the update before any upload.
+    let uploads = || served.aws.asked.lock().unwrap().iter().filter(|a| a["method"] == "PUT" && a["url"].as_str().unwrap_or_default().ends_with("/workers/scripts/superci")).count();
+    let before = uploads();
+    assert!(before > 0);
+    for (status, reply) in [
+        (503, r#"{"success":false,"errors":[{"code":10000,"message":"Unavailable"}]}"#),
+        (200, r#"{"success":true,"result":{"bindings":[]}}"#),
+        (200, r#"{"success":true,"result":{"bindings":[{"name":"PLANE_ID","text":"cfplane00004","type":"plain_text"}]}}"#),
+    ] {
+        step("05-update-cf");
+        served.aws.fail("/workers/scripts/superci/settings", status, reply, Some(1));
+        let (ok, said) = run("", &["planes", "update", "cfplane00003", "--plane=cfplane00003"]);
+        assert!(!ok && said.contains("Could not verify control plane cfplane00003"), "{said}");
+        assert_eq!(uploads(), before);
+    }
+    // The same successful upload can leave the old version answering for longer than the CLI waits.
+    cf.answer_as("0.23.3", &[]);
+    step("05-update-cf");
+    let (ok, said) = run("", &["planes", "update", "cfplane00003", "--plane=cfplane00003"]);
+    assert!(!ok && said.contains(&format!("Update sent. The control plane has yet to report version {}.", env!("CARGO_PKG_VERSION"))), "{said}");
+    assert!(!said.contains("Updated to"), "{said}");
+    cf.answer_as("", &[]);
     step("06-update-md");
-    let (ok, said) = run("", &["planes", "update", "mdplane00003", "--plane=mdplane00003"]);
+    // (Approved too: on this version already, it changes no job's machine, and goes ahead as without.)
+    let (ok, said) = run("", &["planes", "update", "mdplane00003", "--plane=mdplane00003", "--confirm"]);
     assert!(ok && said.contains(&format!("Updated to {}", env!("CARGO_PKG_VERSION"))), "{said}");
     // (Its old container stopped as the new one starts, unless Modal says jobs still run in its own app.)
     assert!(last_command().contains("modal.Sandbox.list(app_id=app.app_id)") && last_command().contains("modal deploy --strategy=recreate app.py") && last_command().contains("superci-plane-mdplane00003"), "{}", last_command());

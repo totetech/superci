@@ -4,6 +4,8 @@
 //! `superci/disk=200/disk-speed=500/scratch=ramdisk`, `superci/family=m8a+r8a`, `superci/region=us-east-1`. One way to say each thing, and the
 //! same keys as `superci machine update` takes. Nothing has to be created first; the machine registers with GitHub
 //! under the exact label the job used, so only jobs asking for the same can take it.
+//! The isolated pilot also accepts `/scope=repo-run-attempt-job-shard`: routing metadata on the raw job label,
+//! never a machine setting or default. Distinct scopes keep otherwise identical jobs from sharing runners.
 use serde::{Deserialize, Serialize};
 
 /// A machine as asked for. Unset parts are the default machine's, then each cloud's standard machine.
@@ -32,6 +34,9 @@ pub struct Spec {
     /// jobs', used them (see `layers::plan`); `false`, Docker as it comes, nothing kept after it (`docker-cache=false`:
     /// to time a job cold, or a job the cache does not suit); `true`, from its start whatever its last run used.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub docker_cache: Option<bool>,
+    /// A machine whose jobs can start VMs of their own (`/dev/kvm`, as GitHub's x64 runner has): `nested-virt=true`.
+    /// Only asked for, never refused: unset, any machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub nested_virt: bool,
     /// Its disk's speed on AWS, when not left to the machine's size (see `disk_speed`): MiB a second, and IOPS.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_mibs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_iops: Option<u32>,
@@ -45,10 +50,19 @@ pub struct Spec {
     /// Only this AWS region (`region=us-east-1`): for a job that must start where its network is (a NAT gateway, a
     /// peered VPC in one region). AWS's runners that start machines there; others pass it on down the order.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub region: Option<String>,
+    /// The queue a job goes to (`queue=release`): its rows, its machine, who may use it. Unset (or `queue=default`): the CI's default
+    /// queue. A label's only: never a machine's, nor a default's.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub queue: Option<String>,
 }
 
 /// What a label can say: its keys, in the order they are written when a label is made from a machine.
-pub const KEYS: [&str; 15] = ["cpu", "ram", "disk", "disk-speed", "disk-iops", "arch", "os", "image", "gpu", "family", "scratch", "provider", "region", "spot", "docker-cache"];
+pub const KEYS: [&str; 17] = ["cpu", "ram", "disk", "disk-speed", "disk-iops", "arch", "os", "image", "gpu", "family", "scratch", "provider", "region", "spot", "docker-cache", "nested-virt", "queue"];
+
+/// Whether a word can name a queue: 2 to 32 lowercase letters, digits and dashes, no dash first or last, and not
+/// `default` (what a label without `queue=`, or with `queue=default`, goes to: the CI's default queue, whatever it is called).
+pub fn queue_name(word: &str) -> bool {
+    (2..=32).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !word.starts_with('-') && !word.ends_with('-') && word != "default"
+}
 
 /// Whether a word is an AWS region's name: `us-east-1`, `ap-southeast-2`, `us-gov-west-1`.
 pub fn aws_region(name: &str) -> bool {
@@ -77,12 +91,14 @@ pub fn valid_image_name(name: &str) -> Result<(), String> {
 pub const UBUNTU_26_FROM_MS: u64 = 1_795_046_400_000;
 
 /// How a label is written, for a job whose label is not understood.
-const HOW: &str = "A label says a machine as key=value pairs after its name, like superci/cpu=8/ram=32. The keys: cpu, ram, disk, disk-speed, disk-iops, arch, os, image, gpu, family, scratch, provider, spot, docker-cache";
+const HOW: &str = "A label says a machine as key=value pairs after its name, like superci/cpu=8/ram=32. The keys: cpu, ram, disk, disk-speed, disk-iops, arch, os, image, gpu, family, scratch, provider, region, spot, docker-cache, nested-virt, queue";
 
 /// The AWS machine families a label may name: what a job's CPUs come from (compute, general, memory), AMD and arm64,
-/// and those with a local NVMe disk. Each with its memory for each CPU (GB).
-pub const FAMILIES: [(&str, u32); 28] = [("c8a", 2), ("c7a", 2), ("m8a", 4), ("m7a", 4), ("r8a", 8), ("r7a", 8), ("c8i", 2), ("c7i", 2), ("m8i", 4), ("m7i", 4), ("c8g", 2), ("c7g", 2), ("m8g", 4), ("m7g", 4), ("r8g", 8), ("r7g", 8),
-    ("c8id", 2), ("c6id", 2), ("m8id", 4), ("m6id", 4), ("r8id", 8), ("r6id", 8), ("c8gd", 2), ("c7gd", 2), ("m8gd", 4), ("m7gd", 4), ("r8gd", 8), ("r7gd", 8)];
+/// and those with a local NVMe disk. Each with its memory for each CPU (GB). Graviton5's (`c9g`, `m9g`, `r9g` and those
+/// with a local disk) only when a label names them, until they are tried live with the runner image.
+pub const FAMILIES: [(&str, u32); 34] = [("c8a", 2), ("c7a", 2), ("m8a", 4), ("m7a", 4), ("r8a", 8), ("r7a", 8), ("c8i", 2), ("c7i", 2), ("m8i", 4), ("m7i", 4), ("c8g", 2), ("c7g", 2), ("m8g", 4), ("m7g", 4), ("r8g", 8), ("r7g", 8),
+    ("c8id", 2), ("c6id", 2), ("m8id", 4), ("m6id", 4), ("r8id", 8), ("r6id", 8), ("c8gd", 2), ("c7gd", 2), ("m8gd", 4), ("m7gd", 4), ("r8gd", 8), ("r7gd", 8),
+    ("c9g", 2), ("m9g", 4), ("r9g", 8), ("c9gd", 2), ("m9gd", 4), ("r9gd", 8)];
 
 /// What AWS includes with a disk at no extra price: MiB a second, and IOPS.
 pub const DISK_MIBS_INCLUDED: u32 = 125;
@@ -152,6 +168,15 @@ impl Spec {
             let Some((key, value)) = pair.split_once('=') else { return Err(format!("“{pair}” in runs-on: {label} is not a key=value. {HOW}")) };
             if said.contains(&key) { return Err(format!("{key} is said twice in runs-on: {label}")) }
             said.push(key);
+            // Pilot extension: keep the raw label for GitHub/JIT matching, without introducing a machine key
+            // that could be inherited, change sizing, or alter Spot/provider selection. GitHub folds label case.
+            if key == "scope" {
+                if label.len() > 255 { return Err("a scoped runner label is at most 255 ASCII characters".into()) }
+                if !(1..=96).contains(&value.len()) || !value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+                    return Err("scope is 1 to 96 ASCII letters, digits, hyphens or underscores".into());
+                }
+                return Ok(());
+            }
             s.set(key, value).map_err(|e| format!("{e} (runs-on: {label})"))
         });
         Some(set.and_then(|_| s.check().map_err(|e| format!("{e} (runs-on: {label})"))).map(|_| s))
@@ -183,6 +208,11 @@ impl Spec {
             "region" => self.region = Some(if aws_region(value) { value.to_string() } else { return Err(format!("region is an AWS region (us-east-1), not “{value}”")) }),
             "spot" => self.spot = Some(one_of(&["true", "false"])? == "true"),
             "docker-cache" => self.docker_cache = Some(one_of(&["true", "false"])? == "true"),
+            "nested-virt" => self.nested_virt = one_of(&["true"]).map_err(|_| format!("nested-virt is true (a machine whose jobs can start VMs), not “{value}”"))? == "true",
+            // (`default`: the CI's default queue, as a label without the key, so a workflow can choose between a
+            // queue and the default in one expression; no queue is ever named so.)
+            "queue" if value == "default" => self.queue = None,
+            "queue" => self.queue = Some(if queue_name(value) { value.to_string() } else { return Err(format!("queue is the name of one of your queues (2 to 32 lowercase letters, digits and dashes), not “{value}”")) }),
             _ => return Err(format!("“{key}” is not a key a label has. {HOW}")),
         }
         Ok(())
@@ -213,7 +243,7 @@ impl Spec {
     pub fn pairs(&self) -> Vec<(&'static str, String)> {
         let n = |v: Option<u32>| v.map(|n| n.to_string());
         [("cpu", n(self.cpu)), ("ram", n(self.ram_gb)), ("disk", n(self.disk_gb)), ("disk-speed", n(self.disk_mibs)), ("disk-iops", n(self.disk_iops)), ("arch", self.arch.clone()), ("os", self.os.clone()),
-            ("image", self.image.clone()), ("gpu", self.gpu.clone()), ("family", Some(self.families.join("+")).filter(|f| !f.is_empty())), ("scratch", self.scratch.clone()), ("provider", self.cloud.clone()), ("region", self.region.clone()), ("spot", self.spot.map(|s| s.to_string())), ("docker-cache", self.docker_cache.map(|s| s.to_string()))]
+            ("image", self.image.clone()), ("gpu", self.gpu.clone()), ("family", Some(self.families.join("+")).filter(|f| !f.is_empty())), ("scratch", self.scratch.clone()), ("provider", self.cloud.clone()), ("region", self.region.clone()), ("spot", self.spot.map(|s| s.to_string())), ("docker-cache", self.docker_cache.map(|s| s.to_string())), ("nested-virt", self.nested_virt.then(|| "true".to_string()))]
             .into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
     }
 
@@ -230,11 +260,14 @@ impl Spec {
             image: self.image.clone().or_else(|| default.image.clone().filter(|_| self.os.as_deref().is_none_or(|o| o == "linux"))),
             gpu: self.gpu.clone().or_else(|| default.gpu.clone()),
             cloud: self.cloud.clone().or_else(|| default.cloud.clone()), spot: self.spot.or(default.spot), docker_cache: self.docker_cache.or(default.docker_cache),
+            nested_virt: self.nested_virt || default.nested_virt,
             disk_mibs: self.disk_mibs.or(default.disk_mibs), disk_iops: self.disk_iops.or(default.disk_iops),
             scratch: self.scratch.clone().or_else(|| default.scratch.clone()),
             families: if self.families.is_empty() { default.families.clone() } else { self.families.clone() },
             // (Not the default's region for a label that names another provider.)
             region: self.region.clone().or_else(|| default.region.clone().filter(|_| self.cloud.as_deref().is_none_or(|c| c == "aws"))),
+            // (A label's alone: a queue's or the CI's machine never says one.)
+            queue: self.queue.clone(),
         }
     }
 
@@ -303,6 +336,8 @@ pub struct Capacity {
     /// Whether it can put a job's files in memory or on a machine's own NVMe disk, and has machine families to
     /// name, when a label asks (AWS).
     #[serde(default)] pub scratch: bool,
+    /// Whether its machines' jobs can start VMs of their own (`/dev/kvm` the job's user can open).
+    #[serde(default)] pub nested_virt: bool,
 }
 
 /// A machine as a place starts it.
@@ -333,6 +368,7 @@ impl Capacity {
         if s.scratch.is_some() && s.os() != "linux" { return Err("a RAM disk or a local disk on Linux only".into()) }
         if s.localdisk() && s.gpu.is_some() { return Err("no GPU machines with a local disk to ask for".into()) }
         if s.os() == "windows" && s.arch() != "x64" { return Err("Windows on x64 only".into()) }
+        if s.nested_virt && !self.nested_virt { return Err("no nested virtualization (nested-virt=true)".into()) }
         let gpu = match s.gpu.as_deref() {
             None => None,
             Some(_) if self.gpus.is_empty() => return Err("no GPUs".into()),
@@ -352,19 +388,19 @@ impl Capacity {
     /// AWS: any size EC2 has, x64 and arm64, Linux and Windows, spot or on-demand; standard 4 CPU, 8 GB, 60 GB disk.
     /// GPUs: NVIDIA T4 (g4dn), L4 (g6), A10G (g5), L40S (g6e), one per machine.
     pub fn aws() -> Self { Capacity { max_cpu: 192, max_ram_gb: 1536, max_disk_gb: 16_000, arch: vec!["x64".into(), "arm64".into()], os: vec!["linux".into(), "windows".into()], on_demand: true, images: vec!["ubuntu26".into(), "ubuntu24".into(), "ubuntu22".into()], own_images: false,
-        std_cpu: 4, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: ["t4", "l4", "a10g", "l40s"].map(String::from).to_vec(), scratch: true } }
+        std_cpu: 4, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: ["t4", "l4", "a10g", "l40s"].map(String::from).to_vec(), scratch: true, nested_virt: false } }
     /// Cloudflare containers, sized per job: 1 to 4 CPU, at least 3 GB per CPU, up to 12 GB and 20 GB disk, x64. CPU is
     /// billed only while used, so the standard machine is the largest: 4 CPU, 12 GB, 20 GB.
     pub fn cloudflare() -> Self { Capacity { max_cpu: 4, max_ram_gb: 12, max_disk_gb: 20, arch: vec!["x64".into()], os: vec!["linux".into()], on_demand: true, images: vec!["ubuntu24".into()], own_images: false,
-        std_cpu: 4, std_ram_gb: 12, std_disk_gb: 20, ram_per_cpu: 4, min_ram_per_cpu: 3, gpus: vec![], scratch: false } }
+        std_cpu: 4, std_ram_gb: 12, std_disk_gb: 20, ram_per_cpu: 4, min_ram_per_cpu: 3, gpus: vec![], scratch: false, nested_virt: true } }
     /// Modal sandboxes (non-preemptible, x64); standard 2 CPU, 8 GB; any of Modal's GPUs, one per sandbox; GitHub's
     /// runner image, or one of the control plane's own.
     pub fn modal() -> Self { Capacity { max_cpu: 64, max_ram_gb: 336, max_disk_gb: 512, arch: vec!["x64".into()], os: vec!["linux".into()], on_demand: true, images: vec!["ubuntu24".into()], own_images: true,
-        std_cpu: 2, std_ram_gb: 8, std_disk_gb: 64, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: GPUS.map(String::from).to_vec(), scratch: false } }
+        std_cpu: 2, std_ram_gb: 8, std_disk_gb: 64, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: GPUS.map(String::from).to_vec(), scratch: false, nested_virt: false } }
     /// GCP Compute Engine through a launcher (spot machines, x64, Linux); up to 64 CPU, 256 GB and 500 GB disk, no GPUs;
     /// standard 2 CPU, 8 GB, 60 GB disk.
     pub fn gcp() -> Self { Capacity { max_cpu: 64, max_ram_gb: 256, max_disk_gb: 500, arch: vec!["x64".into()], os: vec!["linux".into()], on_demand: true, images: vec!["ubuntu24".into()], own_images: false,
-        std_cpu: 2, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: vec![], scratch: false } }
+        std_cpu: 2, std_ram_gb: 8, std_disk_gb: 60, ram_per_cpu: 4, min_ram_per_cpu: 0, gpus: vec![], scratch: false, nested_virt: false } }
 }
 
 /// EC2 instance types for a machine, best first (fallbacks for when one has no spot capacity): the smallest size with
@@ -442,6 +478,38 @@ fn aws_gpu_types(gpu: &str, s: &Spec) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_job_scope_is_only_routing_metadata_and_never_a_machine_default() {
+        let plain = "superci/cpu=8/ram=16/image=ubuntu22/family=c8a+c7a/spot=true";
+        let expected = Spec::parse(plain, "superci").unwrap().unwrap();
+        let default = Spec { cpu: Some(2), ram_gb: Some(8), cloud: Some("aws".into()), ..Default::default() };
+        for scope in ["77-41082235486-1-e2e-1", "77-41082235486-1-e2e-16", "78-41082235486-2-E2E-1"] {
+            let label = format!("{plain}/scope={scope}");
+            let scoped = Spec::parse(&label, "superci").unwrap().unwrap();
+            assert_eq!(scoped, expected);
+            assert_eq!(scoped.or(&default), expected.or(&default));
+            assert_eq!(aws_instance_types(&scoped), ["c8a.2xlarge", "c7a.2xlarge"]);
+            assert_eq!(scoped.on_demand(), false);
+            assert_eq!(scoped.label("superci"), expected.label("superci"));
+        }
+        assert!(!KEYS.contains(&"scope"));
+        assert!(Spec::default().set("scope", "not-a-machine-setting").is_err());
+    }
+
+    #[test]
+    fn pilot_job_scope_is_bounded_and_duplicates_or_unsafe_values_fail() {
+        let parse = |s: &str| Spec::parse(s, "superci").unwrap();
+        assert!(parse(&format!("superci/scope={}", "a".repeat(96))).is_ok());
+        for value in ["".to_string(), "a".repeat(97), "a b".into(), "a,b".into(), "a=b".into(), "a+b".into(), "é".into(), "a\n".into()] {
+            assert!(parse(&format!("superci/scope={value}")).is_err(), "{value:?}");
+        }
+        assert!(parse("superci/scope=a/scope=b").unwrap_err().contains("said twice"));
+        assert!(parse("superci/scope=a/SCOPE=b").unwrap_err().contains("said twice"));
+        assert!(parse("superci/scope=a/unknown=b").is_err());
+        let long_base = "a".repeat(160);
+        assert!(Spec::parse(&format!("{long_base}/scope={}", "b".repeat(96)), &long_base).unwrap().is_err());
+    }
 
     #[test]
     fn a_label_naming_another_kind_of_machine_does_not_take_the_defaults_kind() {
@@ -536,7 +604,14 @@ mod tests {
         // What is not understood says so, with how a label is written: a key that is none, a value out of range or
         // not one of its words, a pair with no "=", a key said twice.
         let err = |label: &str| Spec::parse(label, "superci").unwrap().unwrap_err();
-        assert!(err("superci/cores=8").starts_with("“cores” is not a key a label has. A label says a machine as key=value pairs after its name, like superci/cpu=8/ram=32. The keys: cpu, ram, disk, disk-speed, disk-iops, arch, os, image, gpu, family, scratch, provider, spot, docker-cache"), "{}", err("superci/cores=8"));
+        assert!(err("superci/cores=8").starts_with("“cores” is not a key a label has. A label says a machine as key=value pairs after its name, like superci/cpu=8/ram=32. The keys: cpu, ram, disk, disk-speed, disk-iops, arch, os, image, gpu, family, scratch, provider, region, spot, docker-cache, nested-virt, queue"), "{}", err("superci/cores=8"));
+        // A queue, by its name: a label's alone (a default never gives one); `default` is the default queue, as no queue= is.
+        let q = Spec::parse("superci/queue=release/cpu=8", "superci").unwrap().unwrap();
+        assert_eq!((q.queue.as_deref(), q.cpu, q.or(&Spec { queue: Some("other".into()), cpu: Some(2), ..Default::default() }).queue.as_deref()), (Some("release"), Some(8), Some("release")));
+        assert_eq!(Spec::default().or(&Spec { queue: Some("other".into()), ..Default::default() }).queue, None);
+        assert_eq!(Spec::parse("superci/queue=default/cpu=4", "superci").unwrap().unwrap(), Spec::parse("superci/cpu=4", "superci").unwrap().unwrap());
+        for bad in ["superci/queue=x", "superci/queue=-x", "superci/queue=x-", "superci/queue=Re_lease"] { assert!(err(bad).contains("queue is the name of one of your queues"), "{bad}: {}", err(bad)) }
+        assert!(queue_name("gpu-a100") && !queue_name(&"q".repeat(33)));
         assert_eq!(err("superci/cpu=500"), "cpu is a number of CPUs from 1 to 192, not “500” (runs-on: superci/cpu=500)");
         assert_eq!(err("superci/arch=arm"), "arch is x64 or arm64, not “arm” (runs-on: superci/arch=arm)");
         assert!(err("superci/cpu=8/ondemand").starts_with("“ondemand” in runs-on: superci/cpu=8/ondemand is not a key=value."));
@@ -572,6 +647,11 @@ mod tests {
         assert_eq!(aws_instance_types(&Spec::parse("superci/cpu=16/ram=64/family=c8a", "superci").unwrap().unwrap()), ["c8a.8xlarge"], "larger, for the memory asked");
         assert!(Capacity::aws().refuses(&pinned).is_none() && Capacity::modal().refuses(&pinned).is_some());
         // A family says its architecture; what does not go together is said at once.
+        let graviton5 = Spec::parse("superci/family=m9g", "superci").unwrap().unwrap();
+        assert_eq!((graviton5.arch(), aws_instance_types(&graviton5)), ("arm64", vec!["m9g.xlarge".to_string()]));
+        let local = Spec::parse("superci/cpu=8/family=c9gd/scratch=localdisk", "superci").unwrap().unwrap();
+        assert_eq!(aws_instance_types(&local), vec!["c9gd.2xlarge".to_string()]);
+        assert!(!aws_instance_types(&Spec { arch: Some("arm64".into()), ..Default::default() }).iter().any(|t| t.contains("9g")), "Graviton5 only when named");
         let arm = Spec::parse("superci/family=m8g", "superci").unwrap().unwrap();
         assert_eq!((arm.arch(), Capacity::aws().refuses(&arm), aws_instance_types(&arm)), ("arm64", None, vec!["m8g.xlarge".to_string()]));
         assert_eq!(err("superci/arch=x64/family=m8g"), "m8g machines are arm64, and the label says arch=x64 (runs-on: superci/arch=x64/family=m8g)");
@@ -617,6 +697,25 @@ mod tests {
         assert!(size("superci/cpu=8").unwrap_err().contains("4 CPU"));
         assert!(size("superci/disk=40").unwrap_err().contains("20 GB disk"));
         assert_eq!(Capacity::aws().fit(&Spec { cpu: Some(8), ..Default::default() }), Ok(Size { cpu: 8, ram_gb: 32, disk_gb: 60, gpu: None }));
+    }
+
+    #[test]
+    fn nested_virtualization_is_asked_for_and_goes_where_jobs_can_start_vms() {
+        let s = Spec::parse("superci/nested-virt=true", "superci").unwrap().unwrap();
+        assert!(s.nested_virt);
+        assert_eq!(s.label("superci"), "superci/nested-virt=true");
+        assert_eq!(Spec::parse("superci/nested-virt=false", "superci").unwrap().unwrap_err(), "nested-virt is true (a machine whose jobs can start VMs), not “false” (runs-on: superci/nested-virt=false)");
+        assert!(super::HOW.contains("nested-virt") && super::KEYS.contains(&"nested-virt"));
+        // (Cloudflare's containers have /dev/kvm; SuperCI's AWS machines and Modal's sandboxes do not.)
+        assert!(Capacity::cloudflare().fit(&s).is_ok());
+        assert_eq!(Capacity::aws().fit(&s).unwrap_err(), "no nested virtualization (nested-virt=true)");
+        assert_eq!(Capacity::modal().fit(&s).unwrap_err(), "no nested virtualization (nested-virt=true)");
+        assert!(Capacity::aws().fit(&Spec::default()).is_ok());
+        // (The default machine may say it; a label without it then has it too.)
+        assert!(Spec::default().or(&s).nested_virt && s.or(&Spec::default()).nested_virt && !Spec::default().or(&Spec::default()).nested_virt);
+        let mut set = Spec::default();
+        set.set("nested-virt", "true").unwrap();
+        assert_eq!(set, s);
     }
 
     #[test]

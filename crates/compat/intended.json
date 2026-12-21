@@ -1,0 +1,140 @@
+{
+  "cli reads · * · the last release's CLI on this control plane · runners list": {
+    "was": "*",
+    "now": "*",
+    "why": "GitHub's free allowance said as its plan's included usage (it is billed in dollars now), where it said included minutes (see plane · *label_rows…free): the one line of `superci runners list` that says it.",
+    "users": "none: shown, read by nothing"
+  },
+  "cli reads · *label_rows.owners[*].vendors[*].free": {
+    "was": "the plan's included minutes",
+    "now": "the plan's included usage",
+    "why": "Words the dashboard shows of GitHub's row: GitHub's plans include usage of larger runners, not only minutes.",
+    "users": "none: shown, read by nothing"
+  },
+  "cli reads · *settings_version": {
+    "was": "*",
+    "now": "*",
+    "why": "The order saved as it was shown, once (see plane · *settings_version): the settings' version is one more.",
+    "users": "migration: on update each CI's saved order becomes the order the dashboard and CLI showed it; no job goes elsewhere"
+  },
+  "cli reads · taken out · the last release's CLI on this control plane · *": {
+    "was": "*",
+    "now": "*",
+    "why": "Jobs go only to the order's places: the job only AWS could run, AWS taken out, is refused (see plane · taken out · *); its pages say so.",
+    "users": "none: only an order changed on this version is read so; each CI's order is saved as it was shown on update"
+  },
+  "cli reads · time * · *runner_id": {
+    "was": "*",
+    "now": null,
+    "why": "The late sweep takes a runner back from GitHub before it ends that runner's machine (as the idle and gone sweeps do since #186): one whose job never came is removed from GitHub, its id no longer kept.",
+    "users": "none: the job ends as before; the id was of a runner GitHub no longer has"
+  },
+  "modal · * · updated · * · asked.cores[*]": {
+    "was": "*",
+    "now": "×2",
+    "why": "A job on Modal gets as many cores as the CPUs it asks for, where it got half: faster, about 1.4× the cost an hour. The memory, GPU and time asked are the same.",
+    "users": "approval: modal-cores"
+  },
+  "plane · * · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · aws.LaunchTemplateData.TagSpecification.2.*": {
+    "was": null,
+    "now": "*",
+    "why": "Spot fleet templates copy the instance tags onto volumes. check_billing_tags checks every tag and the resource type.",
+    "users": "none: the same cost allocation tags already apply to Tote's Spot volumes."
+  },
+  "plane · * · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · aws.LaunchTemplateData.TagSpecification.3.*": {
+    "was": null,
+    "now": "*",
+    "why": "Spot fleet templates copy the instance tags onto network interfaces. check_billing_tags checks every tag and the resource type.",
+    "users": "none: the same cost allocation tags already apply to Tote's Spot network interfaces."
+  },
+  "plane · * · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · aws.TagSpecification.2.*": {
+    "was": null,
+    "now": "*",
+    "why": "Tote tags each EC2 volume at launch to attribute storage charges to the right job and repository. check_billing_tags verifies the entire specification against the instance tags.",
+    "users": "none: the AWS controller already tags volumes in Tote. The tags only identify existing resources for billing."
+  },
+  "plane · * · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · aws.TagSpecification.3.*": {
+    "was": null,
+    "now": "*",
+    "why": "Tote tags each EC2 network interface at launch for cost attribution. check_billing_tags verifies the entire specification against the instance tags.",
+    "users": "none: the AWS controller already tags network interfaces in Tote. Network settings remain unchanged."
+  },
+  "plane · * · calls to POST https://acme--superci-runners.modal.run/launch · * · body.cores": {
+    "was": null,
+    "now": "*",
+    "why": "0.26.0 tells Modal's launcher how many cores to give a job (as many as the CPUs it asks for). A launcher from before 0.26.0 does not read it and keeps giving half (modal · launcher · control plane updated first).",
+    "users": "approval: modal-cores"
+  },
+  "plane · every label* · calls to POST https://ec2.us-east-1.amazonaws.com/ · * · boot script": {
+    "was": "sha256:7599480c5490",
+    "now": "sha256:f456b8611217",
+    "why": "The Windows runner waits at most 20 seconds for optional disk expansion before registering. An unresponsive storage provider could otherwise block the job.",
+    "users": "none: Tote already limits the resize wait. A timeout leaves the original filesystem available and records a warning."
+  },
+  "plane · every label* · * · *error": {
+    "was": "image is ubuntu26 or ubuntu24, or the name of an image of your own (`superci runner_images`), not “ubuntu22” (runs-on: superci/image=ubuntu22)",
+    "now": "Ubuntu 22.04 requires a matching explicitly pinned AWS image",
+    "why": "Tote supports Ubuntu 22.04 on AWS only with a matching pinned image. When no repository has a pin, GitHub receives the failure through the existing diagnostic runner.",
+    "users": "none: the same unsupported job is refused. The message explains how to configure the image."
+  },
+  "plane · every label* · *error": {
+    "was": "image is ubuntu26 or ubuntu24, or the name of an image of your own (`superci runner_images`), not “docker.io” (runs-on: superci/image=docker.io/library/ubuntu:24.04)",
+    "now": "image is ubuntu26, ubuntu24 or ubuntu22, or the name of an image of your own (`superci runner_images`), not “docker.io” (runs-on: superci/image=docker.io/library/ubuntu:24.04)",
+    "why": "The image validation message includes Tote's Ubuntu 22.04 option.",
+    "users": "none: a raw registry URL in a label is still rejected before launch."
+  },
+  "plane · * · kept settings · version": {
+    "was": "*",
+    "now": "*",
+    "why": "The order is saved as it was shown: the places connected that it never had are written into it (AWS's on-demand machines right after its spot ones), so that jobs go only to the order's places and one taken out stays out (Routing::known). Placement is as before: nothing sent to a cloud differs.",
+    "users": "migration: on update each CI's saved order becomes the order the dashboard and CLI showed it (save_connected, at its first job or minute's alarm); no job goes elsewhere"
+  },
+  "plane · *GET /status #* · answer · body.label_rows.owners[*].vendors[*].free": {
+    "was": "the plan's included minutes",
+    "now": "the plan's included usage",
+    "why": "Words the dashboard shows of GitHub's row: GitHub's plans include usage of larger runners, not only minutes.",
+    "users": "none: shown, read by nothing"
+  },
+  "plane · *settings_version": {
+    "was": "*",
+    "now": "*",
+    "why": "The order is saved as it was shown: the places connected that it never had are written into it (AWS's on-demand machines right after its spot ones), so that jobs go only to the order's places and one taken out stays out (Routing::known). Placement is as before: nothing sent to a cloud differs.",
+    "users": "migration: on update each CI's saved order becomes the order the dashboard and CLI showed it (save_connected, at its first job or minute's alarm); no job goes elsewhere"
+  },
+  "plane · taken out · *": {
+    "was": "*",
+    "now": "*",
+    "why": "Jobs go only to the order's places: AWS taken out of the order (with AWS still connected), a job only AWS can run is refused with where it could not run, where 0.25.3 put it on AWS all the same. Everything else this scenario does is as before (the other scenarios check each part apart).",
+    "users": "none: only an order changed on this version is read so; each CI's order is saved as it was shown on update (see save_connected), so its jobs go where they went"
+  },
+  "plane · time * · *runner_id": {
+    "was": "*",
+    "now": null,
+    "why": "The late sweep takes a runner back from GitHub before it ends that runner's machine (as the idle and gone sweeps do since #186): one whose job never came is removed from GitHub, its id no longer kept.",
+    "users": "none: the job ends as before; the id was of a runner GitHub no longer has"
+  },
+  "program · cloudflare container start": {
+    "was": "sha256:1bfaffa884a0",
+    "now": "sha256:0ef53208c760",
+    "why": "Cloudflare's jobs: GitHub's full image may be read from a container registry (an address of a registry's blob or tag; one as before reads as before), and / and the runner's home are not writable by other users, as on GitHub's runners (tools such as SWC refuse a cache under folders others could replace).",
+    "users": "none: an image address as before is read as before; a job written for GitHub's runners writes to neither folder as another user"
+  },
+  "program · crates/plane-aws/src": {
+    "was": "v0.25.3",
+    "now": "changed",
+    "why": "Tote's AWS controller can retry waiting jobs without waiting for a full sweep. Earlier wake requests take priority and stale deliveries cannot cancel a newer retry.",
+    "users": "migration: the single-job-partition build preserves the existing job table for rollback and accepts the previous controller's wake events. The standard build retains upstream sharding."
+  },
+  "program · crates/plane-modal/src": {
+    "was": "v0.25.3",
+    "now": "changed",
+    "why": "A control plane on Modal sends Modal's cores with each sandbox it starts, as every control plane sends Modal's launcher (modal · plane · …).",
+    "users": "approval: modal-cores"
+  },
+  "superci/image=ghcr.io/acme/ci:1 · parsed": {
+    "was": { "refused": "image is ubuntu26 or ubuntu24, or the name of an image of your own (`superci runner_images`), not “ghcr.io” (runs-on: superci/image=ghcr.io/acme/ci:1)" },
+    "now": { "refused": "image is ubuntu26, ubuntu24 or ubuntu22, or the name of an image of your own (`superci runner_images`), not “ghcr.io” (runs-on: superci/image=ghcr.io/acme/ci:1)" },
+    "why": "The image validation message lists Ubuntu 22.04 because Tote supports it with a pinned AWS image.",
+    "users": "none: both versions reject a registry URL in this label. Only the list of supported image names changes."
+  }
+}

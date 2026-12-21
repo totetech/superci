@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{b64, hex, hmac_sha256, sha256_hex};
+use crate::catalog::{Meter, Per};
 use crate::io::{Clock, Http, Request, Result};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -218,6 +219,16 @@ pub async fn ec2(http: &dyn Http, region: &str, creds: &Credentials, action: &st
     query(http, &format!("https://ec2.{region}.amazonaws.com/"), region, "ec2", "2016-11-15", creds, action, params, now_ms).await
 }
 
+/// Positive evidence only: absent, unreadable, pending and stopped instances do not prove termination.
+pub async fn instance_terminated(http: &dyn Http, region: &str, creds: &Credentials, id: &str, plane: &str, job: u64, now_ms: u64) -> Result<bool> {
+    if !aws_id(id, "i-") { return Ok(false) }
+    let xml = ec2(http, region, creds, "DescribeInstances", serde_json::json!({
+        "InstanceId": [id], "Filter": [{ "Name": "tag:superci-plane", "Value": [plane] },
+            { "Name": "tag:superci-job", "Value": [job.to_string()] }]
+    }), now_ms).await?;
+    Ok(xml_tag(&xml, "instanceId") == Some(id) && xml_tag(&xml, "instanceState").and_then(|s| xml_tag(s, "name")) == Some("terminated"))
+}
+
 /// One signed IAM call (a global service, signed for us-east-1).
 pub async fn iam(http: &dyn Http, creds: &Credentials, action: &str, params: serde_json::Value, now_ms: u64) -> Result<String> {
     query(http, "https://iam.amazonaws.com/", "us-east-1", "iam", "2010-05-08", creds, action, params, now_ms).await
@@ -241,20 +252,20 @@ pub async fn latest_image(http: &dyn Http, region: &str, creds: &Credentials, ow
 }
 
 /// The build of each kind of image this version of SuperCI boots: the stamp its maker's image names end with
-/// (`runs-on-v2.2-ubuntu26-full-x64-20261125104817`). A build is never taken as it comes out: the maker's Ubuntu
+/// (`runs-on-v2.2-ubuntu26-full-x64-20261217142936`). A build is never taken as it comes out: the maker's Ubuntu
 /// 26.04 build of 2 November 2026 came with a kernel under which every signal inside a container was denied, on every
 /// job at once. A release moves these to builds its own jobs ran on (`scripts/image-check.sh`, a job on each kind; Publish
 /// refuses a release whose Linux build RunsOn no longer keeps). The newest of a kind:
 /// `aws ec2 describe-images --region us-east-1 --owners 135269210855 --filters Name=name,Values=runs-on-v2.2-KIND-*`.
 pub const IMAGE_BUILDS: [(&str, &str); 7] = [
-    ("ubuntu24-full-x64", "20261125104805"), ("ubuntu24-full-arm64", "20261126074613"),
-    ("ubuntu26-full-x64", "20261125104817"), ("ubuntu26-full-arm64", "20261125104811"),
+    ("ubuntu24-full-x64", "20261217142936"), ("ubuntu24-full-arm64", "20261217142938"),
+    ("ubuntu26-full-x64", "20261217142936"), ("ubuntu26-full-arm64", "20261217142944"),
     ("ubuntu24-gpu-x64", "20261126085630"), ("ubuntu26-gpu-x64", "20260821141648"), ("windows25-full-x64", "20261125075304"),
 ];
 
-/// The maker's release of the pinned Ubuntu 24.04 build (the stamp of its tag, `linux-20261125104721`, a little before
+/// The maker's release of the pinned Ubuntu 24.04 build (the stamp of its tag, `linux-20261217142856`, a little before
 /// its images' own): what Publish checks its maker still keeps.
-pub const IMAGE_RELEASE: &str = "20261125104721";
+pub const IMAGE_RELEASE: &str = "20261217142856";
 
 /// The build this version boots of a kind of image (`ubuntu26-full-x64`; see `image_flavor`), when it pins one.
 pub fn pinned_build(kind: &str) -> Option<&'static str> { IMAGE_BUILDS.iter().find(|(k, _)| *k == kind).map(|(_, b)| *b) }
@@ -326,6 +337,12 @@ pub struct Launch<'a> {
     /// Whether the spot pools left after the first has no machine may be asked in one request (see `fleet`). Not
     /// where the role lately had no permission for it: they are asked one by one, as before.
     pub fleet: bool,
+    /// Optional shared pilot admission, applied to every mutating launch API request and retry.
+    pub admission: Option<&'a dyn crate::launch_admission::Admission>,
+    /// Pilot regional deadline, checked before a request and after asynchronous admission work.
+    pub deadline_ms: Option<u64>,
+    /// An unexpired quote already used by this pilot launch's regional planner. Other callers read prices normally.
+    pub quoted_spot: Option<&'a std::collections::HashMap<(String, String), f64>>,
     /// A second disk of SuperCI's own beside the job's (GB, MiB a second): the layer store's working space, so it uses
     /// neither the job's disk nor its memory. None: no second disk.
     pub store_disk: Option<(u32, u32)>,
@@ -342,6 +359,8 @@ fn disks(l: &Launch<'_>) -> serde_json::Value {
 /// word for it), and how often AWS refused for the rate of requests.
 #[derive(Default, Debug)]
 pub struct Told { pub refused: Vec<(String, String, String)>, pub throttled: u32,
+    /// Actual launch API transport calls; local admission does not increment this.
+    pub requests: u64,
     /// Every request for a machine, in order: the type, the zone, what AWS said ("started", or its word for no), how
     /// long the answer took (ms; with the waits, when AWS refused for the rate of requests), and how many pools the
     /// request asked at once (0: the one it names; more: see `fleet`, the type and zone being the pool AWS chose,
@@ -352,6 +371,10 @@ pub struct Told { pub refused: Vec<(String, String, String)>, pub throttled: u32
     /// Why many pools could not be asked in one request (the role may not, or AWS refused the request itself): they
     /// were asked one by one.
     pub fleet_refused: Option<String>,
+    /// Local admission deferred a request; this is not an AWS capacity or permission refusal.
+    pub deferred: bool,
+    /// Most recent genuine AWS launch error, retained even when a later retry is locally deferred.
+    pub last_aws_error: Option<String>,
     /// The launch template made for a request for many pools (see `fleet`), its one use over: to be removed by
     /// whoever asked (`delete_template`), once that is in nobody's way.
     pub template_left: Option<String>,
@@ -373,11 +396,35 @@ pub fn amz_iso(ms: u64) -> String {
 }
 
 
-/// A job machine's disk (gp3) of this size, per hour.
-
 /// An on-demand machine's price per hour, estimated from its size (fitted to us-east-1 list prices of the c7a, m7a and
 /// r7a families: about $0.042 a CPU and $0.0045 a GB of memory).
-pub fn on_demand_usd_per_hour(cpu: u32, ram_gb: u32) -> f64 { cpu as f64 * 0.0423 + ram_gb as f64 * 0.0045 }
+pub fn on_demand_usd_per_hour(cpu: u32, ram_gb: u32, at_ms: u64) -> f64 { cpu as f64 * aws_rate(Meter::Cpu, None, Per::Hour, at_ms) + ram_gb as f64 * aws_rate(Meter::MemoryGb, None, Per::Hour, at_ms) }
+
+/// A machine type's standard price per hour (Windows: its licence included), in a region, spot or on demand, when the
+/// provider file has one: a reading to start from where AWS cannot be asked, or no history says better. Spot
+/// prices are read from AWS when a machine is started; this is not that.
+/// The machine AWS's standard prices list for an architecture and CPUs (m8a for x64, m8g for Arm; the next size up
+/// for CPUs between them), up to 32 CPUs.
+pub fn standard_instance(arch: &str, cpu: u32) -> Option<&'static str> {
+    const X64: [(u32, &str); 5] = [(2, "m8a.large"), (4, "m8a.xlarge"), (8, "m8a.2xlarge"), (16, "m8a.4xlarge"), (32, "m8a.8xlarge")];
+    const ARM: [(u32, &str); 5] = [(2, "m8g.large"), (4, "m8g.xlarge"), (8, "m8g.2xlarge"), (16, "m8g.4xlarge"), (32, "m8g.8xlarge")];
+    (if arch == "arm64" { ARM } else { X64 }).iter().find(|(c, _)| *c >= cpu).map(|(_, i)| *i)
+}
+
+pub fn listed_usd_per_hour(instance: &str, windows: bool, spot: bool, region: &str, at_ms: u64) -> Option<f64> {
+    let aws = crate::catalog::named("aws");
+    let id = if windows { format!("{instance}-windows") } else { instance.to_string() };
+    let m = aws.offering(&id)?;
+    let c = crate::catalog::Ctx { machine: Some(m), region: Some(region), capacity: Some(if spot { "spot" } else { "on-demand" }), ..Default::default() };
+    // (Only a row for this machine: the provider's general rows are for meters, not machines.)
+    aws.price(Meter::Machine, &c, at_ms).filter(|p| p.at.offering == Some(m.id)).map(|p| crate::catalog::usd(p.amount) / (p.per.ms().unwrap_or(3_600_000) as f64 / 3_600_000.0))
+}
+
+/// An AWS price for a meter (in a region, when it has one of its own) in dollars for each `per`, at a time
+/// (`providers/aws/provider.json`).
+pub fn aws_rate(meter: Meter, region: Option<&str>, per: Per, at_ms: u64) -> f64 {
+    crate::catalog::usd_per("aws", meter, &crate::catalog::Ctx { region, ..Default::default() }, per, at_ms)
+}
 
 /// A one-time machine (spot or on-demand): the first instance type with capacity (or that the region has); it terminates
 /// itself when it powers off.
@@ -389,12 +436,77 @@ pub const MAX_TRIES: usize = 12;
 /// How often one launch waits and asks again when AWS refuses for the rate of requests (about ten seconds in all).
 pub const MAX_WAITS: u32 = 7;
 
+async fn launch_ec2(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, action: &str,
+                    mut params: serde_json::Value, now_ms: u64, told: &mut Told) -> Result<String> {
+    let expired = || l.deadline_ms.is_some_and(|until| l.clock.is_some_and(|clock| clock.now_ms() >= until));
+    if expired() {
+        told.deferred = true;
+        return Err(format!("{}: regional launch deadline reached", crate::launch_admission::DEFERRED))
+    }
+    if let Some(admission) = l.admission {
+        let allowed = match admission.claim(l.region, action).await {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                told.deferred = true;
+                return Err(format!("{}: admission store unavailable ({error})", crate::launch_admission::DEFERRED))
+            }
+        };
+        if !allowed {
+            told.deferred = true;
+            return Err(format!("{}: {} {action} is paced locally", crate::launch_admission::DEFERRED, l.region))
+        }
+    }
+    if expired() {
+        told.deferred = true;
+        return Err(format!("{}: regional launch deadline reached", crate::launch_admission::DEFERRED))
+    }
+    let ticket = if let Some(admission) = l.admission {
+        match admission.reserve(l.region, action, &params, l.tags).await {
+            Ok(ticket) => ticket,
+            Err(error) => { told.deferred = true; return Err(format!("{}: {error}", crate::launch_admission::DEFERRED)) }
+        }
+    } else { None };
+    if expired() {
+        if let (Some(admission), Some(ticket)) = (l.admission, ticket.as_ref()) { let _ = admission.unsent(ticket).await; }
+        told.deferred = true;
+        return Err(format!("{}: regional launch deadline reached after CPU reservation", crate::launch_admission::DEFERRED))
+    }
+    if let Some(ticket) = &ticket { params["ClientToken"] = ticket.token.clone().into(); }
+    told.requests += 1;
+    let result = ec2(http, l.region, creds, action, params, now_ms).await;
+    if let (Some(admission), Some(ticket)) = (l.admission, ticket.as_ref()) {
+        if let Err(error) = admission.finished(ticket, action, &result).await {
+            if let Err(error) = &result { told.last_aws_error = Some(error.clone()); }
+            told.deferred = true;
+            return Err(format!("{}: {error}", crate::launch_admission::DEFERRED))
+        }
+    }
+    if let Err(error) = &result {
+        told.last_aws_error = Some(error.clone());
+        if let Some(admission) = l.admission {
+            if let Err(problem) = admission.refused(l.region, action, error).await {
+                told.deferred = true;
+                return Err(format!("{}: admission cooldown unavailable ({problem})", crate::launch_admission::DEFERRED))
+            }
+        }
+    }
+    result
+}
+
 pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, now_ms: u64, told: &mut Told) -> Result<Started> {
+    // An expired launch must not make metadata requests before discovering that it cannot allocate anything.
+    if l.deadline_ms.is_some_and(|until| l.clock.is_some_and(|clock| clock.now_ms() >= until)) {
+        told.deferred = true;
+        return Err(format!("{}: regional launch deadline reached", crate::launch_admission::DEFERRED))
+    }
     let mut last = String::from("no instance type given");
     // Every type's spot price now in every zone: a spot machine is asked for where it costs least for the speed it
     // gives (see `speed`), the next pool when one has no room. In its own network a zone is its subnet there; in the
     // default network it is named. On-demand: the types in their order, wherever AWS puts them.
-    let prices = if l.spot { spot_prices(http, l.region, creds, l.types, l.os, now_ms).await.unwrap_or_default() } else { Default::default() };
+    let prices = if l.spot { match l.quoted_spot {
+        Some(prices) => prices.clone(),
+        None => spot_prices(http, l.region, creds, l.types, l.os, now_ms).await.unwrap_or_default(),
+    } } else { Default::default() };
     let mut zones: Vec<String> = prices.keys().map(|(_, z)| z.clone()).collect();
     zones.sort(); zones.dedup();
     let mut places: Vec<(Option<&(String, String)>, Option<String>)> = match l.network {
@@ -422,7 +534,7 @@ pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, 
         pools.sort_by_key(|(t, p)| { let z = zone_of(p); l.avoid.iter().any(|(at, az)| at == *t && *az == z) });
         // Never more than the cheapest of these types costs on-demand: spot is for paying less, and a job is better
         // off on an on-demand machine than on a spot one priced over it.
-        let cap = l.types.iter().filter_map(|t| on_demand_estimate(t)).fold(f64::MAX, f64::min);
+        let cap = l.types.iter().filter_map(|t| on_demand_estimate(t, now_ms)).fold(f64::MAX, f64::min);
         let over = |t: &String, p: &(Option<&(String, String)>, Option<String>)| prices.get(&(t.clone(), zone_of(p))).is_some_and(|usd| *usd > cap);
         for (t, p) in &pools { if over(t, p) && !told.priced_out.contains(*t) { told.priced_out.push((*t).clone()) } }
         let before = pools.len();
@@ -467,17 +579,18 @@ pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, 
                     return answer;
                 }
                 // Not to be had in one request here: one by one, as before.
+                Err(e) if told.deferred => return Err(e),
                 Err(e) => told.fleet_refused = Some(e),
             }
         }
         tries += 1;
         if tries > MAX_TRIES { told.more = true; return Err(last) }
         let mut params = serde_json::json!({
-            "ImageId": l.image, "InstanceType": t, "MinCount": 1, "MaxCount": 1, "UserData": b64(compact(&l.user_data).as_bytes()),
+            "ImageId": l.image, "InstanceType": t, "MinCount": 1, "MaxCount": 1, "UserData": b64(launch_script(l.user_data, l.region).as_bytes()),
             "InstanceInitiatedShutdownBehavior": "terminate",
             "MetadataOptions": { "HttpTokens": "required" },
             "BlockDeviceMapping": disks(l),
-            "TagSpecification": [{ "ResourceType": "instance", "Tag": l.tags.iter().map(|(k, v)| serde_json::json!({ "Key": k, "Value": v })).collect::<Vec<_>>() }],
+            "TagSpecification": (["instance", "volume", "network-interface"].iter().map(|kind| serde_json::json!({ "ResourceType": kind, "Tag": l.tags.iter().map(|(k, v)| serde_json::json!({ "Key": k, "Value": v })).collect::<Vec<_>>() })).collect::<Vec<_>>()),
         });
         if l.spot { params["InstanceMarketOptions"] = serde_json::json!({ "MarketType": "spot", "SpotOptions": { "SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate" } }); }
         if let Some(z) = zone { params["Placement"] = serde_json::json!({ "AvailabilityZone": z }); }
@@ -487,8 +600,9 @@ pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, 
         }
         let began = l.clock.map(|c| c.now_ms());
         let note = |told: &mut Told, said: &str| if let (Some(clock), Some(began)) = (l.clock, began) { told.asked.push((t.clone(), zone_of(place), said.split(':').next().unwrap_or_default().to_string(), clock.now_ms().saturating_sub(began), 0, prices.get(&(t.clone(), zone_of(place))).copied().unwrap_or(0.0))) };
+        let requests_before_pool = told.requests;
         loop {
-            match ec2(http, l.region, creds, "RunInstances", params.clone(), now_ms).await {
+            match launch_ec2(http, creds, l, "RunInstances", params.clone(), now_ms, told).await {
                 Ok(xml) => {
                     note(told, "started");
                     let id = xml_tag(&xml, "instanceId").ok_or("RunInstances without an instanceId")?.to_string();
@@ -500,6 +614,12 @@ pub async fn run_instance(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, 
                 Err(e) if e.starts_with("RequestLimitExceeded") && told.throttled < MAX_WAITS && l.timer.is_some() => {
                     told.throttled += 1;
                     l.timer.expect("asked again only with a timer").pause(300 + l.jitter_ms + told.throttled as u64 * 250).await
+                }
+                Err(e) if told.deferred => {
+                    if told.requests > requests_before_pool {
+                        if let Some(error) = told.last_aws_error.clone() { note(told, &error); }
+                    }
+                    return Err(e)
                 }
                 // No room for this type now, or a type this region does not have: the next one.
                 Err(e) if ["InsufficientInstanceCapacity", "Unsupported", "SpotMaxPriceTooLow", "InvalidParameterValue"].iter().any(|c| e.starts_with(c)) => {
@@ -521,10 +641,10 @@ pub const BAND: f64 = 1.25;
 
 /// What a machine type costs on-demand, about (by its CPUs and its family's memory for each; see
 /// `on_demand_usd_per_hour`). None: a family not known here.
-pub fn on_demand_estimate(kind: &str) -> Option<f64> {
+pub fn on_demand_estimate(kind: &str, at_ms: u64) -> Option<f64> {
     let per_cpu = crate::spec::FAMILIES.iter().find(|(f, _)| *f == kind.split('.').next().unwrap_or_default())?.1;
     let cpu = cpus(kind);
-    (cpu != 0).then(|| on_demand_usd_per_hour(cpu, cpu * per_cpu))
+    (cpu != 0).then(|| on_demand_usd_per_hour(cpu, cpu * per_cpu, at_ms))
 }
 
 /// With so many spot pools left after the first has no machine, they are asked in one request (see `fleet`).
@@ -546,20 +666,22 @@ async fn fleet(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, groups: &[V
     let name = format!("superci-{}-{}-{}", tag("superci-plane"), tag("superci-job"), l.clock.map(|c| c.now_ms()).unwrap_or(now_ms));
     let tags = |t: &[(String, String)]| t.iter().map(|(k, v)| serde_json::json!({ "Key": k, "Value": v })).collect::<Vec<_>>();
     let mut data = serde_json::json!({
-        "ImageId": l.image, "UserData": b64(compact(&l.user_data).as_bytes()), "InstanceInitiatedShutdownBehavior": "terminate", "MetadataOptions": { "HttpTokens": "required" },
+        "ImageId": l.image, "UserData": b64(launch_script(l.user_data, l.region).as_bytes()), "InstanceInitiatedShutdownBehavior": "terminate", "MetadataOptions": { "HttpTokens": "required" },
         "BlockDeviceMapping": disks(l),
-        "TagSpecification": [{ "ResourceType": "instance", "Tag": tags(l.tags) }],
+        "TagSpecification": (["instance", "volume", "network-interface"].iter().map(|kind| serde_json::json!({ "ResourceType": kind, "Tag": tags(l.tags) })).collect::<Vec<_>>()),
     });
     if let Some(n) = l.network.filter(|n| !n.subnets.is_empty()) {
         let groups: Vec<&String> = std::iter::once(&n.security_group).chain(&n.more_groups).collect();
         data["NetworkInterface"] = serde_json::json!([{ "DeviceIndex": 0, "SecurityGroupId": groups, "AssociatePublicIpAddress": if n.private { "false" } else { "true" }, "DeleteOnTermination": "true" }]);
     }
-    let own: Vec<(String, String)> = l.tags.iter().filter(|(k, _)| k == "superci-plane").cloned().collect();
+    let own: Vec<(String, String)> = l.tags.iter().filter(|(k, _)| ["superci-plane", "project", "env"].contains(&k.as_str())).cloned().collect();
     let began = l.clock.map(|c| c.now_ms());
     // (Its own tag says whose it is, for a sweep to find. Every launch's tags have it: AWS would refuse a tag list with
     // nothing in it.)
     let asked = serde_json::json!({ "LaunchTemplateName": name, "LaunchTemplateData": data, "TagSpecification": [{ "ResourceType": "launch-template", "Tag": tags(&own) }] });
-    ec2(http, l.region, creds, "CreateLaunchTemplate", asked, now_ms).await?;
+    launch_ec2(http, creds, l, "CreateLaunchTemplate", asked, now_ms, told).await?;
+    // Retain ownership even when a later admission or API request fails, so the template is cleaned up.
+    told.template_left = Some(name.clone());
     // Each group in turn, until one has a machine. (The time of making the template is counted with the first.)
     let mut answer: Result<Result<Started>> = Err("no pools to ask".into());
     let (mut began, mut groups) = (began, groups.into_iter());
@@ -580,7 +702,7 @@ async fn fleet(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, groups: &[V
             "LaunchTemplateConfigs": [{ "LaunchTemplateSpecification": { "LaunchTemplateName": name, "Version": "$Latest" }, "Overrides": overrides }],
         });
         let said = loop {
-            match ec2(http, l.region, creds, "CreateFleet", request.clone(), now_ms).await {
+            match launch_ec2(http, creds, l, "CreateFleet", request.clone(), now_ms, told).await {
                 Err(e) if e.starts_with("RequestLimitExceeded") && told.throttled < MAX_WAITS && l.timer.is_some() => {
                     told.throttled += 1;
                     l.timer.expect("asked again only with a timer").pause(300 + l.jitter_ms + told.throttled as u64 * 250).await
@@ -589,6 +711,16 @@ async fn fleet(http: &dyn Http, creds: &Credentials, l: &Launch<'_>, groups: &[V
             }
         };
         answer = match said { Ok(xml) => fleet_said(&xml, pools, told), Err(e) => Err(e) };
+        // Instant Fleet can return HTTP 200 with genuine per-pool quota refusals.
+        if let Ok(Err(error)) = &answer {
+            told.last_aws_error = Some(error.clone());
+            if let Some(admission) = l.admission {
+                if let Err(problem) = admission.refused(l.region, "CreateFleet", error).await {
+                    told.deferred = true;
+                    return Err(format!("{}: admission cooldown unavailable ({problem})", crate::launch_admission::DEFERRED))
+                }
+            }
+        }
         let took = match (l.clock, began) { (Some(c), Some(b)) => c.now_ms().saturating_sub(b), _ => 0 };
         began = l.clock.map(|c| c.now_ms());
         match &answer {
@@ -663,15 +795,24 @@ pub fn cpus(kind: &str) -> u32 {
 /// costs, not what an hour costs: a job on a faster machine is over sooner. Each generation of a family is taken
 /// as a fifth faster than the last (AWS says "up to 30%" of M8a over M7a, and of Graviton4 over Graviton3; a job is
 /// rarely all CPU). By the number in the family's name: `m8a` 8, `c7g` 7, `m6id` 6. Only among the families a
-/// job's CPUs come from (c, m, r): a GPU family's number says which GPU it has, not how new it is. An Intel family
-/// (`c7i`, `m8i`, `c6id`) counts a quarter slower: each of its CPUs is half a core (hyperthreading), where AMD's
-/// (from the 7th generation) and Graviton's are a whole one.
+/// job's CPUs come from (c, m, r): a GPU family's number says which GPU it has, not how new it is. A family whose CPUs
+/// are hyperthreads, two to a core (Intel's: `c7i`, `m8i`, `c6id`), counts a quarter slower than one whose CPUs are
+/// each a whole core (AMD's from the 7th generation, Graviton's), as providers/aws says each family's threads per core;
+/// one it does not list, by its name (an `i` after the generation: Intel).
 pub fn speed(kind: &str) -> f64 {
     if !kind.starts_with(['c', 'm', 'r']) { return 1.0 }
     let generation = kind.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)).unwrap_or(7) as i32;
     let family = kind.split('.').next().unwrap_or_default();
-    let intel = family.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('i');
-    1.2f64.powi(generation - 7) * if intel { 0.75 } else { 1.0 }
+    let threads = threads_per_core(family).unwrap_or_else(|| {
+        let intel = family.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('i');
+        if intel { 2 } else { 1 }
+    });
+    1.2f64.powi(generation - 7) * if threads > 1 { 0.75 } else { 1.0 }
+}
+
+/// Threads per physical core of an EC2 family, as providers/aws lists them.
+pub fn threads_per_core(family: &str) -> Option<u32> {
+    crate::catalog::named("aws").families.iter().find(|f| f.family == family).map(|f| f.threads_per_core)
 }
 
 /// The spot price now of each of these machine types in each of a region's zones, by (type, zone). One request.
@@ -779,6 +920,20 @@ fn pairs<'a>(xml: &'a str, first: &str, then: &str) -> Vec<(&'a str, &'a str)> {
 /// is there (whole: a subnet and its security group).
 pub async fn find_network(http: &dyn Http, region: &str, creds: &Credentials, plane_id: &str, now_ms: u64) -> Result<Option<Network>> {
     let Some((vpc, _)) = network_vpc(http, region, creds, plane_id, now_ms).await? else { return Ok(None) };
+    network_in(http, region, creds, vpc, now_ms).await
+}
+
+/// A guarded plane never uses another plane's network or the account default.
+pub(crate) async fn find_owned_network(http: &dyn Http, region: &str, creds: &Credentials, plane_id: &str, now_ms: u64) -> Result<Option<Network>> {
+    let (k, v) = Whose::Own(plane_id).filter();
+    let vpcs = ec2(http, region, creds, "DescribeVpcs", serde_json::json!({ "Filter": filters(&[(&k, &v)]) }), now_ms).await?;
+    let mut found = pairs(&vpcs, "vpcId", "vpcId").into_iter();
+    let Some((vpc, _)) = found.next() else { return Ok(None) };
+    if found.next().is_some() { return Err(format!("multiple plane-owned networks in {region}")) }
+    network_in(http, region, creds, vpc.into(), now_ms).await
+}
+
+async fn network_in(http: &dyn Http, region: &str, creds: &Credentials, vpc: String, now_ms: u64) -> Result<Option<Network>> {
     let subnets = ec2(http, region, creds, "DescribeSubnets", serde_json::json!({ "Filter": filters(&[("vpc-id", &vpc)]) }), now_ms).await?;
     let subnets: Vec<(String, String)> = pairs(&subnets, "subnetId", "availabilityZone").into_iter().map(|(id, zone)| (zone.to_string(), id.to_string())).collect();
     let groups = ec2(http, region, creds, "DescribeSecurityGroups", serde_json::json!({ "Filter": filters(&[("vpc-id", &vpc), ("group-name", NETWORK_GROUP)]) }), now_ms).await?;
@@ -1037,11 +1192,9 @@ fn first_price(products: &[serde_json::Value]) -> Option<f64> {
 }
 
 /// A gp3 volume's price per GB-month by region, as published (used when the Price List cannot be read).
-pub fn disk_gb_month(region: &str) -> f64 {
-    match region {
-        "us-east-1" | "us-east-2" | "us-west-2" => 0.08, "eu-west-1" => 0.088, "eu-central-1" => 0.0952, "us-west-1" | "ap-northeast-1" | "ap-southeast-1" | "ap-southeast-2" => 0.096,
-        "ca-central-1" => 0.088, "eu-west-2" => 0.0928, "eu-north-1" => 0.0836, "ap-south-1" => 0.0912, _ => 0.096,
-    }
+pub fn disk_gb_month(region: &str, at_ms: u64) -> f64 {
+    // (A region not listed: the most a listed one costs.)
+    aws_rate(Meter::DiskGb, Some(region), Per::Month, at_ms)
 }
 
 /// Bytes a machine sent between two times (CloudWatch's NetworkOut, summed over five-minute periods): at most what
@@ -1055,17 +1208,17 @@ pub async fn bytes_sent(http: &dyn Http, region: &str, creds: &Credentials, inst
 }
 
 /// Data sent from AWS to the internet, per GB (the first 10 TB a month, after the account's free 100 GB).
-pub const DATA_OUT_USD_PER_GB: f64 = 0.09;
+pub fn data_out_usd_per_gb(at_ms: u64) -> f64 { aws_rate(Meter::DataSentGb, None, Per::Each, at_ms) }
 
 /// A public IPv4 address, per hour (every machine in a default VPC gets one).
-pub const PUBLIC_IPV4_USD_PER_HOUR: f64 = 0.005;
+pub fn public_ipv4_usd_per_hour(at_ms: u64) -> f64 { aws_rate(Meter::Ipv4, None, Per::Hour, at_ms) }
 
 /// What a machine pays per hour besides itself: its disk (gp3, `gb_month` per GB-month), the disk's speed above
 /// what AWS includes, and its public address (none in a private subnet). AWS prices a MiB a second for a month at
 /// half a GB's price and an IOPS at a sixteenth, in every region ($0.040 and $0.005 where a GB is $0.08).
-pub fn extras_usd_per_hour(gb_month: f64, disk_gb: u32, disk_mibs: u32, disk_iops: u32, public_address: bool) -> f64 {
+pub fn extras_usd_per_hour(gb_month: f64, disk_gb: u32, disk_mibs: u32, disk_iops: u32, public_address: bool, at_ms: u64) -> f64 {
     let (mibs, iops) = (disk_mibs.saturating_sub(crate::spec::DISK_MIBS_INCLUDED) as f64, disk_iops.saturating_sub(crate::spec::DISK_IOPS_INCLUDED) as f64);
-    (disk_gb as f64 + mibs / 2.0 + iops / 16.0) * gb_month / 730.0 + if public_address { PUBLIC_IPV4_USD_PER_HOUR } else { 0.0 }
+    (disk_gb as f64 + mibs / 2.0 + iops / 16.0) * gb_month / 730.0 + if public_address { public_ipv4_usd_per_hour(at_ms) } else { 0.0 }
 }
 
 /// Whether a launch failed for want of room in the region (spot capacity, or the account's quota there), so the next
@@ -1317,7 +1470,9 @@ pub fn runner_user_data_for(work: &crate::io::Work, max_minutes: u32, os: &str, 
         // (Before where its runner starts: the script always has that, see `runner_user_data`.)
         return Ok(script.replacen(at, &format!("{}{at}", SPOT_WATCH.replace("NOTICE_URL", url).replace("STOP_RUNNER", stop).replace("RUNNER_PROCESS", process)), 1));
     }
-    let crate::io::Work::GitHub { jit } = work else { return Err("Windows machines run GitHub jobs only".into()) };
+    let crate::io::Work::GitHub { jit, check } = work else { return Err("Windows machines run GitHub jobs only".into()) };
+    // A queue's check: its job-started hook in PowerShell (see `check_hook_windows`).
+    let hook = match check { Some(link) => format!("[IO.File]::WriteAllText('C:\\superci-check.ps1', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))\n$env:ACTIONS_RUNNER_HOOK_JOB_STARTED = 'C:\\superci-check.ps1'\n", check_hook_windows(link)?), None => String::new() };
     if !jit.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) { return Err("invalid runner config".into()); }
     let watch = notice.map(|url| SPOT_WATCH_WINDOWS.replace("NOTICE_URL", url)).unwrap_or_default();
     // PowerShell, run by EC2Launch at first boot. Bounded like Linux's: Windows powers off after the time bound
@@ -1349,11 +1504,11 @@ if (-not (Test-Path "$dir\run.cmd")) {{
   Expand-Archive "$env:TEMP\runner.zip" $dir -Force
 }}
 Set-Location $dir
-{reach}{watch}& .\run.cmd --jitconfig {jit}
+{hook}{reach}{watch}& .\run.cmd --jitconfig {jit}
 shutdown.exe /a
 shutdown.exe /s /f /t 0
 </powershell>
-"#, secs = max_minutes * 60, jit = jit, watch = watch, reach = reach))
+"#, secs = max_minutes * 60, jit = jit, watch = watch, reach = reach, hook = hook))
 }
 
 /// What a Windows machine adds before its runner starts (as `with_hello` on Linux): how its start went, said to the
@@ -1587,6 +1742,31 @@ pub fn with_hello(script: String, url: &str) -> Result<String> {
     Ok(format!("{before}{said}{runner}{after}"))
 }
 
+/// Fleet can choose any of the requested instance types. Read the actual one at boot.
+/// Never let optional log details push EC2 user data past its 16 KiB limit.
+fn launch_script(script: &str, region: &str) -> String {
+    let script = compact(script);
+    if !region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return script }
+    let (before, setup) = if script.starts_with("<powershell>") {
+        (r"& .\run.cmd --jitconfig", format!(r#"try {{
+  if (!(Test-Path .setup_info)) {{
+    $kind = (Get-CimInstance Win32_ComputerSystem).Model
+    $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+    ConvertTo-Json -InputObject @(@{{group="Machine";detail="AWS $kind, {region}`nCPU: $cpu"}}) | Set-Content .setup_info -Encoding UTF8
+  }}
+}} catch {{ }}
+"#))
+    } else {
+        ("cd /home/runner && ", format!(r#"(root=/home/runner
+kind=$(tr -cd 'A-Za-z0-9.-' </sys/class/dmi/id/product_name 2>/dev/null)
+machine="AWS${{kind:+ $kind}}, {region}"
+{})
+"#, crate::github::SETUP_INFO))
+    };
+    if script.len() + setup.len() > 16_384 { return script }
+    script.replacen(before, &format!("{setup}{before}"), 1)
+}
+
 /// A Linux start-up script as a machine is given it: without its lines that only explain and its indentation (they
 /// are said here, and AWS takes 16,384 bytes at most). A Windows one as it is.
 pub fn compact(script: &str) -> String {
@@ -1615,10 +1795,132 @@ fn reach_github(hosts: &[String]) -> String {
     format!("(w=0;for h in {};do until curl -so/dev/null --connect-timeout 2 -m4 https://$h/||[ $w -ge 30 ];do sleep 1;w=$((w+1));done;done;echo $w>/tmp/superci-gh)&g=$!\n", hosts.join(" "))
 }
 
+/// The job-started hook of a runner whose queue has rules (base64): before any of a job's steps, it asks `link` (the
+/// control plane's `/runner-check`, with the runner's name and a token of its own) whether the job GitHub gave it may
+/// use the queue, telling it the job's repository, run, ref type and key as the runner sets them (from GitHub, which
+/// a workflow cannot change); anything but `ok`, or no answer, fails the job, saying why. GitHub hands a runner any job
+/// with its label: the runner judges the job it got, so a job its queue does not take never runs on its machines.
+pub fn check_hook(link: &str) -> Result<String> {
+    if !link.starts_with("https://") || !link.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-?=&".contains(&b)) { return Err("invalid check address".into()) }
+    let script = format!(r#"#!/bin/bash
+a=$(curl -fsS -m 30 --retry 3 --retry-all-errors -X POST --data-urlencode "repo=$GITHUB_REPOSITORY" --data-urlencode "run=$GITHUB_RUN_ID" --data-urlencode "ref_type=$GITHUB_REF_TYPE" --data-urlencode "job=$GITHUB_JOB" '{link}') || a="SuperCI could not ask its control plane whether this job may use its queue, so it does not run it"
+[ "$a" = ok ] && exit 0
+echo "::error title=SuperCI did not run this job::$a"
+exit 1
+"#);
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(script))
+}
+
+/// The same check as `check_hook` for a Windows runner: PowerShell, which GitHub's runner runs as a job-started hook.
+pub fn check_hook_windows(link: &str) -> Result<String> {
+    if !link.starts_with("https://") || !link.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-?=&".contains(&b)) { return Err("invalid check address".into()) }
+    let script = format!(r#"$a = 'SuperCI could not ask its control plane whether this job may use its queue, so it does not run it'
+$body = @{{ repo = $env:GITHUB_REPOSITORY; run = $env:GITHUB_RUN_ID; ref_type = $env:GITHUB_REF_TYPE; job = $env:GITHUB_JOB }}
+foreach ($i in 1..4) {{ try {{ $a = (Invoke-WebRequest -UseBasicParsing -Method Post -Uri '{link}' -Body $body -TimeoutSec 30).Content; break }} catch {{ Start-Sleep 2 }} }}
+if ($a -eq 'ok') {{ exit 0 }}
+Write-Output "::error title=SuperCI did not run this job::$a"
+exit 1
+"#);
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(script))
+}
+
+/// What a job's VM on one of your own computers runs, as root in the job's image: what an AWS machine runs at start
+/// (`runner_user_data`), with Docker started by it where the image boots no systemd of its own (`VM_DOCKER`).
+/// Docker is pointed at the computer's Docker Hub mirror (superci-host's `mirror`; the image's own settings kept).
+/// Its runner is started with runuser, not sudo (GitHub's runner image gives root no sudo), and the VM's name is known
+/// to itself (sudo in a job's steps asks for it).
+pub fn vm_script(work: &crate::io::Work, max_minutes: u32) -> Result<String> {
+    let mut script = runner_user_data(work, max_minutes)?.replace(START_DOCKER, VM_DOCKER).replacen(DOCKER_GROUP, &format!("{VM_NAME}\n{DOCKER_GROUP}"), 1).replace(RUN_AS_RUNNER, "runuser -u runner -- ");
+    if let crate::io::Work::GitHub { check, .. } = work {
+        // Only the assigned runner knows the real run. Keep the queue check first and mandatory.
+        // Reading the marker as runner, bounded in size and time, avoids following guest paths as root.
+        // (Docker waited for first: `DOCKER_READY`.)
+        let check_first = if check.is_some() { "/tmp/superci-check.sh || exit 1\n" } else { "" };
+        let hook = format!(r#"cat >/tmp/superci-history.sh <<'SUPERCI_HISTORY'
+#!/bin/bash
+{DOCKER_READY}
+{check_first}if [ -n "$GITHUB_RUN_ID" ]; then
+  private=$(jq -r '.repository.private | select(type == "boolean")' "$GITHUB_EVENT_PATH" 2>/dev/null || :)
+  printf 'SuperCI run %s %s %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(printf %s "$GITHUB_WORKFLOW" | base64 -w0)" "$private" > /home/runner/.superci-run
+fi
+exit 0
+SUPERCI_HISTORY
+chmod 755 /tmp/superci-history.sh
+"#);
+        // The Linux VM starts with only PATH and HOME. Give the runner a UTF-8 default after runuser.
+        script = script.replace("cd /home/runner && ", &format!("{hook}cd /home/runner && "))
+            .replace("env ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-check.sh ./run.sh", "./run.sh")
+            .replace("./run.sh --jitconfig", "env LANG=C.UTF-8 ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-history.sh ./run.sh --jitconfig")
+            .replace("\npoweroff\n", "\nrunuser -u runner -- timeout 1 head -c 2048 /home/runner/.superci-run 2>/dev/null || :\npoweroff\n");
+    }
+    Ok(script)
+}
+
+/// How an AWS machine starts its runner as the runner's user, and how a VM does (`vm_script`).
+const RUN_AS_RUNNER: &str = "sudo -u runner -H ";
+const DOCKER_GROUP: &str = "usermod -aG docker runner";
+// (Not for a VM named localhost: 127.0.1.1 would then be localhost, where nothing listens, and a job's own server on
+// localhost would be refused. Its hosts file has localhost already.)
+const VM_NAME: &str = r#"[ "$(hostname)" = localhost ]||grep -q " $(hostname)$" /etc/hosts||echo "127.0.1.1 $(hostname)">>/etc/hosts"#;
+
+/// How a computer's job's VM starts Docker: with the computer's mirror for Docker Hub. Where its image's systemd runs,
+/// systemd started Docker already, with the mirror superci-init wrote in. Else there is no systemd to bring it up at
+/// boot: it starts beside the runner, and the job's started hook waits for it (`DOCKER_READY`, #108).
+const VM_DOCKER: &str = r#"[ -d /run/systemd/system ]||{ jq '.["registry-mirrors"]=["http://169.254.169.254:83"]|.["insecure-registries"]+=["169.254.169.254:83"]' $f>$f.n&&mv $f.n $f
+(dockerd >/var/log/dockerd.log 2>&1 &); }"#;
+
+/// How an AWS machine's start-up script starts Docker.
+const START_DOCKER: &str = "(systemctl restart docker &>/dev/null &)";
+
+/// How a runner is started: its job-started hook, written first, and the command. A failing runner's hook says why and
+/// fails the job before any step; a queue with rules' asks whether the job it was given may use the queue (see
+/// `check_hook`).
+fn runner_hook(fail: Option<&str>, check: Option<&str>) -> Result<(String, &'static str)> {
+    Ok(match (fail, check) {
+        (Some(why), _) => (format!("printf '#!/bin/bash\\necho {why} | base64 -d\\nexit 1\\n' > /tmp/superci-fail.sh && chmod 755 /tmp/superci-fail.sh\n"), "env ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-fail.sh ./run.sh"),
+        (None, Some(link)) => (format!("echo {} | base64 -d > /tmp/superci-check.sh && chmod 755 /tmp/superci-check.sh\n", check_hook(link)?), "env ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-check.sh ./run.sh"),
+        (None, None) => (String::new(), "./run.sh"),
+    })
+}
+
+/// What a computer's job's started hook waits for first: Docker answering, before the job's first step (its service
+/// containers, a container job). A VM has no systemd, so Docker starts beside the runner, not before it as on GitHub's
+/// runners, and a job may ask for it at once (#108). Up to 30 s; then the job goes on, warned. Images without Docker:
+/// none. (AWS's machines restart Docker in under a second while the runner starts, and their start-up script has no
+/// room for it: AWS takes 16 KB.)
+const DOCKER_READY: &str = r#"if command -v dockerd >/dev/null; then for i in $(seq 1 300); do docker info >/dev/null 2>&1 && break; sleep 0.1; done; docker info >/dev/null 2>&1 || echo "::warning title=SuperCI::Docker was not answering 30 s after the job started"; fi"#;
+
+/// What a macOS job's VM on one of your own Macs runs, as root (its image's LaunchDaemon reads it at the metadata
+/// address): the runner its image carries, for its one job, as the runner's user; then the VM powers off, at its
+/// longest time at the latest. GitHub's jobs only (GitLab's runner is started as on Linux).
+pub fn mac_vm_script(work: &crate::io::Work, max_minutes: u32) -> Result<String> {
+    let (jit, fail, check) = match work {
+        crate::io::Work::GitHub { jit, check } => (jit.as_str(), None, check.as_deref()),
+        crate::io::Work::Fail { jit, why } => (jit.as_str(), Some(why.as_str()), None),
+        crate::io::Work::GitLab { .. } => return Err("macOS machines run GitHub's jobs only".into()),
+    };
+    if !jit.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) { return Err("invalid runner config".into()); }
+    let (hook, run) = runner_hook(fail, check)?;
+    Ok(format!("#!/bin/bash\nexec >>/var/log/superci.log 2>&1\n( sleep {secs}; shutdown -h now ) >/dev/null 2>&1 &\n{hook}cd /Users/runner/actions-runner && sudo -u runner -H {run} --jitconfig {jit}\nshutdown -h now\n", secs = max_minutes * 60))
+}
+
+/// A macOS job's script (`mac_vm_script`) with GitHub's cache on its computer: `superci-cache`, macOS's, from its
+/// computer's cache node (`plane`, its link there), in front of the runner's Node, serving on the VM itself (no
+/// containers there to reach it).
+pub fn with_cache_macos(script: String, plane: &str) -> Result<String> {
+    if !plane.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-".contains(&b)) { return Err("invalid cache link".into()) }
+    const RUNNER: &str = "cd /Users/runner/actions-runner && ";
+    let (before, after) = script.split_once(RUNNER).ok_or("no runner in the script")?;
+    Ok(format!(concat!("{before}c='{plane}';e=/Users/runner/actions-runner/externals;(f=/usr/local/bin/superci-cache;mkdir -p /usr/local/bin&&curl -fsSL --retry 2 -m 30 -o $f \"$c/program\"&&chmod 755 $f&&$f wrap $e",
+        "&&SUPERCI_CACHE_PLANE=\"$c\" SUPERCI_CACHE_LISTEN=127.0.0.1 $f serve $e>/var/log/superci-cache.log 2>&1</dev/null&)>/dev/null 2>&1\n{RUNNER}{after}"), before = before, plane = plane, RUNNER = RUNNER, after = after))
+}
+
 pub fn runner_user_data(work: &crate::io::Work, max_minutes: u32) -> Result<String> {
-    let (jit_config, fail) = match work {
-        crate::io::Work::GitHub { jit } => (jit.as_str(), None),
-        crate::io::Work::Fail { jit, why } => (jit.as_str(), Some(why.as_str())),
+    let (jit_config, fail, check) = match work {
+        crate::io::Work::GitHub { jit, check } => (jit.as_str(), None, check.as_deref()),
+        crate::io::Work::Fail { jit, why } => (jit.as_str(), Some(why.as_str()), None),
         crate::io::Work::GitLab { url, token } => {
             let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-".contains(&b));
             if !safe(url) || !safe(token) { return Err("invalid GitLab runner settings".into()) }
@@ -1629,11 +1931,7 @@ pub fn runner_user_data(work: &crate::io::Work, max_minutes: u32) -> Result<Stri
     let base64 = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
     // (A failing runner's words are base64 as the control plane wrote them.)
     if !base64(jit_config) { return Err("invalid runner config".into()); }
-    // A failing runner: its job-started hook says why and fails the job before any step.
-    let (hook, run) = match fail {
-        Some(why) => (format!("printf '#!/bin/bash\\necho {why} | base64 -d\\nexit 1\\n' > /tmp/superci-fail.sh && chmod 755 /tmp/superci-fail.sh\n"), "env ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-fail.sh ./run.sh"),
-        None => (String::new(), "./run.sh"),
-    };
+    let (hook, run) = runner_hook(fail, check)?;
     Ok(format!(concat!(r#"#!/bin/bash
 exec > >(tee /var/log/superci.log > /dev/console) 2>&1
 "#, bound!(), r#"
@@ -1643,7 +1941,7 @@ usermod -aG docker runner 2>/dev/null||:
 # Docker pulls sixteen of an image's layers at once (three unless told): a stack of many images (a local Supabase's
 # eight, 99 layers) is pulled sooner, its own settings kept. (Restarted for it when the image started it already;
 # nothing runs in it yet.)
-f=/etc/docker/daemon.json;[ -e $f ]||echo {{}}>$f;jq '.["max-concurrent-downloads"]=16' $f>$f.n&&mv $f.n $f
+mkdir -p /etc/docker;f=/etc/docker/daemon.json;[ -e $f ]||echo {{}}>$f;jq '.["max-concurrent-downloads"]=16' $f>$f.n&&mv $f.n $f
 (systemctl restart docker &>/dev/null &)
 {reach}# First reads from a new volume are slow one at a time: the runner's own files are read 64 at a time first.
 find /home/runner/bin -type f -print0 2>/dev/null|xargs -0 -r -P 64 -n 16 cat &>/dev/null
@@ -1664,6 +1962,49 @@ mod faults;
 mod tests {
     use super::*;
 
+    /// A family's speed from the threads per core providers/aws lists is what its name said before (nothing moves):
+    /// Intel's at three quarters, AMD's and Graviton's whole; one not listed (Graviton 9, `r8id`) still by its name.
+    #[test]
+    fn families_threads_per_core_come_from_the_provider_file_and_keep_their_speeds() {
+        let by_name = |family: &str| {
+            let g = family.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)).unwrap() as i32;
+            let intel = family.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('i');
+            1.2f64.powi(g - 7) * if intel { 0.75 } else { 1.0 }
+        };
+        for (family, _) in crate::spec::FAMILIES { assert_eq!(speed(&format!("{family}.xlarge")), by_name(family), "{family}") }
+        assert_eq!([threads_per_core("m7i"), threads_per_core("m8a"), threads_per_core("c8g"), threads_per_core("r9g")], [Some(2), Some(1), Some(1), None]);
+        assert_eq!((speed("m7i.xlarge"), speed("m7a.xlarge"), speed("g4dn.xlarge")), (0.75, 1.0, 1.0));
+    }
+
+    /// The machines SuperCI's sums start from have their standard prices in us-east-1, on demand and spot (a reading
+    /// to fall back on), Windows with its licence; another region, or a machine with no row, has none.
+    #[test]
+    fn listed_machines_have_their_standard_prices() {
+        assert_eq!([standard_instance("x64", 2), standard_instance("x64", 3), standard_instance("arm64", 32), standard_instance("arm64", 33)], [Some("m8a.large"), Some("m8a.xlarge"), Some("m8g.8xlarge"), None]);
+        const T: u64 = 1_797_552_000_000;
+        assert_eq!([listed_usd_per_hour("m8a.xlarge", false, false, "us-east-1", T), listed_usd_per_hour("m8a.xlarge", false, true, "us-east-1", T), listed_usd_per_hour("m8a.xlarge", true, false, "us-east-1", T),
+            listed_usd_per_hour("g4dn.2xlarge", false, true, "us-east-1", T)], [Some(0.24344), Some(0.0723), Some(0.42744), Some(0.2467)]);
+        assert_eq!([listed_usd_per_hour("m8a.xlarge", false, false, "eu-north-1", T), listed_usd_per_hour("m8g.large", true, false, "us-east-1", T), listed_usd_per_hour("x9.huge", false, false, "us-east-1", T)], [None, None, None]);
+        // (Over a dollar an hour: the whole of it.)
+        assert_eq!(listed_usd_per_hour("m8a.8xlarge", false, false, "us-east-1", T), Some(1.94752));
+        let spot = crate::catalog::named("aws").prices.iter().find(|p| p.at.capacity == Some("spot")).unwrap();
+        assert_eq!(spot.live, Some("aws-spot"));
+    }
+
+    #[test]
+    fn ec2_setup_info_uses_the_launch_region_and_never_crowds_out_the_runner() {
+        let job = crate::io::Work::GitHub { jit: "abc".into(), check: None };
+        for os in ["linux", "windows"] {
+            let original = runner_user_data_for(&job, 60, os, None).unwrap();
+            let script = launch_script(&original, "us-east-1");
+            assert!(script.contains(", us-east-1") && script.contains(if os == "linux" { "product_name" } else { "Win32_ComputerSystem" }));
+            assert!(script.find(".setup_info").unwrap() < script.find("--jitconfig abc").unwrap());
+            assert_eq!(launch_script(&original, "bad region"), compact(&original));
+            let large = original.replace("--jitconfig abc", &format!("--jitconfig {}", "A".repeat(16_000)));
+            assert_eq!(launch_script(&large, "us-east-1"), compact(&large));
+        }
+    }
+
     #[test]
     fn a_machines_whole_script_fits_what_aws_takes() {
         // AWS takes 16,384 bytes of start-up script. GitHub's runner configuration is the most of it (about 5,000
@@ -1673,7 +2014,7 @@ mod tests {
         let runner = b64(serde_json::json!({ "ServerUrl": "https://pipelinesghubeus5.actions.githubusercontent.com/AbC123/", "ServerUrlV2": "https://broker.actions.githubusercontent.com/" }));
         let jit = b64(serde_json::json!({ ".runner": runner, ".credentials": "A".repeat(7_280) }));
         assert!((9_900..10_100).contains(&jit.len()), "{}", jit.len());
-        let script = runner_user_data_for(&crate::io::Work::GitHub { jit }, 360, "linux", Some("https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/interrupted?runner=acmeci-abc123def456-123456789012&t=tokentokentokentokentoken")).unwrap();
+        let script = runner_user_data_for(&crate::io::Work::GitHub { jit, check: None }, 360, "linux", Some("https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/interrupted?runner=acmeci-abc123def456-123456789012&t=tokentokentokentokentoken")).unwrap();
         let script = with_hello(with_scratch(script, false), "https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/hello?runner=acmeci-abc123def456-123456789012&t=tokentokentokentokentoken").unwrap();
         let script = with_cache(script, "https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/cache/tokentokentokentokentoken").unwrap();
         let script = with_layers(script).unwrap();
@@ -1828,7 +2169,7 @@ mod tests {
 
     #[test]
     fn a_windows_machine_starts_the_cache_before_its_runner() {
-        let script = runner_user_data_for(&crate::io::Work::GitHub { jit: "A".repeat(10_000) }, 360, "windows", Some("https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/interrupted?runner=acmeci-abc123def456-123456789012&t=tokentokentokentokentoken")).unwrap();
+        let script = runner_user_data_for(&crate::io::Work::GitHub { jit: "A".repeat(10_000), check: None }, 360, "windows", Some("https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/interrupted?runner=acmeci-abc123def456-123456789012&t=tokentokentokentokentoken")).unwrap();
         let script = with_cache_windows(script, "https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/cache/tokentokentokentokentoken").unwrap();
         let at = |s: &str| script.find(s).unwrap_or_else(|| panic!("{s}"));
         assert!(at("Invoke-WebRequest -UseBasicParsing \"$c/program\"") < at("& $f wrap \"$dir\\externals\"") && at("& $f wrap") < at("Set-Location $dir") && at("Set-Location $dir") < at("& .\\run.cmd"));
@@ -1880,10 +2221,10 @@ mod tests {
         let b64 = |v: serde_json::Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
         let jit = b64(serde_json::json!({ ".runner": b64(serde_json::json!({ "AgentId": 5, "ServerUrl": "https://pipelinesghubeus5.actions.githubusercontent.com/AbC123/", "ServerUrlV2": "https://broker.actions.githubusercontent.com/", "UseV2Flow": true })), ".credentials": "x" }));
         assert_eq!(runner_hosts(&jit), ["broker.actions.githubusercontent.com", "pipelinesghubeus5.actions.githubusercontent.com"]);
-        let script = runner_user_data(&crate::io::Work::GitHub { jit: jit.clone() }, 60).unwrap();
+        let script = runner_user_data(&crate::io::Work::GitHub { jit: jit.clone(), check: None }, 60).unwrap();
         assert!(script.contains("for h in broker.actions.githubusercontent.com pipelinesghubeus5.actions.githubusercontent.com;do until curl") && script.contains("[ $w -ge 30 ]"), "{script}");
         assert!(script.find("&g=$!").unwrap() < script.find("xargs -0").unwrap() && script.find("xargs -0").unwrap() < script.find("wait $g").unwrap() && script.find("wait $g").unwrap() < script.find("./run.sh").unwrap());
-        assert!(runner_hosts("not-base64!").is_empty() && !runner_user_data(&crate::io::Work::GitHub { jit: "abc".into() }, 60).unwrap().contains("wait $g"));
+        assert!(runner_hosts("not-base64!").is_empty() && !runner_user_data(&crate::io::Work::GitHub { jit: "abc".into(), check: None }, 60).unwrap().contains("wait $g"));
         // An address with characters a script should not run, and one said twice: each passed over.
         let odd = b64(serde_json::json!({ ".runner": b64(serde_json::json!({ "ServerUrl": "https://a_b.example/", "serverUrl": "https://c.example/", "ServerUrlV2": "https://c.example/" })) }));
         assert_eq!(runner_hosts(&odd), ["c.example"]);
@@ -1894,7 +2235,7 @@ mod tests {
         use base64::Engine;
         let b64 = |v: serde_json::Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
         let jit = b64(serde_json::json!({ ".runner": b64(serde_json::json!({ "ServerUrl": "https://pipelinesghubeus5.actions.githubusercontent.com/AbC123/", "ServerUrlV2": "https://broker.actions.githubusercontent.com/" })), ".credentials": "A".repeat(7_280) }));
-        let script = runner_user_data_for(&crate::io::Work::GitHub { jit }, 360, "windows", Some("https://plane.example/interrupted?runner=acmeci-abc-1&t=tokentokentokentoken")).unwrap();
+        let script = runner_user_data_for(&crate::io::Work::GitHub { jit, check: None }, 360, "windows", Some("https://plane.example/interrupted?runner=acmeci-abc-1&t=tokentokentokentoken")).unwrap();
         assert!(script.contains("foreach ($h in @('broker.actions.githubusercontent.com','pipelinesghubeus5.actions.githubusercontent.com'))") && script.contains("TcpClient($h, 443)"), "{script}");
         let said = with_hello_windows(script, "https://plane.example/hello?runner=acmeci-abc-1&t=tokentokentokentoken").unwrap();
         let runner = said.find("& .\\run.cmd --jitconfig").unwrap();
@@ -1907,7 +2248,7 @@ mod tests {
     fn xml_and_user_data() {
         assert_eq!(xml_tag("<a><instanceId>i-9</instanceId></a>", "instanceId"), Some("i-9"));
         assert_eq!(xml_tag("<a/>", "instanceId"), None);
-        let gh = |jit: &str| crate::io::Work::GitHub { jit: jit.into() };
+        let gh = |jit: &str| crate::io::Work::GitHub { jit: jit.into(), check: None };
         let script = runner_user_data(&gh("abc+/="), 70).unwrap();
         assert!(script.contains("--jitconfig abc+/=") && script.contains("( sleep 4200; poweroff )") && script.contains("shutdown -P +71"));
         assert!(runner_user_data(&gh("abc; rm -rf /"), 70).is_err());
@@ -1950,13 +2291,13 @@ mod tests {
         assert!(with_hello(gl.clone(), "https://plane.example/hello?gl=g-1&t=tokentokentokentoken").unwrap().contains("&ready=$superci_t2"));
         // The disk's speed above what AWS includes is in the price of the hour: 1,000 MiB a second and 4,000 IOPS on
         // 60 GB, where a GB is $0.08 a month, add $0.055.
-        let (plain, fast) = (extras_usd_per_hour(0.08, 60, 125, 3000, false), extras_usd_per_hour(0.08, 60, 1000, 4000, false));
+        let (plain, fast) = (extras_usd_per_hour(0.08, 60, 125, 3000, false, 0), extras_usd_per_hour(0.08, 60, 1000, 4000, false, 0));
         assert!((plain - 60.0 * 0.08 / 730.0).abs() < 1e-9 && (fast - plain - 0.0548).abs() < 0.0002, "{plain} {fast}");
     }
 
     #[test]
     fn a_spot_machine_of_each_kind_watches_for_its_notice_before_its_runner_starts() {
-        let gh = crate::io::Work::GitHub { jit: "abc".into() };
+        let gh = crate::io::Work::GitHub { jit: "abc".into(), check: None };
         let link = "https://plane.example/interrupted?runner=r-1&t=tok";
         // Windows: a background job of the start-up script; the job's process is ended, then the runner; and the
         // machine powers off whatever shutdown was scheduled before.
@@ -2010,7 +2351,7 @@ mod tests {
             let _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
             String::from_utf8_lossy(&asked[..n]).to_string()
         });
-        let script = runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into() }, 70, "linux", Some(&link)).unwrap();
+        let script = runner_user_data_for(&crate::io::Work::GitHub { jit: "abc".into(), check: None }, 70, "linux", Some(&link)).unwrap();
         let (from, to) = (script.find("( while sleep 5; do").unwrap(), script.find("done ) &\n").unwrap() + "done ) &\n".len());
         let name = format!("Runner.Listener-{}", crate::crypto::random_id(8));
         let notice = dir.join("superci-interrupted");
@@ -2040,6 +2381,87 @@ mod tests {
         // in whole seconds.)
         assert!(at(&heard) - at(&told) >= 1_500_000_000 && took < 30.0, "{} {took}", at(&heard) - at(&told));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hook a computer's Linux job starts with, run as the runner runs it: Docker waited for when it is installed (not when it
+    /// is not), the job warned and let go when it never answers, and the queue's check after it deciding the job.
+    #[test]
+    fn a_jobs_started_hook_waits_for_docker_then_asks_its_check() {
+        let dir = std::env::temp_dir().join(format!("superci-ready-{}-{}", std::process::id(), crate::crypto::random_id(6)));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = |name: &str, body: &str| { let f = bin.join(name); std::fs::write(&f, format!("#!/bin/bash\n{body}\n")).unwrap(); std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap(); };
+        // (The hook as a job's script writes it, its check where this test keeps it; run outside any job: no GitHub
+        // run of its own to note.)
+        let hook = |check: Option<&str>| {
+            let vm = vm_script(&crate::io::Work::GitHub { jit: "abc".into(), check: check.map(str::to_string) }, 10).unwrap();
+            let body = vm.split("<<'SUPERCI_HISTORY'\n").nth(1).unwrap().split("\nSUPERCI_HISTORY").next().unwrap().replace("/tmp/superci-check.sh", &dir.join("check.sh").display().to_string());
+            let f = dir.join("ready.sh");
+            std::fs::write(&f, body).unwrap();
+            f
+        };
+        let run = |f: &std::path::Path, path: &str| {
+            let started = std::time::Instant::now();
+            let o = std::process::Command::new("/bin/bash").arg(f).env_clear().env("PATH", path).env("UP_AT", dir.join("up")).output().unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), started.elapsed())
+        };
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // Docker answering only from its third ask: waited for, no warning, the job goes on.
+        tool("dockerd", "exit 0");
+        tool("docker", r#"n=$(cat "$UP_AT" 2>/dev/null || echo 0); echo $((n + 1)) > "$UP_AT"; [ "$n" -ge 2 ]"#);
+        let (code, said, _) = run(&hook(None), &path);
+        assert!(code == Some(0) && said.is_empty(), "{code:?} {said}");
+        assert_eq!(std::fs::read_to_string(dir.join("up")).unwrap().trim(), "4", "asked until it answered, and once more to be sure");
+        // Never answering: the job goes on, warned (a short wait here: `seq` gives three tries).
+        tool("docker", "exit 1");
+        tool("seq", "echo 1 2 3");
+        let (code, said, took) = run(&hook(None), &path);
+        assert!(code == Some(0) && said.contains("::warning title=SuperCI::Docker was not answering 30 s after the job started") && took.as_secs() < 5, "{code:?} {said}");
+        // No Docker on the image: not waited for, not warned. (Its PATH this folder alone: the machine's own Docker unseen.)
+        std::fs::remove_file(bin.join("dockerd")).unwrap();
+        let (code, said, _) = run(&hook(None), &bin.display().to_string());
+        assert!(code == Some(0) && said.is_empty(), "{code:?} {said}");
+        // With the queue's check: it decides the job, after Docker.
+        tool("dockerd", "exit 0");
+        tool("docker", "exit 0");
+        for (answer, code) in [("exit 0", Some(0)), ("echo no; exit 1", Some(1))] {
+            std::fs::write(dir.join("check.sh"), format!("#!/bin/bash\n{answer}\n")).unwrap();
+            std::fs::set_permissions(dir.join("check.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let (got, _, _) = run(&hook(Some("https://example.com/check")), &path);
+            assert_eq!(got, code, "{answer}");
+        }
+        // AWS's machines and Macs: not in their scripts.
+        for check in [None, Some("https://example.com/check".to_string())] {
+            let work = crate::io::Work::GitHub { jit: "abc".into(), check };
+            assert!(!runner_user_data(&work, 10).unwrap().contains(DOCKER_READY) && !mac_vm_script(&work, 10).unwrap().contains(DOCKER_READY));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_vm_on_ones_own_computer_runs_what_it_can_and_refuses_the_rest() {
+        use crate::io::Work;
+        for check in [None, Some("https://example.com/check".to_string())] {
+            let vm = vm_script(&Work::GitHub { jit: "abc".into(), check: check.clone() }, 10).unwrap();
+            assert!(vm.contains("runuser -u runner -- env LANG=C.UTF-8 ACTIONS_RUNNER_HOOK_JOB_STARTED="));
+            assert!(vm.contains("SuperCI run %s") && vm.contains("/tmp/superci-history.sh ./run.sh --jitconfig abc"));
+            // Docker waited for in the job's started hook, then the queue's check where there is one; dockerd itself
+            // started beside the runner (#108).
+            assert!(vm.find(DOCKER_READY).unwrap() < vm.find("SuperCI run %s").unwrap(), "{vm}");
+            assert_eq!(vm.contains("/tmp/superci-check.sh || exit 1"), check.is_some());
+            assert!(!vm.contains("ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/superci-check.sh ./run.sh"), "{vm}");
+            assert!(vm.find("dockerd >/var/log/dockerd.log").unwrap() < vm.find("./run.sh").unwrap(), "{vm}");
+            assert!(vm.contains("timeout 1 head -c 2048"));
+            assert!(with_cache(vm, "http://host/cache").unwrap().contains("superci-history.sh"));
+        }
+        let mac = mac_vm_script(&Work::Fail { jit: "abc".into(), why: "eA==".into() }, 10).unwrap();
+        assert!(with_cache_macos(mac.clone(), "http://x/c'").unwrap_err().to_string().contains("invalid cache link"));
+        assert!(with_cache_macos("#!/bin/bash\n".into(), "http://x/c").unwrap_err().to_string().contains("no runner"));
+        assert!(mac.contains("/tmp/superci-fail.sh") && mac.contains("--jitconfig abc") && mac.contains("sleep 600"), "{mac}");
+        assert!(mac_vm_script(&Work::GitLab { url: "https://gitlab.com".into(), token: "t".into() }, 10).unwrap_err().to_string().contains("GitHub's jobs only"));
+        assert!(mac_vm_script(&Work::GitHub { jit: "a b".into(), check: None }, 10).unwrap_err().to_string().contains("invalid runner config"));
+        assert!(mac_vm_script(&Work::GitHub { jit: "abc".into(), check: Some("http://no".into()) }, 10).unwrap_err().to_string().contains("invalid check address"));
+        assert!(vm_script(&Work::GitLab { url: "https://gitlab.com/a b".into(), token: "t".into() }, 10).unwrap_err().to_string().contains("invalid GitLab runner settings"));
     }
 
     #[test]

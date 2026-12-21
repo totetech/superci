@@ -53,15 +53,24 @@ fn operation(container: &Container, name: &str) -> Function {
 /// is sized for the job, from the runner image the Worker names (Cloudflare's per-container scheduling).
 async fn start_runner(container: &Container, jit: &str, body: &serde_json::Value) -> Result<()> {
     let options = Object::new();
+    let n = |k: &str, d: u64| body[k].as_u64().unwrap_or(d) as f64;
+    let (cpu, ram) = (n("cpu", 4), n("ram_gb", 12));
     if body["gitlab"].is_object() { gitlab_options(&options, body) }
     else {
         // GitHub's runner, with Docker that works here (see superci_core::docker).
         set(&options, "entrypoint", &Array::of3(&"bash".into(), &"-c".into(), &superci_core::docker::start().into()));
         let env = Object::new();
+        set(&env, "SUPERCI_SIZE", &format!("{cpu} CPU, {ram} GB").into());
         set(&env, "SUPERCI_JIT", &jit.into());
         set(&env, "SUPERCI_DOCKER", &superci_core::docker::WRAPPER.into());
         // A failing runner (a job nothing here can run): why, for its job-started hook.
         if let Some(why) = body["fail"].as_str() { set(&env, "SUPERCI_FAIL", &why.into()); }
+        // A queue with rules: the hook that asks whether the job it is given may use it (base64 of its script).
+        // (One that is not base64 fails the job: never run without its check.)
+        if let Some(check) = body["check"].as_str() {
+            if check.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) { set(&env, "SUPERCI_CHECK", &check.into()) }
+            else { set(&env, "SUPERCI_FAIL", &"OjplcnJvciB0aXRsZT1TdXBlckNJIGRpZCBub3QgcnVuIHRoaXMgam9iOjppdHMgcXVldWUgY2hlY2sgd2FzIG5vdCByZWFkYWJsZQ==".into()) }
+        }
         // GitHub's full image, loaded as it is read (checked again here: it goes into the start script's environment).
         if let Some(i) = body["image_url"].as_str().and_then(superci_core::plane::image_address) { set(&env, "SUPERCI_IMAGE", &i.into()); }
         set(&options, "env", &env);
@@ -70,10 +79,9 @@ async fn start_runner(container: &Container, jit: &str, body: &serde_json::Value
     let image = Reflect::get(container.as_ref(), &"images".into()).ok().filter(|i| i.is_object()).and_then(|i| Reflect::get(&i, &"runner".into()).ok()).filter(|i| !i.is_undefined());
     let image = image.ok_or("this Worker names no runner image: update the control plane from the dashboard")?;
     set(&options, "image", &image);
-    let n = |k: &str, d: u64| body[k].as_u64().unwrap_or(d) as f64;
     let instance = Object::new();
-    set(&instance, "vcpu", &n("cpu", 4).into());
-    set(&instance, "memoryMib", &(n("ram_gb", 12) * 1024.0).into());
+    set(&instance, "vcpu", &cpu.into());
+    set(&instance, "memoryMib", &(ram * 1024.0).into());
     set(&instance, "diskMb", &(n("disk_gb", 20) * 1000.0).into());
     set(&options, "instance", &instance);
     // A start that fails (an image or size Cloudflare refuses) says so, rather than leaving the job waiting.

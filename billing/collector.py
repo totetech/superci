@@ -32,6 +32,10 @@ DEFAULT_METADATA_BUDGET = 40
 DEFAULT_ACTIVITY_BUDGET = 40
 MAX_METADATA_BUDGET = 200
 GITHUB_RATE_RESERVE = 1500
+DDB_READ_UNITS_PER_SECOND = 100
+# Match crates/plane-aws/src/main.rs (JOB_SHARDS). Read legacy rows first,
+# then let the controller's current copy win while its sweeper moves jobs.
+JOB_PARTITIONS = ("job", *(f"job.{i}" for i in range(16)))
 
 FIELDS = ("job_id", "run_id", "repo", "state", "at_ms", "launched_ms", "started_ms", "ended_ms",
           "cpu", "cost_usd", "usd_per_hour", "earlier_usd", "name", "workflow", "branch", "attempt", "machine_id")
@@ -84,45 +88,55 @@ class Collector:
         self.s3.put_object(Bucket=self.bucket, Key=key, Body=gzip.compress(raw, mtime=0), ContentEncoding="gzip",
                            ContentType="application/json", ServerSideEncryption="AES256")
 
-    def native_owners(self, billed_owners=()):
-        # Read only the job partition; do not scan or touch scheduler records.
+    def job_items(self, partition):
+        # A DynamoDB cursor is valid only for the partition that returned it.
         args = {"TableName": self.table, "KeyConditionExpression": "#p = :p", "ProjectionExpression": "#v",
-                "ExpressionAttributeNames": {"#p": "p", "#v": "v"}, "ExpressionAttributeValues": {":p": {"S": "job"}},
-                "ConsistentRead": False, "Limit":250, "ReturnConsumedCapacity":"TOTAL"}
-        cutoff = datetime.fromisoformat(self.start).replace(tzinfo=timezone.utc).timestamp()*1000-86400000
-        owners = {int(k):v for k,v in self.get("state/worker-metadata.json", {}).items()
-                  if v.get("at_ms", 0) >= cutoff and v.get("repo") in self.allowed}
+                "ExpressionAttributeNames": {"#p": "p", "#v": "v"}, "ExpressionAttributeValues": {":p": {"S": partition}},
+                "ConsistentRead": False, "Limit": 250, "ReturnConsumedCapacity": "TOTAL"}
         while True:
             page_started = time.monotonic()
             result = self.ddb.query(**args)
-            capacity = float(result.get("ConsumedCapacity", {}).get("CapacityUnits", 0))
+            capacity = float(result["ConsumedCapacity"]["CapacityUnits"])
             self.ddb_read_units = getattr(self, "ddb_read_units", 0) + capacity
-            # Bound this background audit's read load on the existing job
-            # partition. CI scheduling retains priority over billing freshness.
-            delay = capacity / 100 - (time.monotonic() - page_started)
+            # One shared read budget, including empty pages and shard boundaries.
+            delay = capacity / DDB_READ_UNITS_PER_SECOND - (time.monotonic() - page_started)
             if delay > 0:
                 time.sleep(delay)
-            for item in result.get("Items", []):
+            yield from result.get("Items", [])
+            if not result.get("LastEvaluatedKey"):
+                break
+            args["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+
+    def native_owners(self, billed_owners=()):
+        cutoff = datetime.fromisoformat(self.start).replace(tzinfo=timezone.utc).timestamp()*1000-86400000
+        owners = {int(k):v for k,v in self.get("state/worker-metadata.json", {}).items()
+                  if v.get("at_ms", 0) >= cutoff and v.get("repo") in self.allowed}
+        self.job_partition_counts = {}
+        for partition in JOB_PARTITIONS:
+            self.job_partition_counts[partition] = 0
+            for item in self.job_items(partition):
+                self.job_partition_counts[partition] += 1
                 value = json.loads(item["v"]["S"])
+                if value.get("provider") not in [None, "", "github"]:
+                    continue  # GitLab has a separate job ID namespace.
+                job_id = int(value["job_id"])
                 # Cancellation can clear cloud/machine fields after a worker
                 # served a differently requested GitHub job. An AWS-posted job
                 # allocation tag independently proves its AWS identity; retain
                 # that native CPU/lifecycle evidence instead of losing the
                 # actual runner-owner join. A price/label alone proves nothing.
-                posted_aws = not value.get('cloud') and int(value.get('job_id') or 0) in billed_owners
-                if value.get("provider") not in [None, "", "github"] or not(value.get("cloud") == "aws" or posted_aws):
-                    continue
-                if value.get("at_ms", 0) < cutoff or value.get("repo") not in self.allowed:
+                posted_aws = not value.get('cloud') and job_id in billed_owners
+                if (value.get("at_ms", 0) < cutoff or value.get("repo") not in self.allowed
+                        or not (value.get("cloud") == "aws" or posted_aws)):
+                    # A newer copy can also make the old row ineligible.
+                    owners.pop(job_id, None)
                     continue
                 safe = {k: value.get(k) for k in FIELDS}
                 if posted_aws:safe['aws_identity_source']='aws_posted_job_allocation_tag'
                 if safe["cost_usd"] is None and value.get("usd_per_hour") is not None and value.get("machine_id"):
                     elapsed = max(60000, (value.get("ended_ms") or int(self.now.timestamp()*1000)) - (value.get("launched_ms") or value["at_ms"]))
                     safe["cost_usd"] = float(Decimal(str(value.get("earlier_usd") or 0)) + Decimal(str(value["usd_per_hour"])) * Decimal(elapsed) / Decimal(3600000))
-                owners[int(value["job_id"])] = safe
-            if not result.get("LastEvaluatedKey"):
-                break
-            args["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+                owners[job_id] = safe
         for owner in owners.values():
             apply_runner_cpu_evidence(owner, getattr(self, "cpu_evidence", {}))
         # Whitelist only: native job rows may contain bootstrap material.
@@ -342,7 +356,8 @@ class Collector:
                 row['github']={k:meta.get(k) for k in ('event','head_sha','head_branch','pr_numbers','pr_association_source','created_at','run_started_at','run_attempt','status','conclusion')}
         snapshot['activity']=build_activity(index,combined,snapshot,activity_start,activity_end)
         snapshot["collection"] = {"ce_pages":pages, "github_requests":self.api_calls, "runs_refreshed":changed,
-                                   "ddb_read_capacity_units":getattr(self,"ddb_read_units",0), "ddb_read_units_per_second_limit":100,
+                                   "ddb_read_capacity_units":getattr(self,"ddb_read_units",0), "ddb_read_units_per_second_limit":DDB_READ_UNITS_PER_SECOND,
+                                   "ddb_rows_by_partition":self.job_partition_counts,
                                    "metadata_errors":errors[:50], "activity_metadata":diagnostics,
                                    "metadata_pending_by_day":dict(self.metadata_pending_by_day), "cadence_hours":6}
         snapshot["credits"] = {"allocation":"not_assigned_to_runs", "note":"AWS account credits, refunds and taxes are separate from resource Usage; posted does not mean invoice-final"}

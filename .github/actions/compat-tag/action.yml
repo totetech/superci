@@ -1,0 +1,14 @@
+name: Fetch the compatibility baseline
+description: Fetch just the release tag pinned by crates/compat from upstream, even on a fork without release tags.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version=$(sed -n 's/^released = .*version = "=\([^"]*\)".*/\1/p' crates/compat/Cargo.toml)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid compatibility version" >&2; exit 1; }
+        tag="refs/tags/v$version"
+        # Do not send the fork's checkout credentials to the public upstream repository.
+        git -c http.https://github.com/.extraheader= fetch --depth=1 --no-tags \
+          https://github.com/supercorp-ai/superci.git "$tag:$tag"
+        git rev-parse --verify "$tag^{commit}"
