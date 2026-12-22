@@ -11,7 +11,7 @@
 //! Entries are kept by repository (`ns`), scope, version (GitHub's hash of the paths and compression) and key, never
 //! changed once written. What is kept (see `Settings`): each repository so much at most, the least recently used
 //! going first; an entry not used for so many days goes; and one saved `MAX_AGE_DAYS` ago is taken as gone (the next
-//! job saves it anew), so the bucket's own rule, which drops anything older than `BUCKET_DAYS`, never takes one still
+//! job saves it anew), so the bucket's rule for entries older than `BUCKET_DAYS` never takes one still
 //! in use from under the index.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub const SIZE_GB: u32 = 25;
 pub const UNUSED_DAYS: u32 = 7;
 /// An entry saved this many days ago is taken as gone, whatever its use: the next job saves it anew.
 pub const MAX_AGE_DAYS: u32 = 30;
-/// The bucket's own rule: any object older than this goes, whatever the control plane's index says.
+/// Expire temporary objects after this many days, even when the index has forgotten them.
 pub const BUCKET_DAYS: u32 = MAX_AGE_DAYS + 2;
 
 /// When a saved entry's record goes by itself (eviction takes it sooner): as the bucket removes its pieces.
