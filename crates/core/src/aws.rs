@@ -1075,10 +1075,27 @@ pub async fn delete_network(http: &dyn Http, region: &str, creds: &Credentials, 
     Ok(())
 }
 
-/// The control plane's cache bucket in a region (see `cache`): made when missing, private (as AWS makes every new
-/// bucket: no public access, no ACLs, encrypted), and with a rule of its own that removes any object older than
-/// `cache::BUCKET_DAYS` (what the control plane's index no longer knows of goes that way too), and blobs machines
-/// put in the layer store's staging after a day. Safe to repeat.
+/// Temporary data expires by prefix. The versioned executables under `superci/` must
+/// stay available for the lifetime of a release, including when a region is idle.
+fn cache_lifecycle() -> String {
+    let mut xml = String::from(concat!(
+        r#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+        "<Rule><ID>superci-incomplete-uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status>",
+        "<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>",
+    ));
+    let mut expire = |id: &str, prefix: &str, days: u32| {
+        xml.push_str(&format!("<Rule><ID>superci-{id}</ID><Filter><Prefix>{prefix}</Prefix></Filter>\
+            <Status>Enabled</Status><Expiration><Days>{days}</Days></Expiration></Rule>"));
+    };
+    for name in ["c", "layers", "runs", "bases", "live", "audit-probes", "image-validation"] {
+        expire(&format!("expire-{name}"), &format!("{name}/"), crate::cache::BUCKET_DAYS);
+    }
+    expire("layers-staging", crate::layers::STAGING, 1);
+    xml.push_str("</LifecycleConfiguration>");
+    xml
+}
+
+/// Create a private regional bucket when missing and refresh temporary data cleanup.
 pub async fn make_bucket(http: &dyn Http, region: &str, creds: &Credentials, plane_id: &str, now_ms: u64) -> Result<()> {
     let bucket = crate::cache::bucket(plane_id, region);
     let url = format!("https://{bucket}.s3.{region}.amazonaws.com/");
@@ -1094,7 +1111,7 @@ pub async fn make_bucket(http: &dyn Http, region: &str, creds: &Credentials, pla
         403 => return Err(format!("AccessDenied: the bucket {bucket} is not reachable with this sign-in (or is someone else's)")),
         s => return Err(format!("HTTP {s}: the bucket {bucket}")),
     }
-    let rule = format!(r#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>superci-cache</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><Days>{}</Days></Expiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><ID>superci-layers-staging</ID><Filter><Prefix>{}</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#, crate::cache::BUCKET_DAYS, crate::layers::STAGING);
+    let rule = cache_lifecycle();
     let sum = b64(&crate::crypto::sha256(rule.as_bytes()));
     said(s3(http, "PUT", &format!("{url}?lifecycle"), region, creds, rule.into_bytes(), &[("x-amz-sdk-checksum-algorithm", "SHA256"), ("x-amz-checksum-sha256", &sum)], now_ms).await?)?;
     Ok(())
@@ -1961,6 +1978,35 @@ mod faults;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_lifecycle_keeps_programs_and_expires_only_transient_data() {
+        let xml = cache_lifecycle();
+        let rules: Vec<_> = xml.split("<Rule>").skip(1).map(|s| s.split_once("</Rule>").unwrap().0).collect();
+        let mut expires = std::collections::BTreeMap::new();
+        let mut abort = 0;
+        for rule in rules {
+            assert_eq!(xml_tag(rule, "Status"), Some("Enabled"));
+            let prefix = xml_tag(rule, "Prefix").unwrap();
+            if let Some(days) = xml_tag(rule, "Days") {
+                assert!(!prefix.is_empty());
+                assert!(expires.insert(prefix, days.parse::<u32>().unwrap()).is_none());
+            }
+            if let Some(days) = xml_tag(rule, "DaysAfterInitiation") {
+                assert_eq!((prefix, days), ("", "1"));
+                abort += 1;
+            }
+        }
+        assert_eq!(abort, 1);
+        for helper in [crate::cache::program_key("x86_64"), crate::cache::layers_key("x86_64")] {
+            assert!(!expires.keys().any(|prefix| helper.starts_with(*prefix)));
+        }
+        for prefix in ["c/", "layers/", "runs/", "bases/", "live/", "audit-probes/", "image-validation/"] {
+            assert_eq!(expires.remove(prefix), Some(crate::cache::BUCKET_DAYS));
+        }
+        assert_eq!(expires.remove(crate::layers::STAGING), Some(1));
+        assert!(expires.is_empty());
+    }
 
     /// A family's speed from the threads per core providers/aws lists is what its name said before (nothing moves):
     /// Intel's at three quarters, AMD's and Graviton's whole; one not listed (Graviton 9, `r8id`) still by its name.
