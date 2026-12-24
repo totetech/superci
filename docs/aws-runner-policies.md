@@ -18,3 +18,15 @@ AWS_LABEL_REGION_PREFERENCES=[{"repo":"example/app","repo_id":77,"label":"superc
 ```
 
 Use a GitHub runner group whose access rules allow the intended repository. Configure an AMI for each region that should serve a job requiring a pinned image.
+
+## Cache retention under storage pressure
+
+`CACHE_PRIORITY` is optional. Use it for small entries that take a long time to rebuild. Configure one GitHub repository by its cache namespace (`gh` followed by the numeric repository ID) and one to eight literal key prefixes. For example, a repository with ID 77 could use this setting.
+
+```text
+CACHE_PRIORITY={"namespace":"gh77","prefixes":["schema-v3-","pr-schema-v3-"]}
+```
+
+The next cache sweep counts the most recently used matching entries first, up to 1% of the repository's existing quota or 64 MiB, whichever is smaller. Unused space remains available to other entries. Matches beyond the allowance compete in normal recency order. Entries can still expire through inactivity or maximum age. This setting does not change who may read a cache or allow a repository to exceed its quota.
+
+Remove the setting to restore normal eviction order. Missing or invalid settings leave normal eviction in place. Changing the policy cannot recover entries that were already removed.

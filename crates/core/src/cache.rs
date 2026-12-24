@@ -10,7 +10,8 @@
 //!
 //! Entries are kept by repository (`ns`), scope, version (GitHub's hash of the paths and compression) and key, never
 //! changed once written. What is kept (see `Settings`): each repository so much at most, the least recently used
-//! going first; an entry not used for so many days goes; and one saved `MAX_AGE_DAYS` ago is taken as gone (the next
+//! going first (with optional priority for a bounded set of keys, see `Priority`); an entry not used
+//! for so many days goes; and one saved `MAX_AGE_DAYS` ago is taken as gone (the next
 //! job saves it anew), so the bucket's rule for entries older than `BUCKET_DAYS` never takes one still
 //! in use from under the index.
 use serde::{Deserialize, Serialize};
@@ -274,25 +275,77 @@ pub async fn finish_with(store: &dyn Store, at: &str, entry: &Entry, pieces: Vec
     Ok(e)
 }
 
+/// Optional CACHE_PRIORITY runtime setting. Only affects eviction within one GitHub repository's byte limit.
+/// It never changes what a job can read or write. Missing or invalid settings preserve ordinary LRU.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Priority {
+    namespace: String,
+    prefixes: Vec<String>,
+}
+
+impl Priority {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if !value.trim_start().starts_with('{') { return None }
+        let rule: Self = serde_json::from_str(value).ok()?;
+        let id = rule.namespace.strip_prefix("gh")?.parse::<u64>().ok()?;
+        if id == 0 || rule.namespace != format!("gh{id}") || !(1..=8).contains(&rule.prefixes.len()) { return None }
+        for (i, prefix) in rule.prefixes.iter().enumerate() {
+            if !key_ok(prefix) || prefix.trim() != prefix || rule.prefixes[..i].contains(prefix) { return None }
+        }
+        Some(rule)
+    }
+
+    fn matches(&self, index: &str) -> bool {
+        // The key can itself contain colons. Never match a prefix in the scope, version or middle of a key.
+        index.splitn(5, ':').nth(4).is_some_and(|key| self.prefixes.iter().any(|p| key.starts_with(p)))
+    }
+}
+
 /// What goes from the bucket: entries over their repository's limit (least recently used first), not used for
 /// as long as set, saved `MAX_AGE_DAYS` ago, or begun and never finished. They are taken out of the index here; their
 /// pieces are for the caller to delete (region, object names).
 pub async fn evict(store: &dyn Store, now: u64, settings: &Settings) -> Result<Vec<(String, Vec<String>)>> {
-    evict_within(store, now, settings.limit_bytes(), settings.unused_ms()).await
+    evict_with_priority(store, now, settings, None).await
 }
 
-async fn evict_within(store: &dyn Store, now: u64, limit: u64, unused: u64) -> Result<Vec<(String, Vec<String>)>> {
+pub(crate) async fn evict_with_priority(store: &dyn Store, now: u64, settings: &Settings, priority: Option<&Priority>) -> Result<Vec<(String, Vec<String>)>> {
+    evict_within(store, now, settings.limit_bytes(), settings.unused_ms(), priority).await
+}
+
+fn expired(e: &Entry, now: u64, unused: u64) -> bool {
+    if e.done { now.saturating_sub(e.used.max(e.made)) > unused || too_old(e, now) }
+    else { crate::io::before(UNFINISHED_MS, now.saturating_sub(e.made)) }
+}
+
+async fn evict_within(store: &dyn Store, now: u64, limit: u64, unused: u64, priority: Option<&Priority>) -> Result<Vec<(String, Vec<String>)>> {
     let all: Vec<(String, Entry)> = store.list("cache:").await?.into_iter().filter_map(|(k, v)| Some((k, serde_json::from_str::<Entry>(&v).ok()?))).collect();
     let mut by_ns: std::collections::BTreeMap<String, Vec<(String, Entry)>> = Default::default();
     for (k, e) in all { by_ns.entry(k.splitn(3, ':').nth(1).unwrap_or_default().to_string()).or_default().push((k, e)) }
     let mut gone = vec![];
     for (ns, mut entries) in by_ns {
         entries.sort_by_key(|(_, e)| std::cmp::Reverse(e.used.max(e.made)));
-        let (mut kept, mut entries) = (0u64, entries.into_iter());
-        loop {
-            let Some((k, e)) = entries.next() else { break };
-            let old = if e.done { now.saturating_sub(e.used.max(e.made)) > unused || too_old(&e, now) } else { crate::io::before(UNFINISHED_MS, now.saturating_sub(e.made)) };
-            if !old && (!e.done || kept + e.size <= limit) { kept += e.size; continue }
+        let mut preferred = 0;
+        if let Some(rule) = priority.filter(|rule| rule.namespace == ns) {
+            // Count recent, completed matches first, within the existing quota. Remove them only from the
+            // in-memory eviction candidates. All other entries, including excess matches, keep their LRU order.
+            let allowance = (limit / 100).min(64 * 1024 * 1024);
+            entries.retain(|(k, e)| {
+                if e.done && e.size > 0 && e.size <= allowance - preferred && !e.pieces.is_empty()
+                    && !expired(e, now, unused) && rule.matches(k) {
+                    preferred += e.size;
+                    return false
+                }
+                true
+            });
+        }
+        let mut remaining = limit - preferred;
+        for (k, e) in entries {
+            if !expired(&e, now, unused) && (!e.done || e.size <= remaining) {
+                // An in-progress upload normally has size zero. Even a damaged size must not wrap the quota.
+                remaining = remaining.saturating_sub(e.size);
+                continue
+            }
             store.delete(&k).await?;
             gone.push((e.region.clone(), e.pieces.iter().map(|(p, _)| format!("{}/{p}", e.prefix(&ns))).collect()));
         }
@@ -594,7 +647,7 @@ mod tests {
         let hit = run(lookup(&store, &main_branch(), "a", &[], V, 0)).unwrap().unwrap();
         run(used(&store, &hit, 3_700_000)).unwrap();
         // 15 bytes each, room for two: b (least recently used) goes.
-        let gone = run(evict_within(&store, 3_800_000, 30, 7 * 86_400_000)).unwrap();
+        let gone = run(evict_within(&store, 3_800_000, 30, 7 * 86_400_000, None)).unwrap();
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].1.len(), 2);
         assert!(gone[0].1[0].starts_with("c/gh77/") && gone[0].1[0].ends_with("/p0"));
@@ -610,6 +663,136 @@ mod tests {
         assert!(run(begin(&store, &main_branch(), "a", V, "us-east-1", old)).is_ok(), "begun anew over the old one");
         save(&store, &main_branch(), "z", 5);
         assert_eq!(run(evict(&store, old, &Settings::default())).unwrap().len(), 1, "z is too old");
+    }
+
+    const RULE: &str = r#"{"namespace":"gh77","prefixes":["schema-v3-","pr-schema-v3-"]}"#;
+    const SCHEMA: &str = "schema-v3-example";
+
+    fn priority() -> Priority { Priority::parse(RULE).unwrap() }
+
+    #[test]
+    fn priority_requires_an_explicit_namespace_and_bounded_literal_prefixes() {
+        let mut config = crate::plane::Config::new("test".into());
+        assert!(config.cache_priority.is_none());
+        for bad in [
+            String::new(), "broken".into(), "{}".into(), r#"["gh77",["foo"]]"#.into(),
+            RULE.replace("gh77", ""), RULE.replace("gh77", "gh"), RULE.replace("gh77", "gh0"),
+            RULE.replace("gh77", "gh077"), RULE.replace("gh77", "gh77:other"), RULE.replace("gh77", "local-77"),
+            RULE.replace("pr-schema-v3-", ""), RULE.replace("pr-schema-v3-", " "), RULE.replace("pr-schema-v3-", "pr,"),
+            RULE.replace("pr-schema-v3-", "schema-v3-"), RULE.replace("pr-schema-v3-", &"x".repeat(513)),
+            RULE.replace("}", r#","extra":true}"#), r#"{"namespace":"gh77","prefixes":[]}"#.into(),
+            r#"{"namespace":"gh77","prefixes":["a","b","c","d","e","f","g","h","i"]}"#.into(),
+        ] {
+            config.read_settings(&[("CACHE_PRIORITY".into(), RULE.into())]);
+            assert!(config.cache_priority.is_some());
+            config.read_settings(&[("CACHE_PRIORITY".into(), bad.clone())]);
+            assert!(config.cache_priority.is_none(), "{bad}");
+        }
+        config.read_settings(&[("CACHE_PRIORITY".into(), RULE.into())]);
+        config.read_settings(&[]);
+        assert!(config.cache_priority.is_none());
+    }
+
+    fn save_bytes(store: &Mem, access: &Access, key: &str, now: u64, bytes: u64) {
+        let (at, e) = run(begin(store, access, key, V, "us-east-1", now)).unwrap();
+        run(finish(store, &at, &e, vec![("p0".into(), bytes)])).unwrap();
+    }
+
+    #[test]
+    fn priority_is_limited_to_the_exact_repository_and_configured_prefixes() {
+        let other = branch_access(770, "main", "main").unwrap();
+        for (key, prefer) in [
+            (SCHEMA.to_string(), true), (format!("pr-{SCHEMA}"), true),
+            (format!("deps:{SCHEMA}"), false), (format!("{SCHEMA}:other"), true),
+            (SCHEMA.replace("v3-", "v2-"), false), ("ordinary".into(), false),
+        ] {
+            let store = Mem::default();
+            for a in [&other, &pr()] {
+                save(&store, a, &key, 1);
+                save_bytes(&store, a, "build", 2, 1500);
+            }
+            // Each repo can fit the newer build or the older snapshot. Exactly 15 bytes can take priority.
+            let gone = run(evict_within(&store, 3, 1500, 100, Some(&priority()))).unwrap();
+            assert_eq!(gone.len(), 2);
+            assert_eq!(run(kept(&store, &other.ns)).unwrap(), (1, 1500));
+            assert_eq!(run(kept(&store, "gh77")).unwrap(), (1, if prefer { 15 } else { 1500 }), "{key}");
+            assert_eq!(run(lookup(&store, &pr(), &key, &[], V, 3)).unwrap().is_some(), prefer);
+            assert!(run(lookup(&store, &main_branch(), &key, &[], V, 3)).unwrap().is_none(), "main cannot read PR caches");
+        }
+    }
+
+    #[test]
+    fn priority_counts_against_the_real_quota_and_keeps_lru_order() {
+        let a = main_branch();
+        let mib = 1024 * 1024;
+        for (limit, reserved) in [(1500, 15), (Settings::default().limit_bytes(), 64 * mib)] {
+            let store = Mem::default();
+            save_bytes(&store, &a, SCHEMA, 1, reserved);
+            save_bytes(&store, &a, &format!("pr-{SCHEMA}"), 2, reserved);
+            // A hit on the older snapshot makes it the one to prefer.
+            let hit = run(lookup(&store, &a, SCHEMA, &[], V, 5)).unwrap().unwrap();
+            run(used(&store, &hit, 3_700_000)).unwrap();
+            save_bytes(&store, &a, "old", 3_700_001, 1);
+            save_bytes(&store, &a, "build", 3_700_002, limit - reserved);
+            run(evict_within(&store, 3_800_000, limit, Settings::default().unused_ms(), Some(&priority()))).unwrap();
+            let kept_keys = run(list(&store, Some(&a.ns))).unwrap();
+            assert_eq!(kept_keys.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["build", SCHEMA]);
+            assert_eq!(run(kept(&store, &a.ns)).unwrap(), (2, limit));
+        }
+    }
+
+    #[test]
+    fn a_match_over_the_allowance_still_competes_in_lru_order() {
+        let a = main_branch();
+        let store = Mem::default();
+        save_bytes(&store, &a, SCHEMA, 3, 16);
+        save_bytes(&store, &a, "a", 2, 1484);
+        save_bytes(&store, &a, "b", 2, 1484);
+        // The oversized snapshot stays on recency alone. Equal timestamps keep the index's original order.
+        run(evict_within(&store, 4, 1500, 100, Some(&priority()))).unwrap();
+        let entries = run(list(&store, Some(&a.ns))).unwrap();
+        assert_eq!(entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), [SCHEMA, "a"]);
+        save_bytes(&store, &a, "new", 5, 1500);
+        run(evict_within(&store, 6, 1500, 100, Some(&priority()))).unwrap();
+        assert_eq!(run(kept(&store, &a.ns)).unwrap(), (1, 1500));
+        save(&store, &a, SCHEMA, 7);
+        run(evict_within(&store, 8, 0, 100, Some(&priority()))).unwrap();
+        assert_eq!(run(kept(&store, &a.ns)).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn malformed_sizes_do_not_wrap_the_remaining_quota() {
+        for a in [main_branch(), branch_access(770, "main", "main").unwrap()] {
+            let store = Mem::default();
+            save(&store, &a, "older", 1);
+            let (key, mut upload) = run(begin(&store, &a, "unfinished", V, "us-east-1", 2)).unwrap();
+            upload.size = u64::MAX; // A damaged index entry. Unfinished entries normally have zero size.
+            run(store.put(&key, crate::io::json(&upload))).unwrap();
+            save_bytes(&store, &a, "too-large", 3, u64::MAX);
+            save(&store, &a, "newer", 4);
+            let gone = run(evict_within(&store, 5, 1500, 100, Some(&priority()))).unwrap();
+            assert_eq!(gone.len(), 2);
+            assert!(run(begun(&store, &a, "unfinished", V)).unwrap().is_some());
+            assert_eq!(run(kept(&store, &a.ns)).unwrap(), (1, 15));
+            assert!(run(lookup(&store, &a, "newer", &[], V, 5)).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn priority_preserves_expiration_and_incomplete_uploads() {
+        let store = Mem::default();
+        let a = main_branch();
+        let now = MAX_AGE_DAYS as u64 * 86_400_000 + 2;
+        save(&store, &a, SCHEMA, 1);
+        let hit = run(lookup(&store, &a, SCHEMA, &[], V, 2)).unwrap().unwrap();
+        run(used(&store, &hit, now - 1)).unwrap();
+        save(&store, &a, &format!("pr-{SCHEMA}"), now - Settings::default().unused_ms() - 1);
+        let pr = pr();
+        run(begin(&store, &pr, SCHEMA, V, "us-east-1", now)).unwrap();
+        run(begin(&store, &pr, &format!("pr-{SCHEMA}"), V, "us-east-1", now - UNFINISHED_MS - 1)).unwrap();
+        assert_eq!(run(evict_with_priority(&store, now, &Settings::default(), Some(&priority()))).unwrap().len(), 3);
+        assert!(run(begun(&store, &pr, SCHEMA, V)).unwrap().is_some());
+        assert_eq!(run(kept(&store, &a.ns)).unwrap(), (0, 0));
     }
 
     #[test]
@@ -651,7 +834,7 @@ mod tests {
         assert_eq!(run(list(&store, None)).unwrap().len(), 2, "deps-1 and deps-0, the rest without all their parts");
         store.0.borrow_mut().insert("artifact:41:damaged".into(), "damaged".into());
         assert!(run(artifacts(&store, "41")).unwrap().is_empty());
-        assert_eq!(run(evict_within(&store, 3, 100, 7 * 86_400_000)).unwrap().len(), 0);
+        assert_eq!(run(evict_within(&store, 3, 100, 7 * 86_400_000, None)).unwrap().len(), 0);
     }
 
     #[test]
