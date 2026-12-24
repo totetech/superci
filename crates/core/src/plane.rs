@@ -110,6 +110,8 @@ pub struct Config {
     pub launchers: Vec<Launcher>,
     /// Where jobs run, set from the dashboard (workflows only say `runs-on: <label>`).
     pub routing: Routing,
+    /// Optional runtime-only preference for cache eviction, independent of dashboard routing.
+    pub cache_priority: Option<cache::Priority>,
     /// Machines started by this control plane itself: containers (a Cloudflare control plane with its container
     /// application) or sandboxes (a Modal control plane), in `own_cloud`.
     pub containers: bool,
@@ -239,6 +241,7 @@ impl Config {
         self.more_apps = named("GITHUB_APP_").filter_map(|(_, v)| serde_json::from_str::<crate::github::App>(v).ok()).filter(|a| app.as_ref().is_none_or(|f| f.id != a.id)).collect();
         self.app = app;
         self.github_runner_groups = get("GITHUB_RUNNER_GROUPS").map(crate::github_groups::parse);
+        self.cache_priority = get("CACHE_PRIORITY").and_then(cache::Priority::parse);
         self.launchers = get("LAUNCHERS").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
         self.routing = get("ROUTING").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
         self.gitlab = get("GITLAB").and_then(|v| serde_json::from_str(v).ok());
@@ -310,6 +313,7 @@ impl Config {
             move_token: None,
             launchers: Vec::new(),
             routing: Routing::default(),
+            cache_priority: None,
             containers: false,
             aws_own: None,
             aws_runners_off: false,
@@ -8930,7 +8934,7 @@ impl<'a> ControlPlane<'a> {
         for (k, v) in self.store.list("cachem:").await? {
             if serde_json::from_str::<cache::Machine>(&v).map(|m| before(m.until, now)).unwrap_or(true) { self.store.delete(&k).await? }
         }
-        let mut gone = cache::evict(self.store, now, &self.config.routing.cache).await?;
+        let mut gone = cache::evict_with_priority(self.store, now, &self.config.routing.cache, self.config.cache_priority.as_ref()).await?;
         // The artifacts of runs from a computer that are no longer kept.
         for (k, v) in self.store.list("artifact:").await? {
             let run = k.split(':').nth(1).unwrap_or_default().to_string();

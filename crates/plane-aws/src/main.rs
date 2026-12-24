@@ -1150,6 +1150,19 @@ mod tests {
 
     fn value<'a>(secrets: &'a Secrets, name: &str) -> Option<&'a str> { secrets.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()) }
 
+    #[test]
+    fn cache_priority_follows_the_existing_parameter_refresh() {
+        let (ssm, mut secrets) = secrets_read();
+        let key = "/superci/p1/CACHE_PRIORITY";
+        assert!(config(&secrets, "test").cache_priority.is_none());
+        ssm.put(key, r#"{"namespace":"gh77","prefixes":["schema-v3-"]}"#, 1_764_000_200.0);
+        look(&mut secrets, &ssm, 15, false).unwrap();
+        assert!(config(&secrets, "test").cache_priority.is_some());
+        ssm.kept.borrow_mut().remove(key);
+        look(&mut secrets, &ssm, 15, false).unwrap();
+        assert!(config(&secrets, "test").cache_priority.is_none());
+    }
+
     /// Looked at again with nothing changed, the secrets are not decrypted again: SSM is asked what it keeps, and KMS
     /// nothing. One written, added, removed, or removed and made again is read at the look after it.
     #[test]
