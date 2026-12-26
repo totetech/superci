@@ -10,12 +10,12 @@
   "sources": {
     "pricing": {
       "url": "https://homemade.dev/pricing",
-      "read_on": "2026-12-18",
-      "quote": "Pro is $20 a month with $20 of running time included, then you pay per second for what runs. … $0 a month … 25 computer-hours a month … $20 a month for each member after you … Prices in US dollars, before VAT."
+      "read_on": "2026-12-26",
+      "quote": "Hobby $0 25 running hours a month … Pro $20 a month $20 of usage included … $20 per extra person"
     },
     "github-actions": {
-      "url": "https://www.homemade.dev/integrations/github-actions.md",
-      "read_on": "2026-12-18",
+      "url": "https://www.homemade.dev/integrations/github-actions",
+      "read_on": "2026-12-26",
       "quote": "change runs-on to a Homemade label such as homemade-tiny … Ubuntu 24.04, the same release as GitHub's ubuntu-24.04 runners … 6 hours, the same as GitHub-hosted runners."
     },
     "ci-runners": {
