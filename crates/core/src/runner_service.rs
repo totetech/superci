@@ -282,8 +282,8 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// A fresh key for each runner in production.
-fn fresh_runner_key() -> rsa::RsaPrivateKey {
-    rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("a 2048-bit RSA key")
+fn fresh_runner_key() -> rsa::PrivateKey {
+    rsa::PrivateKey::new(&mut getrandom04::SysRng, 2048).expect("a 2048-bit RSA key")
 }
 
 #[cfg(not(debug_assertions))]
@@ -291,8 +291,8 @@ use self::fresh_runner_key as runner_key;
 
 /// Debug builds reuse a key. The tests start hundreds of runners and generating a key takes seconds.
 #[cfg(debug_assertions)]
-fn runner_key() -> rsa::RsaPrivateKey {
-    static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
+fn runner_key() -> rsa::PrivateKey {
+    static KEY: std::sync::OnceLock<rsa::PrivateKey> = std::sync::OnceLock::new();
     KEY.get_or_init(fresh_runner_key).clone()
 }
 
@@ -303,14 +303,15 @@ fn runner_key() -> rsa::RsaPrivateKey {
 pub fn jit_config(root: &str, name: &str) -> String {
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
     let key = runner_key();
-    let n = |b: &rsa::BigUint| crate::crypto::b64(&b.to_bytes_be());
+    // Preserve the full width of private parameters. The public exponent uses its minimal encoding.
+    let n = |b: &rsa::BoxedUint| crate::crypto::b64(&b.to_be_bytes());
     let primes = key.primes();
     let (p, q) = (&primes[0], &primes[1]);
-    let one = rsa::BigUint::from(1u8);
-    let (dp, dq) = (key.d() % (p - &one), key.d() % (q - &one));
     // (A key just made has its CRT values.)
+    let dp = key.dp().expect("a key just made has dp");
+    let dq = key.dq().expect("a key just made has dq");
     let inverse_q = key.crt_coefficient().expect("a key just made has its CRT coefficient");
-    let rsaparams = json!({ "d": n(key.d()), "dp": n(&dp), "dq": n(&dq), "exponent": n(key.e()), "inverseQ": n(&inverse_q), "modulus": n(key.n()), "p": n(p), "q": n(q) });
+    let rsaparams = json!({ "d": n(key.d()), "dp": n(dp), "dq": n(dq), "exponent": crate::crypto::b64(&key.e_bytes()), "inverseQ": n(&inverse_q), "modulus": n(key.n()), "p": n(p), "q": n(q) });
     // (Its work folder where GitHub's own runners have theirs, as SuperCI's machines expect.)
     let runner = json!({ "AgentId": "1", "AgentName": name, "DisableUpdate": "True", "Ephemeral": "True", "PoolId": "1", "PoolName": "Default", "ServerUrl": root, "WorkFolder": "/home/runner/work", "GitHubUrl": root });
     let credentials = json!({ "Scheme": "OAuth", "Data": { "ClientId": guid(), "AuthorizationUrl": format!("{root}/_apis/v1/auth/"), "RequireFipsCryptography": "False" } });

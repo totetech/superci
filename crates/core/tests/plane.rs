@@ -270,7 +270,7 @@ fn app() -> App {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     // (One key for every App: making it is the slow part of a test, and the sweep runs each test many times.)
     static PEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let pem = PEM.get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string()).clone();
+    let pem = PEM.get_or_init(|| rsa::PrivateKey::new(&mut getrandom04::SysRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string()).clone();
     App { id: 99, slug: "superci-acme-abc123".into(), pem, webhook_secret: "whsec".into(), owner: "acme".into(), owner_is_org: true, host: None }
 }
 
@@ -6967,12 +6967,12 @@ impl Http for WithCache {
 }
 
 /// GitHub's key for its jobs' tokens (one for every test: making it is slow), as GitHub lists it.
-fn github_jobs_key() -> (&'static rsa::RsaPrivateKey, serde_json::Value) {
+fn github_jobs_key() -> (&'static rsa::PrivateKey, serde_json::Value) {
     use rsa::traits::PublicKeyParts;
-    static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
-    let key = KEY.get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap());
+    static KEY: std::sync::OnceLock<rsa::PrivateKey> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| rsa::PrivateKey::new(&mut getrandom04::SysRng, 2048).unwrap());
     let b = |v: &[u8]| URL_SAFE_NO_PAD.encode(v);
-    (key, serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "gh1", "alg": "RS256", "n": b(&key.n().to_bytes_be()), "e": b(&key.e().to_bytes_be()) }] }))
+    (key, serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "gh1", "alg": "RS256", "n": b(&key.n_bytes()), "e": b(&key.e_bytes()) }] }))
 }
 
 /// A job's token as GitHub signs it: its cache scopes (`ac`) in a repository.
@@ -6980,11 +6980,10 @@ fn github_job_token(ac: &str, repo: &str) -> String { github_job_token_scp(ac, r
 
 /// The same, with its other scopes (`scp`: its run, as GitHub's results service knows it, among them).
 fn github_job_token_scp(ac: &str, repo: &str, scp: &str) -> String {
-    use rsa::signature::{SignatureEncoding, Signer};
     let b = |v: &[u8]| URL_SAFE_NO_PAD.encode(v);
     let claims = serde_json::json!({ "iss": "https://token.actions.githubusercontent.com", "ac": ac, "acsl": "10", "repository_id": repo, "run_id": "9", "scp": scp, "nbf": 1_789_999_000, "exp": 1_790_020_000 });
     let unsigned = format!("{}.{}", b(br#"{"alg":"RS256","kid":"gh1","typ":"JWT"}"#), b(claims.to_string().as_bytes()));
-    format!("{unsigned}.{}", b(&rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(github_jobs_key().0.clone()).sign(unsigned.as_bytes()).to_vec()))
+    format!("{unsigned}.{}", b(&github_jobs_key().0.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).unwrap()))
 }
 
 #[test]
@@ -11236,17 +11235,16 @@ fn run_label(store: &Mem, http: &dyn Http, wakes: &Wakes, cache: &Cache, config:
 
 #[test]
 fn a_run_from_a_computer_whose_first_row_is_a_vendors_is_carried_there_through_its_repositorys_carrier() {
-    use rsa::signature::{SignatureEncoding, Signer};
     use rsa::traits::PublicKeyParts;
     // GitHub's keys for its jobs' tokens, and a token of the carrier's job as GitHub signs one.
-    static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
-    let key = KEY.get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap());
+    static KEY: std::sync::OnceLock<rsa::PrivateKey> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| rsa::PrivateKey::new(&mut getrandom04::SysRng, 1024).unwrap());
     let b64 = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
-    let jwks = serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "gh1", "n": b64(&key.to_public_key().n().to_bytes_be()), "e": b64(&key.to_public_key().e().to_bytes_be()) }] });
+    let jwks = serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "gh1", "n": b64(&key.n_bytes()), "e": b64(&key.e_bytes()) }] });
     let token_until = |workflow_ref: &str, exp: u64| {
         let claims = serde_json::json!({ "iss": "https://token.actions.githubusercontent.com", "aud": "superci", "repository": "acme/app", "ref": "refs/heads/dev/CI", "workflow_ref": workflow_ref, "exp": exp });
         let unsigned = format!("{}.{}", b64(serde_json::json!({ "alg": "RS256", "kid": "gh1" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        format!("{unsigned}.{}", b64(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone()).sign(unsigned.as_bytes()).to_vec()))
+        format!("{unsigned}.{}", b64(&key.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).unwrap()))
     };
     let token = |workflow_ref: &str| token_until(workflow_ref, 1_790_000_600);
     let public_repo = std::cell::Cell::new(false);

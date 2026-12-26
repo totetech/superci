@@ -20,6 +20,7 @@ hmac.workspace = true
 rsa.workspace = true
 p256.workspace = true
 getrandom.workspace = true
+getrandom04.workspace = true
 yaml-rust2.workspace = true
 async-trait.workspace = true
 url.workspace = true

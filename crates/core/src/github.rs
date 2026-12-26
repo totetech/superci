@@ -644,7 +644,7 @@ mod tests {
         assert!(run(deliveries(&Answers(|_| answer(200, serde_json::json!([]))), &app("not a key".into()), Some(6), 1_790_000_000_000)).is_err());
         assert!(run(deliveries(&Answers(|_| answer(200, serde_json::json!([]))), &app("not a key".into()), None, 1_790_000_000_000)).is_err());
         assert_eq!(run(run_status(&Answers(|_| answer(200, serde_json::json!({}))), API, "t", "acme/app", 3)).unwrap_err(), "no run status");
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string();
+        let key = rsa::PrivateKey::new(&mut getrandom04::SysRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string();
         let real = app(key);
         assert!(run(installations(&Answers(|_| Ok(crate::io::Response::new(200, "application/json", "not json"))), &real, 1_790_000_000_000)).unwrap_err().starts_with("GitHub /app/installations: "));
         assert_eq!(run(installation_token(&Answers(|_| answer(201, serde_json::json!({}))), &real, 42, 1_790_000_000_000)).unwrap_err(), "installation token missing");

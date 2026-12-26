@@ -7,7 +7,6 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
-use rsa::signature::SignatureEncoding;
 use sha2::{Digest, Sha256};
 
 use crate::io::Result;
@@ -80,13 +79,12 @@ fn jwt_parts(header: &serde_json::Value, claims: &serde_json::Value) -> String {
 /// An RS256 JWT signed with an RSA key in PEM (GitHub gives PKCS#1, "BEGIN RSA PRIVATE KEY").
 pub fn rs256_jwt(claims: &serde_json::Value, pem: &str) -> Result<String> {
     let key = if pem.contains("BEGIN RSA PRIVATE KEY") {
-        rsa::RsaPrivateKey::from_pkcs1_pem(pem).map_err(|e| format!("App key: {e}"))?
+        rsa::PrivateKey::from_pkcs1_pem(pem).map_err(|e| format!("App key: {e}"))?
     } else {
-        rsa::RsaPrivateKey::from_pkcs8_pem(pem).map_err(|e| format!("App key: {e}"))?
+        rsa::PrivateKey::from_pkcs8_pem(pem).map_err(|e| format!("App key: {e}"))?
     };
     let unsigned = jwt_parts(&serde_json::json!({ "alg": "RS256", "typ": "JWT" }), claims);
-    let signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(key);
-    let sig = signer.sign(unsigned.as_bytes()).to_vec();
+    let sig = key.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).map_err(|e| format!("App key: {e}"))?;
     Ok(format!("{unsigned}.{}", b64url(&sig)))
 }
 
@@ -155,22 +153,25 @@ pub fn verify_es256_jwt(token: &str, jwk: &serde_json::Value, now_secs: u64) -> 
     Ok(claims)
 }
 
+/// A big-endian RSA component, as supplied by JWK and runner configurations.
+pub(crate) fn rsa_integer(bytes: &[u8]) -> Result<rsa::BoxedUint> {
+    if bytes.is_empty() || bytes.len() > rsa::PublicKey::MAX_SIZE / 8 { return Err("invalid RSA component length".into()); }
+    rsa::BoxedUint::from_be_slice(bytes, (bytes.len() * 8) as u32).map_err(|e| e.to_string())
+}
+
 /// The claims of an RS256 JWT signed by one of the keys in `jwks` (a JSON Web Key Set, the key named by the token's
 /// `kid`), if the signature holds and it is within its times. Issuer and audience are for the caller to check.
 pub fn verify_rs256_jwt(token: &str, jwks: &serde_json::Value, now_secs: u64) -> Result<serde_json::Value> {
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::signature::Verifier;
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 { return Err("not a JWT".into()); }
     let decode = |s: &str| URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).map_err(|e| e.to_string());
     let header: serde_json::Value = serde_json::from_slice(&decode(parts[0])?).map_err(|e| e.to_string())?;
     if header["alg"] != "RS256" { return Err("not RS256".into()); }
     let jwk = jwks["keys"].as_array().into_iter().flatten().find(|k| k["kid"] == header["kid"] && k["kty"] == "RSA").ok_or("signed by a key not in the set")?;
-    let number = |k: &str| decode(jwk[k].as_str().unwrap_or_default()).map(|b| rsa::BigUint::from_bytes_be(&b));
-    let key = rsa::RsaPublicKey::new(number("n")?, number("e")?).map_err(|e| e.to_string())?;
+    let number = |k: &str| rsa_integer(&decode(jwk[k].as_str().unwrap_or_default())?);
+    let key = rsa::PublicKey::new(number("n")?, number("e")?).map_err(|e| e.to_string())?;
     let sig = decode(parts[2])?;
-    // (Any bytes make a signature: checking it is what can fail.)
-    Signature::try_from(sig.as_slice()).and_then(|sig| VerifyingKey::<Sha256>::new(key).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)).map_err(|_| "bad signature".to_string())?;
+    key.pkcs1v15_verify::<rsa::sha2::Sha256>(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).map_err(|_| "bad signature".to_string())?;
     let claims: serde_json::Value = serde_json::from_slice(&decode(parts[1])?).map_err(|e| e.to_string())?;
     if claims["exp"].as_u64().is_none_or(|exp| crate::io::before(exp, now_secs)) { return Err("expired".into()); }
     if claims["nbf"].as_u64().is_some_and(|nbf| nbf > now_secs + 60) { return Err("not yet valid".into()); }
@@ -202,13 +203,13 @@ mod tests {
     #[test]
     fn rs256_tokens_verify_with_the_key_their_kid_names() {
         use rsa::traits::PublicKeyParts;
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let key = rsa::PrivateKey::new(&mut getrandom04::SysRng, 2048).unwrap();
         let public = key.to_public_key();
         let jwks = serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "other", "n": "AQAB", "e": "AQAB" },
-            { "kty": "RSA", "kid": "k1", "n": b64url(&public.n().to_bytes_be()), "e": b64url(&public.e().to_bytes_be()) }] });
+            { "kty": "RSA", "kid": "k1", "n": b64url(&public.n_bytes()), "e": b64url(&public.e_bytes()) }] });
         let sign = |header: serde_json::Value, claims: serde_json::Value| {
             let unsigned = jwt_parts(&header, &claims);
-            format!("{unsigned}.{}", b64url(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone()).sign(unsigned.as_bytes()).to_vec()))
+            format!("{unsigned}.{}", b64url(&key.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).unwrap()))
         };
         let token = sign(serde_json::json!({ "alg": "RS256", "kid": "k1" }), serde_json::json!({ "ac": "[]", "nbf": 900, "exp": 2_000 }));
         assert_eq!(verify_rs256_jwt(&token, &jwks, 1_000).unwrap()["ac"], "[]");
@@ -265,12 +266,12 @@ mod tests {
     #[test]
     fn rs256_jwt_from_pkcs1_pem() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
-        let mut rng = rsa::rand_core::OsRng;
-        let key = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let mut rng = getrandom04::SysRng;
+        let key = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
         let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
         let jwt = rs256_jwt(&serde_json::json!({ "iss": "123" }), &pem).unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();
-        let verifying = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key.to_public_key());
+        let verifying = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(key.to_public_key());
         let sig = rsa::pkcs1v15::Signature::try_from(URL_SAFE_NO_PAD.decode(parts[2]).unwrap().as_slice()).unwrap();
         use rsa::signature::Verifier as _;
         verifying.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).unwrap();
@@ -280,7 +281,7 @@ mod tests {
     fn a_digest_is_sha256s_and_an_app_key_is_read_in_either_form() {
         assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         use rsa::pkcs8::EncodePrivateKey;
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap();
+        let key = rsa::PrivateKey::new(&mut getrandom04::SysRng, 1024).unwrap();
         let pem = key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         assert_eq!(rs256_jwt(&serde_json::json!({ "iss": "1" }), &pem).unwrap().split('.').count(), 3);
         assert!(rs256_jwt(&serde_json::json!({}), "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n").unwrap_err().starts_with("App key: "));
@@ -320,12 +321,12 @@ mod tests {
     #[test]
     fn every_malformed_rs256_token_says_what_is_wrong() {
         use rsa::traits::PublicKeyParts;
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let key = rsa::PrivateKey::new(&mut getrandom04::SysRng, 2048).unwrap();
         let public = key.to_public_key();
-        let (n, e) = (b64url(&public.n().to_bytes_be()), b64url(&public.e().to_bytes_be()));
+        let (n, e) = (b64url(&public.n_bytes()), b64url(&public.e_bytes()));
         let jwks = serde_json::json!({ "keys": [{ "kty": "EC", "kid": "ec" }, { "kty": "RSA", "kid": "k1", "n": n, "e": e }, { "kty": "RSA", "kid": "bad-n", "n": "!", "e": e }, { "kty": "RSA", "kid": "bad-e", "n": n, "e": "!" }, { "kty": "RSA", "kid": "tiny", "n": "AQAB", "e": "AQAB" }] });
         let unsigned = |header: serde_json::Value, claims: &str| format!("{}.{claims}", b64url(header.to_string().as_bytes()));
-        let sign = |unsigned: String| format!("{unsigned}.{}", b64url(&rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone()).sign(unsigned.as_bytes()).to_vec()));
+        let sign = |unsigned: String| format!("{unsigned}.{}", b64url(&key.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).unwrap()));
         let k1 = serde_json::json!({ "alg": "RS256", "kid": "k1" });
         let claims = |c: serde_json::Value| b64url(c.to_string().as_bytes());
         for (token, said) in [
