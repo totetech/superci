@@ -14,8 +14,9 @@ env:
   SETUP: "8"
   # (How the twins are made: a newer one makes them again for each image.)
   TWINS: "3"
-  # (How the full image for Cloudflare is made: a newer one makes it again for each copy.)
-  FULL: "1"
+  # (How the full image for Cloudflare is made: a newer one makes it again for each copy. 2: its reader waits out a
+  # short outage of the registry.)
+  FULL: "2"
 jobs:
   # The twins' own programs, for arm64: the handler binfmt runs for a marked x64 file, the preload the twins run with,
   # the rustc twin. (Built on arm64, natively.)

@@ -824,6 +824,11 @@ fn each_command_says_what_it_needs_and_what_it_would_do_and_changes_nothing() {
     assert!(code != 0 && v["error"].as_str().unwrap_or_default().contains("No such run is kept"), "{v}");
     let (code, v) = json(&home, &["deliveries", "list"]);
     assert_eq!(code, 0, "{v}");
+    // A largest machine it cannot be: refused (it was taken as none, the standard 32, while said as set).
+    for cpu in ["--max-cpu=500", "--max-cpu=lots", "--max-cpu=0"] {
+        let (code, v) = json(&home, &["limits", "update", cpu]);
+        assert!(code != 0 && v["error"].as_str().unwrap_or_default().contains("From 1 to 192 CPUs"), "{cpu}: {code} {v}");
+    }
     assert_eq!(settings(), before, "nothing changed");
 
     // With a read key (a coding agent's, elsewhere): what looks works, what changes is refused.
@@ -2959,6 +2964,10 @@ fn status_says_when_the_runner_group_refuses_an_allowed_public_repository() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = String::from_utf8_lossy(&superci(&home, &["status"]).stdout).into_owned();
     assert!(said.contains("Public jobs   would wait: acme's runner group does not allow public repositories (acme/app); allow them at https://github.com/organizations/acme/settings/actions/runner-groups/1"), "{said}");
+    // Taken off by its name whatever its case (as GitHub takes it, and as it is added once): it said so and kept it.
+    assert!(superci(&home, &["public_repos", "delete", "Acme/App"]).status.success());
+    let (_, v) = json(&home, &["public_repos", "list"]);
+    assert_eq!(v["public_repos"], serde_json::json!([]), "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -3708,5 +3717,114 @@ fn a_further_accounts_plan_is_one_of_its_providers() {
     let o = superci(&home, &["accounts", "update", "cf-two", "--plan=workers-paid"]);
     let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && said.contains("Workers Paid plan $5.00"), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn signing_out_of_one_cloud_account_keeps_the_others_and_is_refused_while_the_control_plane_or_its_runners_are_there() {
+    let served = serve(|_| {});
+    let plane = "testplane0001";
+    // Modal's runners in acmeorg; globex holds none.
+    served.aws.put(&format!("/superci/{plane}/LAUNCHERS"), r#"[{"cloud":"modal","url":"https://acmeorg--superci-runners-testplane0001.modal.run"}]"#);
+    let home = common::signed_in(&served);
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let mut further = kept["aws"].clone();
+    further["account_id"] = "222222222222".into();
+    kept["aws_more"] = serde_json::json!([further]);
+    kept["cloudflare"] = serde_json::json!({ "access": "example-access_token-1", "expires_at_ms": 4102444800000u64, "refresh": "example-refresh_token-2" });
+    kept["modal"] = serde_json::json!({ "token_id": "ak-modal-for-tests", "token_secret": "as-modal-for-tests", "workspace": "acmeorg" });
+    kept["modal_more"] = serde_json::json!([{ "token_id": "ak-modal-for-tests-2", "token_secret": "as-modal-for-tests-2", "workspace": "globex" }]);
+    std::fs::write(&file, kept.to_string()).unwrap();
+    let said = |args: &[&str]| { let o = superci(&home, args); (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) };
+    let on_disk = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+
+    // Which of several, asked; one that is none, or a cloud that is none, said.
+    let (ok, text) = said(&["logout", "aws"]);
+    assert!(!ok && text.contains("say which, with --account=111111111111 or --account=222222222222"), "{text}");
+    let (ok, text) = said(&["logout", "aws", "--account=333333333333"]);
+    assert!(!ok && text.contains("333333333333 is not a AWS account signed in here"), "{text}");
+    let (ok, text) = said(&["logout", "gcp"]);
+    assert!(!ok && text.contains("gcp is not a cloud SuperCI signs in to"), "{text}");
+    let (ok, text) = said(&["logout", "cloudflare", "--account=abc"]);
+    assert!(!ok && text.contains("no --account"), "{text}");
+    // The control plane's account, and the workspace its runners are in: refused, with what to do first.
+    let (ok, text) = said(&["logout", "aws", "--account=111111111111"]);
+    assert!(!ok && text.contains("AWS account 111111111111 is still in use here: the control plane (AWS · 111111111111 · us-east-1) runs there: move it first"), "{text}");
+    let (ok, text) = said(&["logout", "modal", "--account=acmeorg"]);
+    assert!(!ok && text.contains("Modal workspace acmeorg is still in use here: its runners (modal) are connected: delete them first (`superci runners delete modal --confirm`)"), "{text}");
+    assert_eq!(on_disk(), kept, "nothing changed by a refusal");
+
+    // The others: each alone, the rest kept.
+    let (ok, text) = said(&["logout", "aws", "--account=222222222222"]);
+    assert!(ok && text.contains("Signed out of AWS account 222222222222 here"), "{text}");
+    let now = on_disk();
+    assert!(now["aws"]["account_id"] == "111111111111" && now["aws_more"].as_array().is_none_or(Vec::is_empty), "{now}");
+    let (ok, text) = said(&["logout", "modal", "--account=globex"]);
+    assert!(ok && text.contains("Signed out of Modal workspace globex here") && text.contains("Still signed in: AWS account 111111111111, Cloudflare, Modal workspace acmeorg."), "{text}");
+    assert_eq!(on_disk()["modal"]["workspace"], "acmeorg");
+    // Cloudflare, while its containers take jobs: refused.
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(!ok && text.contains("Cloudflare is still in use here: its runners (cloudflare) are connected"), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn signing_out_of_cloudflare_alone_ends_its_sign_in_and_keeps_aws() {
+    // (Its containers not connected.)
+    let served = serve(|c| c.containers = false);
+    let home = common::signed_in(&served);
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    kept["cloudflare"] = serde_json::json!({ "access": "example-access_token-1", "expires_at_ms": 4102444800000u64, "refresh": "example-refresh_token-2" });
+    std::fs::write(&file, kept.to_string()).unwrap();
+    // (Cloudflare ends it, as its revoke answers: 200 with no body.)
+    served.aws.fail("oauth2/revoke", 200, "", Some(1));
+    let said = |args: &[&str]| { let o = superci(&home, args); (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) };
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(ok && text.contains("Signed out of Cloudflare here, and Cloudflare ended SuperCI's sign-in.") && text.contains("Still signed in: AWS account 111111111111."), "{text}");
+    let now: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(now["cloudflare"].is_null() && now["aws"]["account_id"] == "111111111111", "{now}");
+    assert!(served.aws.asked.lock().unwrap().iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains("dash.cloudflare.com/oauth2/revoke"))), "Cloudflare asked to end it");
+    // Once gone, it is said so.
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(!ok && text.contains("Not signed in to Cloudflare on this machine."), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn signing_out_of_cloudflare_is_refused_where_the_control_plane_runs_and_said_as_cloudflare_answered() {
+    let served = serve(|c| c.containers = false);
+    let home = common::signed_in(&served);
+    let file = home.join("workspaces/default/sign-ins.json");
+    let kept = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+    let write = |k: &serde_json::Value| std::fs::write(&file, k.to_string()).unwrap();
+    let session = serde_json::json!({ "access": "example-access_token-1", "expires_at_ms": 4102444800000u64, "refresh": "example-refresh_token-2" });
+    let said = |args: &[&str]| { let o = superci(&home, args); (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) };
+    // Its control plane in Cloudflare: refused, nothing changed.
+    let mut k = kept();
+    let aws_plane = k["plane"].clone();
+    (k["cloudflare"], k["plane"]) = (session.clone(), serde_json::json!({ "Cloudflare": { "account_id": "1111111111111111111111111111111a", "account_name": "Acme", "script": "superci", "url": served.url, "plane_id": superci_testkit::PLANE, "label": "superci" } }));
+    write(&k);
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(!ok && text.contains("Cloudflare is still in use here: the control plane (") && text.contains("runs there: move it first"), "{text}");
+    assert!(kept()["cloudflare"]["refresh"] == "example-refresh_token-2", "kept as it was");
+    // With the control plane elsewhere: signed out here, though Cloudflare does not confirm ending it.
+    let mut k = kept();
+    k["plane"] = aws_plane;
+    write(&k);
+    served.aws.fail("oauth2/revoke", 400, r#"{"error":"invalid_request"}"#, None);
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(ok && text.contains("Signed out of Cloudflare here; Cloudflare did not confirm ending SuperCI's sign-in."), "{text}");
+    assert!(kept()["cloudflare"].is_null());
+    // A sign-in with nothing that renews it: Cloudflare is not asked.
+    served.aws.fail_none();
+    let mut k = kept();
+    k["cloudflare"] = serde_json::json!({ "access": "example-access_token-3", "expires_at_ms": 4102444800000u64 });
+    write(&k);
+    let asked = served.aws.asked.lock().unwrap().len();
+    let (ok, text) = said(&["logout", "cloudflare"]);
+    assert!(ok && text.contains("Signed out of Cloudflare here.") && !text.contains("Cloudflare ended") && !text.contains("did not confirm"), "{text}");
+    assert!(!served.aws.asked.lock().unwrap()[asked..].iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains("oauth2/revoke"))), "Cloudflare not asked");
     let _ = std::fs::remove_dir_all(&home);
 }

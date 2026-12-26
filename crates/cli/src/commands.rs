@@ -21,8 +21,8 @@ const HELP: &[(&str, &str, &str)] = &[
         "Set up or find SuperCI in your cloud, connect repositories and runner providers, and see your jobs. It opens signed in\nonce you have signed in before. Ctrl-C stops it; your runners keep working without it. With several workspaces it opens on the\none shown last, and the name at the top of its sidebar switches between them.\n\n  --no-browser    Prints its link without opening it."),
     ("login", "  superci login [CLOUD]             Signs in with a cloud in the browser (aws, cloudflare, modal), and ends.",
         "A person signs in once; SuperCI keeps that sign-in in its own folder (~/.superci, by workspace) and commands use it\nfrom then on.\nWithout a cloud, the first screen asks which. AWS ends a sign-in after twelve hours at most: looking still works\nafter that, and a change in AWS asks for `superci login aws` again. A sign-in adds an account beside the others:\n`superci login aws --add` signs in to one more AWS account, `superci login modal --add` to one more Modal workspace.\n\n  --no-browser    Prints the link without opening it.\n  --add           One more AWS account, beside those signed in to."),
-    ("logout", "  superci logout                    Removes SuperCI's sign-ins from this machine (the workspace's).",
-        "It also asks Cloudflare to end its sign-in, and the control plane to forget this machine's key. Your control plane\nand runners keep working."),
+    ("logout", "  superci logout [CLOUD] [--account=ID]  Removes SuperCI's sign-ins from this machine (the workspace's), or one cloud's.",
+        "It also asks Cloudflare to end its sign-in, and the control plane to forget this machine's key. Your control plane\nand runners keep working.\nWith a cloud (aws, cloudflare, modal), only that sign-in goes and the others stay: --account names which AWS\naccount or Modal workspace when several are signed in. Refused while the control plane or runners are still there\n(move or delete them first). Nothing in the cloud is deleted."),
     ("status", "  superci status                    The control plane in use: where, its version, whether jobs can run.",
         "With --json: the control plane, and under \"status\" everything it says of itself (repositories, runner providers,\nlimits, the latest jobs)."),
     ("jobs", "  superci jobs list [--filter='KEY:VALUE …'] [--limit=N] [--after=ID]\n  superci jobs retrieve ID [--bytes=N] [--out=FILE] [--tests]\n  superci jobs retrieve --run=ID [--job=NAME] [--out=FILE] [--tests]",
@@ -339,7 +339,7 @@ fn failed_job(j: &Value) -> bool { j["conclusion"] == "failure" || superci_core:
 
 /// What a job's whole log says of its tests (`test_results`), and where its artifacts are: a run from a computer's
 /// by name (`superci artifacts retrieve`), a code host's at its run's page.
-fn job_tests(v: &PlaneView, key: &str, j: &Value) -> Value {
+pub(crate) fn job_tests(v: &PlaneView, key: &str, j: &Value) -> Value {
     let mut tests = match crate::dashboard::whole_log(v.plane.url(), key, j) {
         Ok(log) => serde_json::to_value(crate::test_results::read(&String::from_utf8_lossy(&log))).unwrap_or_default(),
         Err(e) => return json!({ "error": e }),
@@ -1328,6 +1328,8 @@ pub fn run(args: &Args, steps: &mut dyn FnMut(&str)) -> Result<Done> {
         }
         ("planes", "list") => planes(),
         ("logout", "") => { let said = signed_in().logout()?; Ok(Done { data: json!({ "ok": true, "done": said }), said }) }
+        // One cloud's sign-in (one account's), the others kept.
+        ("logout", cloud) => { let said = signed_in().sign_out_of(cloud, args.get("account").unwrap_or_default())?; Ok(Done { data: json!({ "ok": true, "cloud": cloud, "done": said }), said }) }
 
         ("planes", "create") => {
             let cloud = w(2);
@@ -2252,7 +2254,7 @@ fn jobs(page: &(String, usize, Option<String>)) -> Result<Done> {
 
 fn run_line(r: &Value) -> String {
     let count = r["jobs"].as_u64().unwrap_or_default();
-    let (title, sub) = crate::dashboard::run_names(r);
+    let (title, sub) = crate::dashboard::run_names_as(r, true);
     let tail: Vec<String> = [format!("{count} {}", if count == 1 { "job" } else { "jobs" }), r["duration_ms"].as_u64().map(crate::dashboard::span).unwrap_or_default(),
         r["cost_usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), r["last_said"].as_str().unwrap_or_default().to_string()].into_iter().filter(|t| !t.is_empty()).collect();
     format!("{:<12} {:<9} {} · {}  ({})", r["id"].as_u64().unwrap_or_default(), r["status"].as_str().unwrap_or_default(), title, sub, tail.join(" · "))
@@ -2260,7 +2262,7 @@ fn run_line(r: &Value) -> String {
 
 fn job_line(j: &Value) -> String {
     let s = |k: &str| j[k].as_str().unwrap_or_default().to_string();
-    let (title, sub) = crate::dashboard::job_title(j);
+    let (title, sub) = crate::dashboard::job_title_as(j, true);
     let tail: Vec<String> = [s("machine_words"), j["duration_ms"].as_u64().map(crate::dashboard::span).unwrap_or_default(), j["cost_usd"].as_f64().map(|c| format!("${c:.3}")).unwrap_or_default(), s("why"), s("choice")]
         .into_iter().filter(|t| !t.is_empty()).collect();
     format!("{:<12} {:<9} {} · {}{}", j["id"].as_u64().unwrap_or_default(), s("status"), title, sub, if tail.is_empty() { String::new() } else { format!("  ({})", tail.join(" · ")) })
