@@ -366,7 +366,7 @@ fn route_jit() -> String {
 fn pem() -> String {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     static PEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PEM.get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string()).clone()
+    PEM.get_or_init(|| rsa::PrivateKey::new(&mut getrandom04::SysRng, 1024).unwrap().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string()).clone()
 }
 
 /// What one version did in one scenario: its calls out, its answers, what it kept.

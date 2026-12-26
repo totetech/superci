@@ -28,7 +28,7 @@ pub struct Jit {
     pub broker: String,
     pub client_id: String,
     pub authorization_url: String,
-    pub key: rsa::RsaPrivateKey,
+    pub key: rsa::PrivateKey,
 }
 
 fn b64_json(s: &str) -> Result<Value> {
@@ -39,10 +39,11 @@ fn b64_json(s: &str) -> Result<Value> {
     serde_json::from_slice(raw).map_err(|e| format!("runner configuration: {e}"))
 }
 
-fn big(v: &Value) -> Result<rsa::BigUint> {
+fn big(v: &Value) -> Result<rsa::BoxedUint> {
     use base64::Engine;
     let s = v.as_str().ok_or("runner key: a part is missing")?;
-    Ok(rsa::BigUint::from_bytes_be(&base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| format!("runner key: {e}"))?))
+    let bytes = base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| format!("runner key: {e}"))?;
+    crate::crypto::rsa_integer(&bytes).map_err(|e| format!("runner key: {e}"))
 }
 
 /// The parts of a just-in-time configuration as GitHub gives it.
@@ -53,7 +54,7 @@ pub fn decode(encoded: &str) -> Result<Jit> {
     let text = |v: &Value, keys: &[&str]| keys.iter().find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string));
     let broker = text(&runner, &["ServerUrlV2", "serverUrlV2"]).ok_or("runner configuration: no broker address (ServerUrlV2)")?;
     let agent_id = match &runner["AgentId"] { Value::String(s) => s.parse().unwrap_or_default(), v => v.as_u64().unwrap_or_default() };
-    let key = rsa::RsaPrivateKey::from_components(big(&params["modulus"])?, big(&params["exponent"])?, big(&params["d"])?, vec![big(&params["p"])?, big(&params["q"])?])
+    let key = rsa::PrivateKey::from_components(big(&params["modulus"])?, big(&params["exponent"])?, big(&params["d"])?, vec![big(&params["p"])?, big(&params["q"])?])
         .map_err(|e| format!("runner key: {e}"))?;
     Ok(Jit {
         agent_id,
@@ -77,11 +78,10 @@ pub fn join(base: &str, relative: &str) -> String {
 
 /// The runner's assertion for its token: an RS256 JWT, issued by and about its client id, for its authorization address.
 pub fn assertion(jit: &Jit, now_secs: u64) -> String {
-    use rsa::signature::{SignatureEncoding, Signer};
     let enc = |v: &Value| crate::crypto::b64url(v.to_string().as_bytes());
     let claims = json!({ "iss": jit.client_id, "sub": jit.client_id, "aud": jit.authorization_url, "nbf": now_secs, "iat": now_secs, "exp": now_secs + 300, "jti": crate::runner_service::guid() });
     let unsigned = format!("{}.{}", enc(&json!({ "alg": "RS256", "typ": "JWT" })), enc(&claims));
-    let sig = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(jit.key.clone()).sign(unsigned.as_bytes()).to_vec();
+    let sig = jit.key.pkcs1v15_sign::<rsa::sha2::Sha256>(unsigned.as_bytes()).expect("sign runner assertion");
     format!("{unsigned}.{}", crate::crypto::b64url(&sig))
 }
 
@@ -259,9 +259,15 @@ mod tests {
 
     #[test]
     fn a_runner_configuration_gives_its_broker_client_and_key() {
+        use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
         let jit = crate::runner_service::jit_config("https://plane.example/r/t", "route-1");
         // (The runner service's configuration has no broker: one is added as GitHub's has.)
         let all = b64_json(&jit).unwrap();
+        let params = b64_json(all[".credentials_rsaparams"].as_str().unwrap()).unwrap();
+        assert_eq!(params["exponent"], "AQAB");
+        for (field, len) in [("modulus", 256), ("d", 256), ("p", 128), ("q", 128), ("dp", 128), ("dq", 128), ("inverseQ", 128)] {
+            assert_eq!(STANDARD.decode(params[field].as_str().unwrap()).unwrap().len(), len, "{field}");
+        }
         let mut runner = b64_json(all[".runner"].as_str().unwrap()).unwrap();
         runner["ServerUrlV2"] = json!("https://broker.actions.githubusercontent.com/");
         let mut all = all.clone();
@@ -271,6 +277,8 @@ mod tests {
         assert_eq!(d.authorization_url, "https://plane.example/r/t/_apis/v1/auth/");
         let jwt = assertion(&d, 1_000);
         assert_eq!(jwt.split('.').count(), 3);
+        let (signed, sig) = jwt.rsplit_once('.').unwrap();
+        d.key.to_public_key().pkcs1v15_verify::<rsa::sha2::Sha256>(signed.as_bytes(), &URL_SAFE_NO_PAD.decode(sig).unwrap()).unwrap();
         assert!(decode(&jit).unwrap_err().contains("ServerUrlV2"));
         // Each part missing or broken, said; an agent id as text, and JSON after a byte-order mark, read.
         let with = |f: &dyn Fn(&mut Value, &mut Value, &mut Value, &mut Value)| {
@@ -285,6 +293,8 @@ mod tests {
         assert!(with(&|a, _, _, _| { a.as_object_mut().unwrap().remove(".credentials"); }).unwrap_err().contains("no .credentials"));
         assert!(with(&|_, _, _, p| { p.as_object_mut().unwrap().remove("d"); }).unwrap_err().contains("a part is missing"));
         assert!(with(&|_, _, _, p| p["d"] = json!("!")).unwrap_err().contains("runner key:"));
+        assert!(with(&|_, _, _, p| p["d"] = json!("")).unwrap_err().contains("invalid RSA component length"));
+        assert!(with(&|_, _, _, p| p["modulus"] = json!(STANDARD.encode([1; rsa::PublicKey::MAX_SIZE / 8 + 1]))).unwrap_err().contains("invalid RSA component length"));
         assert!(with(&|_, _, _, p| p["p"] = json!("AQ==")).unwrap_err().contains("runner key:"));
         assert!(with(&|_, _, c, _| c["Data"] = json!({})).unwrap_err().contains("no client id"));
         assert!(with(&|_, _, c, _| { c["Data"].as_object_mut().unwrap().retain(|k, _| k.eq_ignore_ascii_case("clientid")); }).unwrap_err().contains("no authorization address"));
