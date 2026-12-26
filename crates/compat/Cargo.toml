@@ -6,19 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# (The last release's own core, from crates.io, beside this one: what each makes of the same labels and workflows is
-# compared, and a difference fails unless `intended.json` says it is meant, and why. Moved to each release as it is
-# made: `released` here, `released/`'s Modal programs (`scripts/released-cli.sh --programs`) and what its dashboard
-# offered, `released/dashboard.txt` (see crates/cli/tests/released_surface.rs).)
 [dependencies]
 superci-core = { path = "../core" }
-released = { package = "superci-core", version = "=0.26.0" }
 serde_json.workspace = true
 
 [dev-dependencies]
+# The published v0.26.0 core requires rsa 0.9. Pin the same release with the rsa 0.10 backport
+# for comparisons. The CLI, dashboard and Modal fixtures still track the original release tag.
+# Return to crates.io when the comparison release itself uses a patched rsa.
+released = { package = "superci-core", version = "=0.26.0", git = "https://github.com/totetech/superci", rev = "9d4d751cc0dc8d75e37990b88611016ea8eefa02" }
 async-trait.workspace = true
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 rsa.workspace = true
+getrandom04.workspace = true
 base64.workspace = true
 url.workspace = true
 sha2.workspace = true
