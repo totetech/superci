@@ -384,11 +384,18 @@ impl Provider {
     }
     /// The free amount at a time (for a machine: one it is for).
     pub fn free(&'static self, c: &Ctx, at_ms: u64) -> Free {
-        let for_it = |r: &&FreeRow| r.offerings.is_empty() || c.machine.is_none_or(|m| r.offerings.contains(&m.id));
-        pick(self.free.iter().filter(for_it), c, at_ms).map_or(Free::None, |r| r.free)
+        let row = |c: &Ctx| { let for_it = |r: &&FreeRow| r.offerings.is_empty() || c.machine.is_none_or(|m| r.offerings.contains(&m.id)); pick(self.free.iter().filter(for_it), c, at_ms) };
+        row(c).or_else(|| self.usual(c).and_then(|u| row(&u))).map_or(Free::None, |r| r.free)
     }
     /// The free amount's row at a time, for how it resets and whose it is.
-    pub fn free_row(&'static self, c: &Ctx, at_ms: u64) -> Option<&'static FreeRow> { pick(self.free.iter(), c, at_ms) }
+    pub fn free_row(&'static self, c: &Ctx, at_ms: u64) -> Option<&'static FreeRow> { pick(self.free.iter(), c, at_ms).or_else(|| self.usual(c).and_then(|u| pick(self.free.iter(), &u, at_ms))) }
+    /// With no machine named, its usual one (its smallest Linux x64 machine picked): a free amount for Linux alone is
+    /// still its free amount.
+    fn usual<'a>(&'static self, c: &Ctx<'a>) -> Option<Ctx<'a>> {
+        if c.machine.is_some() { return None }
+        let m = self.picked().filter(|m| m.os == "linux" && m.arch == "x64").min_by_key(|m| m.cpu)?;
+        Some(Ctx { machine: Some(m), ..*c })
+    }
     /// The longest a job may run there at a time, in minutes (none said: none).
     /// How many units of a CPU meter give a job `cpu` CPUs, as it sees them, at a time (none said: one a CPU).
     pub fn units_for(&'static self, meter: Meter, cpu: u32, c: &Ctx, at_ms: u64) -> f64 {
@@ -432,7 +439,7 @@ mod tests {
     #[test]
     fn every_provider_is_built_in_from_its_folder() {
         let words: Vec<&str> = RUNNER_SERVICES.iter().chain(OTHERS.iter()).map(|p| p.word).collect();
-        assert_eq!(words, ["github", "blacksmith", "namespace", "groundbox", "monkci", "celesto", "avrea", "aws", "cloudflare", "gitlab", "modal"]);
+        assert_eq!(words, ["github", "blacksmith", "namespace", "groundbox", "monkci", "celesto", "avrea", "buildpulse", "checklane", "compilerdev", "coreload", "craci", "depot", "flockvm", "getmac", "homemade", "instabox", "latchkey", "macci", "machinedev", "runloft", "runnersio", "sengi", "starsling", "vitko", "aws", "cloudflare", "gitlab", "modal"]);
         assert_eq!((provider("nobody"), named("nobody").word), (None, "github"));
         // (The same as the files say, read again here.)
         let (folders, currencies) = crate::providers_file::folders(std::path::Path::new(env!("SUPERCI_PROVIDERS_DIR")));
@@ -577,6 +584,13 @@ mod tests {
         static UNITS: Provider = Provider { word: "units", prices: &[Price { meter: Meter::Unit, per: Per::Each, ..price(W, 10, 0, None) }], ..BARE };
         assert_eq!(UNITS.machine_usd(&ANY, 4, 0), 20);
         static NOTHING: Provider = Provider { word: "nothing", machines: &[Machine { sizes: Sizes::One, ..ANY }], ..BARE };
+        // (No machine named: a free amount for Linux x64 alone is still the provider's, whatever else it has; one with
+        // no Linux x64 machine has none.)
+        static MIXED: Provider = Provider { word: "mixed", machines: &[Machine { id: "mac", os: "macos", arch: "arm64", cpu: 1, ..M }, Machine { id: "arm", arch: "arm64", cpu: 1, ..M }, M],
+            free: &[FreeRow { free: Free::Minutes(3000), resets: Resets::Month, per: Holder::Account, offerings: &[], at: Where { os: Some("linux"), arch: Some("x64"), ..W }, from_ms: 0, until_ms: None, source: "s" }], ..BARE };
+        static MACS: Provider = Provider { word: "macs", machines: &[Machine { id: "mac", os: "macos", arch: "arm64", ..M }], ..MIXED };
+        assert_eq!((MIXED.free(&Ctx::default(), 0), MIXED.free_row(&Ctx::default(), 0).map(|r| r.free)), (Free::Minutes(3000), Some(Free::Minutes(3000))));
+        assert_eq!((MACS.free(&Ctx::default(), 0), MACS.free_row(&Ctx::default(), 0)), (Free::None, None));
         assert_eq!(NOTHING.sized_usd("linux", "x64", 2, 0), 0);
     }
 

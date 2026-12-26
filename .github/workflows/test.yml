@@ -53,6 +53,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       app: ${{ steps.diff.outputs.app }}
+      linux_app: ${{ steps.diff.outputs.linux_app }}
       updater: ${{ steps.diff.outputs.updater }}
       carrier: ${{ steps.diff.outputs.carrier }}
       routing: ${{ steps.diff.outputs.routing }}
@@ -62,6 +63,10 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
+      # (People, issues and addresses in the changelog are links: it is shown on superci.dev, in the release notes and
+      # in the dashboard.)
+      - if: github.event_name == 'pull_request'
+        run: python3 scripts/changelog-check.py
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -72,6 +77,7 @@ jobs:
           if grep -qE '^crates/core/(src/(plane|hosts)|tests/plane)\.rs$' <<< "$changed"; then echo "routing=true" >> "$GITHUB_OUTPUT"; fi
           if grep -qE '^(crates/core/src/label_rows\.rs|\.github/workflows/superci\.yml)$' <<< "$changed"; then echo "carrier=true" >> "$GITHUB_OUTPUT"; fi
           if grep -qE '^apps/mac/' <<< "$changed"; then echo "app=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -qE '^(apps/linux/|apps/fonts/|crates/app-model/|scripts/app-icons\.py$|scripts/app-packages\.sh$)' <<< "$changed"; then echo "linux_app=true" >> "$GITHUB_OUTPUT"; fi
           if grep -qE '^(crates/host/src/(app_update|update)\.rs|\.github/check-mac-update\.sh)$' <<< "$changed"; then echo "updater=true" >> "$GITHUB_OUTPUT"; fi
 
   # Compare with the previous release (crates/compat), including job placement and both
@@ -114,6 +120,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: supercorp-ai/superci
         run: bash .github/check-mac-update.sh
+
+  # SuperCI for Linux (GTK 4 and libadwaita, outside the Cargo workspace), on the oldest Ubuntu it is for (24.04:
+  # libadwaita 1.5): its tests, a release build, its icons as scripts/app-icons.py draws them, and its desktop entry and
+  # metadata as the desktop's own checkers read them.
+  linux-app:
+    needs: changes
+    if: needs.changes.outputs.linux_app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libgtk-4-dev libadwaita-1-dev libdbus-1-dev pkg-config desktop-file-utils appstream xvfb dbus-x11 imagemagick adwaita-icon-theme librsvg2-common
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: python3 -I scripts/app-icons.py --check apps/linux/data/icons
+      - run: desktop-file-validate apps/linux/data/dev.superci.SuperCI.desktop
+      - run: appstreamcli validate --no-net --explain apps/linux/data/dev.superci.SuperCI.metainfo.xml
+      - run: cargo clippy --locked --manifest-path apps/linux/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path apps/linux/Cargo.toml
+      - run: cargo build --locked --release --manifest-path apps/linux/Cargo.toml
+      - run: bash apps/linux/smoke.sh apps/linux/target/release/superci-app
+        env:
+          SNAPS: snaps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-app-pages
+          path: snaps
+          if-no-files-found: ignore
 
   # Everything built once: the programs the binary carries (kept between runs while their sources stay) and the tests,
   # compiled into one archive. Only consumers on the build's architecture can download that archive.
@@ -158,6 +196,8 @@ jobs:
         if: steps.programs.outputs.cache-hit == 'true'
         run: for p in $PROGRAMS; do [ ! -e "$p" ] || find "$p" -exec touch {} +; done
       # (No cache of Zig's own: one of 250 MB a run filled the repository's cache, and the Rust cache was evicted.)
+      # (A tool cache the runner can keep it in, on a computer's job VM: see the action.)
+      - uses: ./.github/actions/tool-cache
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -232,6 +272,8 @@ jobs:
       # program older than what it is built from.)
       - name: Extract the programs
         run: tar -m -xf test-programs.tar && rm test-programs.tar
+      # (A tool cache the runner can keep it in, on a computer's job VM: see the action.)
+      - uses: ./.github/actions/tool-cache
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -449,6 +491,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - *rust-cache
+      # (A tool cache the runner can keep it in, on a computer's job VM: see the action.)
+      - uses: ./.github/actions/tool-cache
       - uses: actions/setup-go@v6
         with:
           go-version-file: crates/layers/conformance/go.mod

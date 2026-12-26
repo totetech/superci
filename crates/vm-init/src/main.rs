@@ -21,6 +21,7 @@
 
 #[cfg(target_os = "linux")]
 mod faults;
+mod link;
 
 fn main() {
     // (PID 1 is the VM's first program; any other is this program run again by systemd, for the job or the memory
@@ -29,7 +30,12 @@ fn main() {
     match (std::process::id(), std::env::args().nth(1).as_deref()) {
         (1, _) => linux::run(),
         (_, Some("job")) => boot::job(),
-        (_, Some("memory")) => linux::memory(),
+        (_, Some("memory")) => {
+            // (Beside them, the binfmt entries superci-init made kept: see `keep_binfmt`.)
+            let kept = std::thread::spawn(|| linux::keep_binfmt(std::time::Duration::from_millis(100)));
+            linux::memory();
+            let _ = kept.join();
+        }
         _ => eprintln!("superci-init: PID 1 in a job's VM, or `job` or `memory` there"),
     }
 }
@@ -56,6 +62,10 @@ mod linux {
         console();
         if let Some(loaded) = modules(std::path::Path::new("/modules")) { say(&format!("modules: {loaded}")) }
         if let Some(r) = rosetta() { say(&format!("rosetta: {r}")) }
+        // (Carried over a vsock where the computer gives no network device: before any thread of this program.)
+        if let Some(port) = std::fs::read_to_string("/proc/cmdline").ok().as_deref().and_then(crate::link::port) {
+            say(&format!("link: {}", crate::link::linux::up(port, std::path::Path::new("/modules/link"))));
+        }
         // (Both opened now: the job's root, switched to later, need not have them.)
         let (out, info) = (std::fs::OpenOptions::new().write(true).open("/dev/hvc1"), std::fs::File::open("/proc/meminfo"));
         std::thread::spawn(move || memory_reports(out, info, Duration::from_secs(1)));
@@ -118,8 +128,51 @@ mod linux {
     /// What registering a binfmt_misc entry says.
     const REGISTERED: &str = "registered";
     /// A binfmt_misc entry registered: what that says (`REGISTERED`, or why not).
+    /// (A step where it is asked for: each caller's own, as a test fails it.)
+    #[track_caller]
     pub fn register(entry: &str) -> String {
-        match std::fs::write("/proc/sys/fs/binfmt_misc/register", entry) { Ok(()) => REGISTERED.into(), Err(e) => format!("not registered: {e}") }
+        match crate::faults::Step::step(std::fs::write("/proc/sys/fs/binfmt_misc/register", entry)) { Ok(()) => REGISTERED.into(), Err(e) => format!("not registered: {e}") }
+    }
+
+    /// The entries registered in the job's root, one a line, for `keep_binfmt`.
+    const KEPT: &str = "/run/superci/binfmt";
+    /// An entry registered in the job's root and kept so for the job: what registering it says.
+    #[track_caller]
+    pub fn kept(entry: &str) -> String {
+        let said = register(entry);
+        if said == REGISTERED {
+            let _ = std::fs::create_dir_all("/run/superci");
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(KEPT).and_then(|mut f| writeln!(f, "{entry}"));
+        }
+        said
+    }
+
+    /// The binfmt entries superci-init registered (Rosetta's, the twins'), put back each `every` should the job take them
+    /// away: binfmt_misc is the whole VM's, and a privileged container booting systemd (systemd-binfmt) empties it, after
+    /// which no x64 program starts. (On GitHub's x64 runners x64 runs with none.) Ends at once with none kept.
+    pub fn keep_binfmt(every: Duration) {
+        let entries: Vec<String> = std::fs::read_to_string(KEPT).unwrap_or_default().lines().map(str::to_string).collect();
+        if entries.is_empty() { return }
+        let at = |name: &str| format!("/proc/sys/fs/binfmt_misc/{name}");
+        loop {
+            // (All of binfmt_misc turned off: on again.)
+            if std::fs::read_to_string(at("status")).is_ok_and(|s| s.starts_with("disabled")) {
+                println!("superci-init: binfmt_misc turned off by the job: on again");
+                let _ = std::fs::write(at("status"), "1");
+            }
+            entries.iter().for_each(|entry| {
+                let name = entry.split(':').nth(1).unwrap_or_default();
+                match std::fs::read_to_string(at(name)) {
+                    Err(_) => println!("superci-init: binfmt entry {name} taken away by the job: {}", register(entry)),
+                    Ok(s) if s.starts_with("disabled") => {
+                        println!("superci-init: binfmt entry {name} turned off by the job: on again");
+                        let _ = std::fs::write(at(name), "1");
+                    }
+                    Ok(_) => {}
+                }
+            });
+            std::thread::sleep(every);
+        }
     }
 
     /// How a job ended, as superci-init says it (systemd's unit for it says it so too).
@@ -135,9 +188,16 @@ mod linux {
     /// The kernel's modules in `dir` loaded, in their names' order (none there: none to load): what was, each by its
     /// name, one not loaded with why. (One built in or loaded already counts as loaded.)
     pub(crate) fn modules(dir: &std::path::Path) -> Option<String> {
-        use std::os::fd::AsRawFd;
-        let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+        // (Its files alone: a folder in it is for later, as `link/`.)
+        let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_dir())).map(|e| e.path()).collect();
         all.sort();
+        Some(load(&all))
+    }
+
+    /// These modules loaded, in this order (each after those it needs): what was, each by its name, one not loaded
+    /// with why.
+    pub(crate) fn load(all: &[std::path::PathBuf]) -> String {
+        use std::os::fd::AsRawFd;
         let said: Vec<String> = all.iter().map(|p| {
             let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let name = file.split('.').next().unwrap_or_default().to_string();
@@ -153,7 +213,7 @@ mod linux {
                 _ => name,
             }
         }).collect();
-        Some(said.join(", "))
+        said.join(", ")
     }
 
     /// finit_module(2)'s flag for a compressed module.
@@ -386,10 +446,35 @@ mod disks {
         out.status.success().then_some(()).ok_or_else(|| format!("{disk} not formatted: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
+    /// Waits for a disk's device, up to `within`: SCSI disks (a Windows computer's VMs') appear as their bus is probed,
+    /// after init starts; virtio's are there already.
+    pub fn appeared(device: &str, within: std::time::Duration) -> Result<(), String> {
+        let end = std::time::Instant::now() + within;
+        while !Path::new(device).exists() {
+            if std::time::Instant::now() >= end { return Err(format!("{device} did not appear")) }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_disk_is_waited_for_until_it_appears_or_its_time_is_up() {
+        let dir = std::env::temp_dir().join(format!("superci-init-appeared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let later = dir.join("sdb");
+        let made = later.clone();
+        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(100)); std::fs::write(made, b"").unwrap() });
+        appeared(later.to_str().unwrap(), std::time::Duration::from_secs(5)).unwrap();
+        t.join().unwrap();
+        assert_eq!(appeared(dir.join("sdz").to_str().unwrap(), std::time::Duration::from_millis(50)).unwrap_err(), format!("{}/sdz did not appear", dir.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The job's root: the image's disk read-only, the job's own on it, switched to. What was done.
     pub fn root(said: &Value) -> Option<Result<String, String>> {
         let (base, own) = said["base"].as_str().zip(said["own"].as_str())?;
         let done = (|| {
+            for d in [base, own] { appeared(d, std::time::Duration::from_secs(10))? }
             mount(base, "/lower", "ext4", libc::MS_RDONLY, "")?;
             format(own)?;
             mount(own, "/upper", "ext4", 0, "")?;
@@ -417,6 +502,15 @@ mod disks {
                     std::fs::create_dir(source).step().map_err(|e| e.to_string())?;
                     std::os::unix::fs::chown(source, Some(owner.uid()), Some(owner.gid())).step().map_err(|e| e.to_string())?;
                     mount(source, work, "", libc::MS_BIND, "")?;
+                }
+            }
+            // The tool cache (GitHub's /opt/hostedtoolcache), as on GitHub's runners, where it is open to all: a version
+            // setup-go, setup-node or setup-python downloads is kept there by the runner. Its folder and what is right
+            // under it (each tool's) given to GitHub's runner account; a folder's owner changed copies up no file's
+            // contents, and nothing deeper changes.
+            if let Ok(tools) = std::fs::read_dir("/newroot/opt/hostedtoolcache") {
+                for at in std::iter::once(PathBuf::from("/newroot/opt/hostedtoolcache")).chain(tools.flatten().map(|e| e.path())) {
+                    std::os::unix::fs::lchown(&at, Some(1001), Some(1001)).step().map_err(|e| format!("{}: {e}", at.display()))?;
                 }
             }
             // (A measured run's evidence folders, where its probes write as they run: reachable in the job's root too,
@@ -459,13 +553,13 @@ mod disks {
                     let _ = mount("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0, "");
                     let _ = std::fs::write("/proc/sys/fs/binfmt_misc/rosetta", "-1");
                     let entry = crate::linux::ROSETTA_ENTRY.replace("/rosetta/rosetta", "/run/rosetta/rosetta");
-                    println!("rosetta in the root: {}", crate::linux::register(&entry));
+                    println!("rosetta in the root: {}", crate::linux::kept(&entry));
                 }
                 // (The twins (arm64 builds of the image's short-lived tools, its twins layer). What they work out on first use (x64 cpuinfo as Rosetta shows it, what -march=native
                 // is) goes in /run/twin, for any user; their entry is matched only for files marked.)
                 let _ = std::fs::create_dir_all("/run/twin");
                 let _ = std::fs::set_permissions("/run/twin", std::os::unix::fs::PermissionsExt::from_mode(0o1777));
-                if Path::new("/.twin/handler").exists() { println!("twins: {}", crate::linux::register(crate::linux::TWIN_ENTRY)) }
+                if Path::new("/.twin/handler").exists() { println!("twins: {}", crate::linux::kept(crate::linux::TWIN_ENTRY)) }
             }
             // The runner starts through runuser. Load the image's /etc/environment for that user session.
             let pam = Path::new("/etc/pam.d/runuser");
@@ -482,6 +576,7 @@ mod disks {
     pub fn build(said: &Value) -> Option<Result<String, String>> {
         let disk = said["disk"].as_str()?;
         let done = (|| {
+            appeared(disk, std::time::Duration::from_secs(10))?;
             format(disk)?;
             mount(disk, "/image", "ext4", 0, "")?;
             let layers = said["layers"].as_array().cloned().unwrap_or_default();

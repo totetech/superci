@@ -116,7 +116,7 @@ fn every_change_that_needs_cloudflare_says_so_while_cloudflare_does_not_renew_it
     }
     let (status, said) = sent(&link, "/plane/update", &[("plane", superci_testkit::PLANE)]);
     assert!(status == 303, "{status} {said}");
-    until("the update said to stop", || common::words(&common::part(&link, "/?p=planes&fragment=1").1).contains("The update stopped: Sign in with Cloudflare first."));
+    until("the update said to stop", || common::words(&common::part(&link, "/?p=planes&inspect=deployments&fragment=1").1).contains("The update stopped: Sign in with Cloudflare first."));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -458,13 +458,13 @@ impl Moving {
     /// The move started, and how it ended as its row says it (what it stopped with, or that it moved).
     fn moved(&self) -> String {
         let (status, to, said) = common::post(&self.link, "/plane/move?c=testplane0001", &[("plane", "testplane0002")]);
-        assert!(status == 303 && to == "/?p=planes", "{status} {to} {}", common::words(&said));
+        assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{status} {to} {}", common::words(&said));
         let mut page = String::new();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !(page.contains("Try again") || page.contains("Moved to")) {
             assert!(std::time::Instant::now() < end, "the move not over: {page}");
             std::thread::sleep(std::time::Duration::from_millis(100));
-            page = common::words(&common::part(&self.link, "/?p=planes&fragment=1&c=testplane0001").1);
+            page = common::words(&common::part(&self.link, "/?p=planes&inspect=deployments&fragment=1&c=testplane0001").1);
         }
         page
     }
@@ -1207,8 +1207,8 @@ fn deleting_a_control_plane_takes_its_cloudflare_launcher_out_after_a_sign_in_ma
         // `superci login cloudflare` again in a terminal.
         kept_as(&home, |k| k["cloudflare"]["access"] = "cloudflare-access-for-tests-2".into());
         let (status, to, said) = common::post(&link, "/plane/delete", &[("plane", "testplane0002")]);
-        assert!(status == 303 && to == "/?p=planes", "{listed}: {status} {}", common::words(&said));
-        let page = common::words(&common::part(&link, "/?p=planes&fragment=1").1);
+        assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{listed}: {status} {}", common::words(&said));
+        let page = common::words(&common::part(&link, "/?p=planes&inspect=deployments&fragment=1").1);
         let asked = |path: &str| served.aws.asked.lock().unwrap().iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains(path)));
         if listed {
             assert!(asked("/accounts/1111111111111111111111111111111a/containers/applications") && asked("/accounts/1111111111111111111111111111111a/workers/scripts/superci-runners-testplane0002"), "its launcher taken out");
@@ -1305,7 +1305,8 @@ fn a_queue_is_made_changed_made_default_and_deleted_on_its_pages() {
     let (status, to, _) = send(&[("action", "create"), ("name", "release")]);
     assert_eq!((status, to.as_str()), (303, "/?p=queue&name=release"));
     // Two: a card for each, the default first.
-    until("a card for each", "routing", &|w| w.find("standard Default runs-on: superci Copy Jobs whose label names no queue").zip(w.find("release runs-on: superci/queue=release Copy")).is_some_and(|(s, r)| s < r));
+    // (Routing shows one queue at a time: each in its picker, the default first.)
+    until("each in the picker", "routing", &|w| w.find("standard Manual · 1 runner").zip(w.find("release Manual · 0 runners")).is_some_and(|(s, r)| s < r));
     until("its page", "queue&name=release", &|w| w.contains("release Make default Jobs with this label runs-on: superci/queue=release Copy") && w.contains("No runners yet: its jobs fail until one is added") && w.contains("Latest jobs All its jobs None of its jobs among the latest"));
     assert!(common::part(&link, "/?p=queue&name=release&fragment=1").1.contains(r#"href="/?p=jobs&filter=queue%3Arelease""#));
     // Its runners: added from its list at the end (one there already, not again), one taken out, and dragged; back to
@@ -1313,7 +1314,7 @@ fn a_queue_is_made_changed_made_default_and_deleted_on_its_pages() {
     let html = |p: &str| common::part(&link, &format!("/?p={p}&fragment=1")).1;
     for (fields, to, order) in [
         (vec![("part", "add"), ("runner", "aws")], "/?p=queue&name=release", "aws"),
-        (vec![("part", "add"), ("runner", "cloudflare"), ("to", "runners")], "/?p=routing", "aws,cloudflare"),
+        (vec![("part", "add"), ("runner", "cloudflare"), ("to", "runners")], "/?p=routing&q=release", "aws,cloudflare"),
         (vec![("part", "add"), ("runner", "cloudflare")], "/?p=queue&name=release", "aws,cloudflare"),
         (vec![("part", "rows"), ("rows", "cloudflare,aws")], "/?p=queue&name=release", "cloudflare,aws"),
         (vec![("part", "remove"), ("runner", "aws")], "/?p=queue&name=release", "cloudflare"),
@@ -1327,7 +1328,7 @@ fn a_queue_is_made_changed_made_default_and_deleted_on_its_pages() {
         assert!(html("queue&name=release").contains(&want), "{fields:?}: {}", html("queue&name=release"));
     }
     // (Its card on the Runners page alike; every runner of this control plane's order in it, none left to add.)
-    let (own, runners) = (html("queue&name=release"), html("routing"));
+    let (own, runners) = (html("queue&name=release"), html("routing&q=release"));
     assert!(own.contains(">Remove from release</button>") && runners.contains(">Remove from release</button>") && runners.contains(r#"<input type="hidden" name="to" value="runners">"#), "{own}\n{runners}");
     // Its machine, limits, and who may use it, each by itself.
     for (fields, shown) in [
@@ -1399,13 +1400,14 @@ fn a_queue_is_made_changed_made_default_and_deleted_on_its_pages() {
     until("renamed back", "queue&name=release", &|w| w.contains("formerly deploy") && !w.contains("formerly deploy, release"));
     // The default, and back; then deleted.
     assert_eq!(send(&[("action", "default"), ("name", "release")]).0, 303);
-    until("release the default", "routing", &|w| w.contains("release") && w.find("release").zip(w.find("Default")).is_some_and(|(r, d)| r < d) && w.find("standard").zip(w.find("Default")).is_some_and(|(s, d)| s > d));
+    // (The default first in Routing's picker.)
+    until("release the default", "routing", &|w| w.find("release Manual").zip(w.find("standard Manual")).is_some_and(|(r, s)| r < s));
     assert!(!page("queue&name=release").contains("Make default"));
     assert_eq!(send(&[("action", "default"), ("name", "standard")]).0, 303);
     until("standard the default again", "queue&name=release", &|w| w.contains("Make default"));
     let (status, to, _) = send(&[("action", "delete"), ("name", "release")]);
     assert_eq!((status, to.as_str()), (303, "/?p=routing"));
-    until("release gone", "routing", &|w| !w.contains("superci/queue=release"));
+    until("release gone", "routing", &|w| !w.contains("release Manual") && w.contains("standard Manual"));
     assert!(page("queue&name=release").contains("No such queue"));
     // (A name with what no queue's name has: none such, never a page of another.)
     assert!(page("queue&name=NO_s1-%21").contains("No such queue s1- is no queue of this CI"), "{}", page("queue&name=NO_s1-%21"));
@@ -1453,5 +1455,36 @@ fn an_accounts_plan_is_taken_only_for_an_account_and_plan_there_are() {
     let (status, said) = sent(&link, "/routing", &[("action", "account_plan"), ("account", "cf-two"), ("plan", "workers-paid")]);
     assert_eq!(status, 303, "{said}");
     assert!(routing().contains(r#""account_plan":{"cf-two":"workers-paid"}"#), "{}", routing());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn settings_lists_each_account_signed_in_and_signs_out_of_one_alone_when_nothing_of_the_workspace_is_there() {
+    let served = serve(|c| c.containers = false);
+    let home = common::signed_in(&served);
+    kept_as(&home, |k| {
+        k["modal"] = serde_json::json!({ "token_id": "ak-modal-for-tests", "token_secret": "as-modal-for-tests", "workspace": "globex" });
+    });
+    let (mut child, link) = common::dashboard(&home);
+    let page = || common::part(&link, "/?p=settings&tab=workspace&fragment=1").1;
+    let rows = |html: &str| html.split(r#"data-sign-in=""#).skip(1).map(|r| common::words(&r[..r.find("</div>").unwrap()])).collect::<Vec<_>>();
+    let mut shown = rows(&page());
+    for _ in 0..50 { if shown.len() == 2 && shown[0].contains("In use") { break } std::thread::sleep(std::time::Duration::from_millis(100)); shown = rows(&page()) }
+    // The control plane's account: its Sign out disabled, with why; Modal's workspace, holding nothing, to sign out of.
+    assert_eq!(shown.len(), 2, "{shown:?} {}", common::words(&page()));
+    assert!(shown[0].contains("AWS account 111111111111") && shown[0].contains("In use: The control plane (AWS · 111111111111 · us-east-1) runs there"), "{shown:?}");
+    assert!(shown[1].contains("Modal workspace globex") && shown[1].contains("Signing out of it alone keeps the others"), "{shown:?}");
+    // Refused for the control plane's account, said at the top; Modal's signed out of alone.
+    let (status, to, _) = common::post(&link, "/signout", &[("cloud", "aws"), ("account", "111111111111")]);
+    assert!(status == 303 && to.contains("p=settings"), "{status} {to}");
+    assert!(common::words(&page()).contains("AWS account 111111111111 is still in use here"), "refusal said");
+    let (status, _, _) = common::post(&link, "/signout", &[("cloud", "modal"), ("account", "globex")]);
+    assert_eq!(status, 303);
+    let html = page();
+    assert!(common::words(&html).contains("Signed out of Modal workspace globex here"), "said");
+    assert_eq!(rows(&html).len(), 1, "AWS's row alone left");
+    let k: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sign_ins(&home)).unwrap()).unwrap();
+    assert!(k["modal"].is_null() && k["aws"]["account_id"] == "111111111111", "{k}");
+    let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -679,15 +679,31 @@ fn a_macs_x64_jobs_get_a_disk_of_their_own_with_its_twins_and_run_by_rosetta() {
     let disks: Vec<String> = std::fs::read_dir(folder.join("x64/disks")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".ext4")).collect();
     assert!(disks.len() == 1 && disks[0].ends_with(".systemd.ext4"), "{disks:?}");
     assert_eq!(line_with(&rx, "Job x", Duration::from_secs(30)), "Job x started.");
-    let console = || std::fs::read_to_string(folder.join("jobs/habc-x/console.log")).unwrap_or_default();
-    until(Duration::from_secs(180), "the x64 job did not say", || console().contains("natively="), console);
+    // (Its console in its folder while it runs; once it ended, as the computer kept it: a job of a few seconds may end,
+    // its folder taken away, between two looks.)
+    let console = || std::fs::read_to_string(folder.join("jobs/habc-x/console.log")).or_else(|_| std::fs::read_to_string(kept_log(&folder, "x"))).unwrap_or_default();
+    // (Not said in time: what the computer said since, and what its job's process and VM said, so a VM that never
+    // started or ended at once says why.)
+    let left = || {
+        let said: Vec<String> = rx.try_iter().collect();
+        let job = folder.join("jobs/habc-x");
+        let files = ["job.log", "cloud-hypervisor.log"].map(|f| format!("{f}: {}", std::fs::read_to_string(job.join(f)).unwrap_or_default()));
+        format!("console: {}\nthe computer said: {said:?}\n{}", console(), files.join("\n"))
+    };
+    until(Duration::from_secs(180), "the x64 job did not say", || console().contains("natively="), left);
     assert!(["rosetta: registered", "rosetta in the root: registered", "twins: registered"].iter().all(|l| console().contains(l)), "{}", console());
     assert!(console().contains("pid1=systemd rosetta=1 twin=1 php=opcache.preferred_memory_model=shm runc=hook apparmor=1 mem=gone services=1 natively=yes"), "{}", console());
     let _ = service.kill();
     let _ = service.wait();
-    // A newer image looked for now and then (here the same one, found made): the x64 jobs' disk looked for with it.
+    // A newer image looked for now and then (here the same one, found made): the x64 jobs' disk looked for with it, and
+    // kept as it is, its twins in its name, though there is no room for another (its own room no longer counted as
+    // wanted, the disk no longer taken away and made again at each start).
+    let x64_disk = folder.join("x64/disks").join(&disks[0]);
+    let made_at = std::fs::metadata(&x64_disk).unwrap().modified().unwrap();
+    std::fs::write(&free, "11").unwrap();
     let (mut service, rx) = serving_also(&plane, &["--x64-jobs=true"], &[("SUPERCI_HOST_IMAGE_CHECK_MS", "3000")]);
     for _ in 0..2 { assert_eq!(line_with(&rx, "The x64 jobs' image's disk", Duration::from_secs(120)), "The x64 jobs' image's disk is made.") }
+    assert_eq!(std::fs::metadata(&x64_disk).map(|m| m.modified().unwrap()).ok(), Some(made_at), "the x64 disk was made again");
     let _ = service.kill();
     let _ = service.wait();
 }

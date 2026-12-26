@@ -12,6 +12,7 @@ echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "$version is not
 was=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ "$was" != "$version" ] || { echo "This commit carries $version already." >&2; exit 1; }
 grep -Eq "^## $version( |\$)" CHANGELOG.md || { echo "CHANGELOG.md has no entry for $version (## $version)." >&2; exit 1; }
+python3 scripts/changelog-check.py >&2 || { echo "Make those links first." >&2; exit 1; }
 pinned=$(sed -n 's/^pub const IMAGE_RELEASE: &str = "\(.*\)";/\1/p' crates/core/src/aws.rs)
 grep -qx "$pinned" scripts/image-check.passed 2>/dev/null || { echo "The pinned image builds ($pinned) have not passed scripts/image-check.sh." >&2; exit 1; }
 # The version, and the CLI's pins of its own crates (exact: they are published together).
@@ -21,6 +22,15 @@ rm -f Cargo.toml.bak crates/cli/Cargo.toml.bak crates/core/Cargo.toml.bak
 # The changelog's entry dated, unless it is.
 grep -Eq "^## $version — " CHANGELOG.md || { sed -i.bak "s/^## $version\$/## $version — $(date -u +%Y-%m-%d)/" CHANGELOG.md && rm -f CHANGELOG.md.bak; }
 cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null
+# The apps for Linux and Windows (outside the workspace, each its own lock) carry it too.
+for app in apps/linux apps/windows/native; do
+  sed -i.bak "s/^version = \"$was\"/version = \"$version\"/" "$app/Cargo.toml"
+  rm -f "$app/Cargo.toml.bak"
+  (cd "$app" && { cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null; })
+  grep -q "^version = \"$version\"" "$app/Cargo.toml" || { echo "$app/Cargo.toml was not moved to $version." >&2; exit 1; }
+done
+sed -i.bak "s|<Version>$was</Version>|<Version>$version</Version>|" apps/windows/SuperCI.csproj && rm -f apps/windows/SuperCI.csproj.bak
+grep -q "<Version>$version</Version>" apps/windows/SuperCI.csproj || { echo "apps/windows/SuperCI.csproj was not moved to $version." >&2; exit 1; }
 [ "$(grep -c "\"=$version\"" crates/cli/Cargo.toml)" = 4 ] || { echo "The CLI's pins were not all moved: see crates/cli/Cargo.toml." >&2; exit 1; }
 [ "$(grep -c "\"=$version\"" crates/core/Cargo.toml)" = 2 ] || { echo "Core's pins on superci-providers were not both moved: see crates/core/Cargo.toml." >&2; exit 1; }
 echo "This commit now carries $version ($was before). Next: commit, let Test and Coverage pass, merge into main, then run"

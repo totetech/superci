@@ -24,6 +24,7 @@ pub mod job_regions;
 pub mod label_regions;
 pub mod pinned_images;
 pub mod io;
+pub mod icons;
 pub mod page;
 pub mod permissions;
 pub mod spec;

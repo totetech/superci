@@ -89,7 +89,7 @@ fn a_second_modal_workspace_gets_a_runner_of_its_own_word_kept_through_deleting_
     // The dashboard: its row, under its word, with Modal's logo and its workspace; nothing left to add.
     let (mut child, link) = common::dashboard(&home);
     let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=routing&fragment=1").1) }).find(|p| p.contains("modal-acme-two")).unwrap_or_default();
-    assert!(page.contains("Sandboxes in the Modal workspace acme-two"), "{page}");
+    assert!(page.contains("Sandboxes · in the Modal workspace acme-two"), "{page}");
     // Its limit on its page under Providers.
     let settings = words(&part(&link, "/?p=provider&id=modal-acme-two&fragment=1").1);
     assert!(settings.contains("jobs go to the providers of other accounts") && settings.contains("Spending limit"), "{settings}");
@@ -145,7 +145,7 @@ fn a_modal_control_plane_is_deployed_in_the_workspace_named_not_only_the_one_in_
         assert!(status == 409 && words(&said).contains("Which Modal workspace?") && words(&said).contains("acme-two, acmeorg"), "{path}: {status} {}", words(&said));
     }
     // The page's own Set up names the workspace its row says.
-    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); part(&link, "/?p=planes&fragment=1").1 }).find(|p| p.contains(r#"action="/plane/modal""#)).unwrap_or_default();
+    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); part(&link, "/?p=planes&inspect=deployments&fragment=1").1 }).find(|p| p.contains(r#"action="/plane/modal""#)).unwrap_or_default();
     assert!(page.contains(r#"<input type="hidden" name="account" value="acmeorg">"#), "{page}");
     let _ = child.kill();
     assert!(!served.aws.asked.lock().unwrap().iter().any(|a| a["url"].as_str().is_some_and(|u| u.ends_with("/SandboxCreate") || u.ends_with("/AppGetOrCreate"))), "nothing deployed");
@@ -501,8 +501,8 @@ fn a_move_whose_new_control_plane_changed_its_runners_meanwhile_says_so() {
     deploy_answers(&served);
     let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_MOVE_PAUSE_MS", "50")]);
     let (status, to, said) = common::post(&link, "/plane/move", &[("plane", "testplane0002")]);
-    assert!(status == 303 && to == "/?p=planes", "{status} {to} {}", words(&said));
-    let page = (0..120).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("Changed on another computer meanwhile")).unwrap_or_else(|| words(&part(&link, "/?p=planes&fragment=1").1));
+    assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{status} {to} {}", words(&said));
+    let page = (0..120).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("Changed on another computer meanwhile")).unwrap_or_else(|| words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1));
     assert!(page.contains("Changed on another computer meanwhile"), "{page}");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
@@ -548,9 +548,9 @@ fn a_move_brings_further_runners_with_their_records_and_says_which_stayed_behind
     let (served, new, home) = moving_further_runners();
     let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_MOVE_PAUSE_MS", "50")]);
     let (status, to, said) = common::post(&link, "/plane/move", &[("plane", "testplane0002")]);
-    assert!(status == 303 && to == "/?p=planes", "{status} {to} {}", words(&said));
+    assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{status} {to} {}", words(&said));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while served.store.under("moved_to").is_empty() { assert!(std::time::Instant::now() < end, "never moved: {}", words(&part(&link, "/?p=planes&fragment=1").1)); std::thread::sleep(std::time::Duration::from_millis(100)) }
+    while served.store.under("moved_to").is_empty() { assert!(std::time::Instant::now() < end, "never moved: {}", words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1)); std::thread::sleep(std::time::Duration::from_millis(100)) }
     let theirs: serde_json::Value = serde_json::from_str(&new.store.0.lock().unwrap()["settings"]).unwrap();
     assert!(theirs["launchers"].as_array().unwrap().iter().any(|a| a["cloud"] == "modal-acme-two" && a["url"].as_str().unwrap().contains("acme-two--superci-runners-testplane0002")), "{theirs}");
     assert!(!theirs["launchers"].as_array().unwrap().iter().any(|a| a["cloud"] == "modal-globex"), "{theirs}");
@@ -559,14 +559,14 @@ fn a_move_brings_further_runners_with_their_records_and_says_which_stayed_behind
     let ours = stored(&served);
     assert_eq!((&theirs["accounts"], &theirs["runners"]), (&ours["accounts"], &ours["runners"]), "{theirs}");
     assert!(theirs["launchers"].as_array().unwrap().iter().any(|a| a["cloud"] == "cf-globex"), "{theirs}");
-    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("modal-globex stayed behind")).unwrap_or_default();
+    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("modal-globex stayed behind")).unwrap_or_default();
     assert!(page.contains("sign in to the Modal workspace globex") && page.contains("cf-lost stayed behind"), "{page}");
     served.aws.fail("/workers/scripts/superci-runners", 200, r#"{"result":null,"success":true,"errors":[],"messages":[]}"#, None);
     // The old one deleted: what is in a workspace not signed in to is said as left.
     served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("testplane0002", PLANE), ("http://new-plane.test", &served.url)]);
     let (status, to, said) = common::post(&link, "/plane/delete", &[("plane", PLANE)]);
     assert!(status == 303, "{status} {to} {}", words(&said));
-    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("Its launcher in the Modal workspace globex")).unwrap_or_default();
+    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("Its launcher in the Modal workspace globex")).unwrap_or_default();
     assert!(page.contains("sign in there to remove it"), "{page}");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
@@ -805,16 +805,16 @@ fn a_move_whose_new_control_plane_cannot_use_a_further_accounts_role_says_so() {
     served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("http://new-plane.test", &new.url)]);
     let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_MOVE_PAUSE_MS", "50")]);
     let (status, to, said) = common::post(&link, "/plane/move", &[("plane", "testplane0002")]);
-    assert!(status == 303 && to == "/?p=planes", "{status} {to} {}", words(&said));
+    assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{status} {to} {}", words(&said));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while served.store.under("moved_to").is_empty() { assert!(std::time::Instant::now() < end, "never moved"); std::thread::sleep(std::time::Duration::from_millis(100)) }
-    let page = (0..120).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("AWS did not let the new control plane use its role")).unwrap_or_else(|| words(&part(&link, "/?p=planes&fragment=1").1));
+    let page = (0..120).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("AWS did not let the new control plane use its role")).unwrap_or_else(|| words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1));
     assert!(page.contains("aws-acme: AWS did not let the new control plane use its role yet (the control plane answered 500"), "{page}");
     // The old one deleted, AWS answering everything: its part in the further account taken away, nothing said left there.
     served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("testplane0002", PLANE), ("http://new-plane.test", &served.url)]);
     let (status, to, said) = common::post(&link, "/plane/delete", &[("plane", PLANE)]);
     assert!(status == 303, "{status} {to} {}", words(&said));
-    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("Its role in AWS account 333333333333")).unwrap_or_default();
+    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("Its role in AWS account 333333333333")).unwrap_or_default();
     assert!(page.contains("Its role in AWS account 333333333333") && !page.contains("Its machines' network in AWS account 222222222222"), "{page}");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
@@ -843,7 +843,7 @@ fn a_move_brings_further_aws_accounts_and_deleting_the_old_control_plane_cleans_
     served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("http://new-plane.test", &new.url)]);
     let (mut child, link) = common::dashboard_with(&home, &[("SUPERCI_PAUSE_MS", "1"), ("SUPERCI_MOVE_PAUSE_MS", "50")]);
     let (status, to, said) = common::post(&link, "/plane/move", &[("plane", "testplane0002")]);
-    assert!(status == 303 && to == "/?p=planes", "{status} {to} {}", words(&said));
+    assert!(status == 303 && to == "/?p=planes&inspect=deployments", "{status} {to} {}", words(&said));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while served.store.under("moved_to").is_empty() { assert!(std::time::Instant::now() < end, "never moved"); std::thread::sleep(std::time::Duration::from_millis(100)) }
     let connected: serde_json::Value = serde_json::from_str(new.store.0.lock().unwrap().get("aws:connection:aws-acme").map_or("{}", String::as_str)).unwrap();
@@ -852,14 +852,14 @@ fn a_move_brings_further_aws_accounts_and_deleting_the_old_control_plane_cleans_
     assert_eq!(theirs["runners"].as_array().unwrap().len(), 4, "{theirs}");
     assert!(new.store.0.lock().unwrap().contains_key("aws:connection:aws-acme"), "its connection, in the new one");
     assert!(!new.store.0.lock().unwrap().contains_key("aws:connection:aws-globex"), "not signed in to");
-    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("aws-globex stayed behind")).unwrap_or_default();
+    let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("aws-globex stayed behind")).unwrap_or_default();
     assert!(page.contains("sign in to AWS account 333333333333"), "{page}");
     served.aws.replaying(include_str!("../fixtures/aws/planes/delete.jsonl"), &[("testplane0002", PLANE), ("http://new-plane.test", &served.url)]);
     // (AWS refusing to say what networks there are: said as left in the account signed in to.)
     served.aws.fail("Action=DescribeVpcs", 403, "<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>may not</Message></Error></Errors></Response>", None);
     let (status, to, said) = common::post(&link, "/plane/delete", &[("plane", PLANE)]);
     assert!(status == 303, "{status} {to} {}", words(&said));
-    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&fragment=1").1) }).find(|p| p.contains("Its role in AWS account 333333333333")).unwrap_or_default();
+    let page = (0..80).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=planes&inspect=deployments&fragment=1").1) }).find(|p| p.contains("Its role in AWS account 333333333333")).unwrap_or_default();
     assert!(page.contains("sign in with AWS to remove it") && page.contains("Its machines' network in AWS account 222222222222"), "{page}");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&home);
@@ -1071,7 +1071,7 @@ fn a_second_cloudflare_accounts_refusals_are_each_said() {
     let page = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); words(&part(&link, "/?p=providers&fragment=1").1) }).find(|p| p.contains("Cloudflare account Initech")).unwrap_or_default();
     assert!(page.contains("Cloudflare account Initech") && !page.contains("Cloudflare account Globex"), "{page}");
     let runners = words(&part(&link, "/?p=routing&fragment=1").1);
-    assert!(runners.contains("cf-globex") && runners.contains("Containers sized per job, in a Cloudflare account of its own"), "{runners}");
+    assert!(runners.contains("cf-globex") && runners.contains("Containers sized per job · in a Cloudflare account of its own"), "{runners}");
     let _ = child.kill();
     // Deleted, a job's word kept; added again it comes back as it was, under its own account.
     served.aws.fail("/workers/scripts/superci-runners", 200, r#"{"result":null,"success":true,"errors":[],"messages":[]}"#, None);
@@ -1614,11 +1614,12 @@ fn every_page_says_further_runners_of_each_cloud_as_it_said_before() {
     };
     // (Every page read before any is judged: a change shows each page it reaches, as said now, at once.)
     let mut differ = vec![];
-    for page in ["routing", "providers", "planes", "settings", "overview"] {
+    // (And the views of a page that hold the rest: the control plane's deployments, Settings' other tabs.)
+    for page in ["routing", "providers", "planes", "planes&inspect=deployments", "settings", "settings&tab=access", "settings&tab=cache", "overview"] {
         // (Read until it has read the clouds: the first look takes a moment.)
         let said = (0..40).map(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); plain(&words(&part(&link, &format!("/?p={page}&fragment=1")).1)) })
             .find(|p| !p.contains("Reading your control plane")).unwrap_or_default();
-        let at = format!("{}/fixtures/further/pages/{page}.txt", env!("CARGO_MANIFEST_DIR"));
+        let at = format!("{}/fixtures/further/pages/{}.txt", env!("CARGO_MANIFEST_DIR"), page.replace(['&', '='], "-"));
         if std::env::var_os("SUPERCI_WRITE_FIXTURES").is_some() { std::fs::create_dir_all(std::path::Path::new(&at).parent().unwrap()).unwrap(); std::fs::write(&at, &said).unwrap() }
         let want = std::fs::read_to_string(&at).unwrap_or_default();
         if let Some(n) = want.lines().zip(said.lines()).position(|(w, g)| w != g).or((want.lines().count() != said.lines().count()).then(|| want.lines().count().min(said.lines().count()))) {
@@ -1656,4 +1657,107 @@ fn a_modal_control_plane_kept_in_one_workspace_is_not_taken_for_another_workspac
         assert!(!kept.to_string().contains(&format!("{other}--superci-plane-mdplane00002")), "{kept_in}: {kept}");
         let _ = std::fs::remove_dir_all(&home);
     }
+}
+
+/// The sign-ins kept in `home`'s workspace, changed by `change`.
+fn signs_in(home: &std::path::Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let file = home.join("workspaces/default/sign-ins.json");
+    let mut kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    change(&mut kept);
+    std::fs::write(&file, kept.to_string()).unwrap();
+}
+
+/// Signing out of a further AWS account is refused while its runners are connected; another account, holding none of
+/// the workspace's, is signed out of alone; and a Cloudflare token given for one run is no sign-in to end.
+#[test]
+fn signing_out_of_an_aws_account_is_refused_while_a_further_runner_is_in_it_and_another_is_signed_out_of_alone() {
+    let served = serve(own_aws);
+    with_further_aws(&served, &[("aws-acme", "222222222222")]);
+    let home = signed_in_two_aws(&served);
+    signs_in(&home, |k| {
+        let mut third = k["aws"].clone();
+        (third["account_id"], third["creds"]["access_key_id"]) = ("333333333333".into(), "ASIATHREE".into());
+        k["aws_more"].as_array_mut().unwrap().push(third);
+    });
+    let said = |args: &[&str], envs: &[(&str, &str)]| common::superci_in_time(&home, args, envs, 60);
+    let (ok, text) = said(&["logout", "aws", "--account=222222222222"], &[]);
+    assert!(!ok && text.contains("AWS account 222222222222 is still in use here: its runners (aws-acme) are connected: delete them first (`superci runners delete aws-acme --confirm`)"), "{text}");
+    let (ok, text) = said(&["logout", "aws", "--account=333333333333"], &[]);
+    assert!(ok && text.contains("Signed out of AWS account 333333333333 here"), "{text}");
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("workspaces/default/sign-ins.json")).unwrap()).unwrap();
+    assert!(kept["aws"]["account_id"] == "111111111111" && kept["aws_more"].as_array().unwrap().iter().all(|a| a["account_id"] == "222222222222"), "{kept}");
+    // (Given by name for this run: nothing kept here to sign out of.)
+    let (ok, text) = said(&["logout", "cloudflare"], &[("SUPERCI_CLOUDFLARE_TOKEN", "example-token-for-this-run")]);
+    assert!(!ok && text.contains("Not signed in to Cloudflare on this machine."), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A control plane in a Modal workspace: signing out of that workspace is refused, and so is the AWS account its own
+/// AWS machines start in; another Modal workspace is signed out of alone.
+#[test]
+fn signing_out_where_a_modal_control_plane_runs_or_its_aws_machines_start_is_refused() {
+    let served = serve(own_aws);
+    let home = common::signed_in(&served);
+    signs_in(&home, |k| {
+        k["plane"] = serde_json::json!({ "Modal": { "workspace": "acmeorg", "url": served.url, "plane_id": PLANE, "label": "superci" } });
+        k["modal"] = serde_json::json!({ "token_id": "ak-modal-for-tests", "token_secret": "as-modal-for-tests", "workspace": "acmeorg" });
+        k["modal_more"] = serde_json::json!([{ "token_id": "ak-modal-for-tests-2", "token_secret": "as-modal-for-tests-2", "workspace": "globex" }]);
+    });
+    let said = |args: &[&str]| common::superci_in_time(&home, args, &[], 60);
+    let (ok, text) = said(&["logout", "modal", "--account=acmeorg"]);
+    assert!(!ok && text.contains("Modal workspace acmeorg is still in use here: the control plane (Modal · acmeorg) runs there: move it first"), "{text}");
+    let (ok, text) = said(&["logout", "aws"]);
+    assert!(!ok && text.contains("AWS account 111111111111 is still in use here: its runners (aws) are connected"), "{text}");
+    let (ok, text) = said(&["logout", "modal", "--account=globex"]);
+    assert!(ok && text.contains("Signed out of Modal workspace globex here"), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// With no control plane kept here, the AWS account in hand is signed out of: nothing of the workspace is there.
+#[test]
+fn with_no_control_plane_here_the_aws_account_in_hand_is_signed_out_of() {
+    let served = serve(own_aws);
+    let home = common::signed_in(&served);
+    signs_in(&home, |k| { k.as_object_mut().unwrap().remove("plane"); });
+    let (ok, text) = common::superci_in_time(&home, &["logout", "aws"], &[], 60);
+    assert!(ok && text.contains("Signed out of AWS account 111111111111 here"), "{text}");
+    // (Nothing of AWS's is kept after: with no other sign-in, the workspace keeps no file of them at all.)
+    let (ok, text) = common::superci_in_time(&home, &["logout", "aws"], &[], 60);
+    assert!(!ok && text.contains("Not signed in to AWS on this machine."), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn signing_out_of_the_aws_account_in_hand_hands_its_place_to_another_and_one_that_ended_stays_said() {
+    let served = serve(own_aws);
+    let home = common::signed_in(&served);
+    signs_in(&home, |k| {
+        k.as_object_mut().unwrap().remove("plane");
+        let mut other = k["aws"].clone();
+        (other["account_id"], other["creds"]["access_key_id"]) = ("333333333333".into(), "ASIATHREE".into());
+        k["aws_more"] = serde_json::json!([other]);
+        k["aws_ended_in"] = serde_json::json!(["444444444444"]);
+    });
+    let (ok, text) = common::superci_in_time(&home, &["logout", "aws", "--account=111111111111"], &[], 60);
+    assert!(ok && text.contains("Signed out of AWS account 111111111111 here"), "{text}");
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("workspaces/default/sign-ins.json")).unwrap()).unwrap();
+    assert!(kept["aws"]["account_id"] == "333333333333" && kept["aws_ended_in"] == serde_json::json!(["444444444444"]), "{kept}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn with_a_control_plane_only_seen_the_modal_workspace_in_hand_is_signed_out_of_and_another_takes_its_place() {
+    let served = serve(own_aws);
+    let home = common::signed_in(&served);
+    signs_in(&home, |k| {
+        k["plane"] = serde_json::json!({ "Seen": { "url": served.url, "plane_id": PLANE } });
+        k["modal"] = serde_json::json!({ "token_id": "ak-modal-for-tests", "token_secret": "as-modal-for-tests", "workspace": "acmeorg" });
+        k["modal_more"] = serde_json::json!([{ "token_id": "ak-modal-for-tests-2", "token_secret": "as-modal-for-tests-2", "workspace": "globex" }]);
+        k["modal_ended_in"] = serde_json::json!(["initech"]);
+    });
+    let (ok, text) = common::superci_in_time(&home, &["logout", "modal", "--account=acmeorg"], &[], 60);
+    assert!(ok && text.contains("Signed out of Modal workspace acmeorg here"), "{text}");
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("workspaces/default/sign-ins.json")).unwrap()).unwrap();
+    assert!(kept["modal"]["workspace"] == "globex" && kept["modal_ended_in"] == serde_json::json!(["initech"]), "{kept}");
+    let _ = std::fs::remove_dir_all(&home);
 }

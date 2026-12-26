@@ -12,7 +12,7 @@
     "prices": {
       "url": "https://celesto.ai/ci",
       "read_on": "2026-12-21",
-      "quote": "timeout-minutes, which defaults to 360 … A queued job must start within two hours"
+      "quote": "Celesto doesn’t cap how long a running job can take."
     },
     "pricing": {
       "url": "https://celesto.ai/pricing",
@@ -225,13 +225,14 @@
     {
       "longest_job_minutes": 120,
       "from": "2026-12-05",
-      "source": "prices",
-      "until": "2026-12-21"
+      "until": "2026-12-21",
+      "notes": "Its page said CI computers had a two-hour safety limit; on 2026-12-21 it says it does not cap how long a running job takes (GitHub's timeout-minutes, 360 by default, still applies).",
+      "source": "prices"
     },
     {
       "longest_job_minutes": 360,
-      "notes": "GitHub defaults to six hours for execution. Celesto allows two hours to accept a queued job and imposes no separate run timeout.",
       "from": "2026-12-21",
+      "notes": "No cap of its own on how long a running job takes: GitHub's timeout-minutes, 360 by default.",
       "source": "prices"
     },
     {
