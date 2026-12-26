@@ -9,7 +9,6 @@ const MARKS: &[(&str, &str, &str)] = &[
 
 /// A provider's path and colour: its folder's logo's mark (`class="mark"`), else one drawn here (none for others).
 fn mark(provider: &str) -> Option<(&'static str, &'static str)> {
-    let provider = if provider == "gcp" { "googlecloud" } else { provider };
     own_mark(provider).or_else(|| MARKS.iter().find(|(p, ..)| *p == provider).map(|(_, path, color)| (*path, *color)))
 }
 
@@ -34,7 +33,7 @@ fn any_logo(provider: &str) -> Option<(&'static str, &'static [u8])> { superci_c
 /// A runner's word as the provider whose logo it shows: AWS's on-demand row as AWS, Modal Functions as Modal, your own
 /// computers as a computer.
 fn same_logo(provider: &str) -> &str {
-    match provider { "computers" => "machine", "aws-on-demand" => "aws", "modal-functions" => "modal", p => p }
+    match provider { "computers" => "machine", "aws-on-demand" => "aws", "modal-functions" => "modal", "gcp" => "googlecloud", p => p }
 }
 
 /// A provider's logo on a rounded tile (`size` in px).
